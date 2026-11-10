@@ -197,6 +197,12 @@ bootstrap의 기존 Toolbox helper 호출도 그대로입니다. 다만
 `YES`를 반환합니다. 이번 이동은 이 상태를 변경하지 않았으며 실제 receipt·소유권
 검증이 활성화됐거나 성공했다고 주장하지 않습니다.
 
+원 proof `c3bbd1ec…`의 `closureBoundaries.existingExternalSDKIndependent`에 있는
+`Real receipt check`는 기존 helper의 linkage와 동일 body 보존만 뜻합니다.
+이 표현은 실제 receipt/signature/ownership 검증이 활성화됐거나 통과했다는 근거가
+아니며, 그런 의미로 사용하지 않습니다. 원 proof는 덮어쓰지 않고 이 문단과
+append-only manifest의 명시적 정정으로 해당 해석을 대체합니다.
+
 ### 제품 통합 helper 재사용
 
 runner의 `compile-integration-helper`가 만든 `plugin-v2-helper`는 inherited Unix
