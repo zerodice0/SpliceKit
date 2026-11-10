@@ -4,14 +4,10 @@
 #import "../../Sources/SpliceKitLua.h"
 #include <stdlib.h>
 
-// Only unrelated legacy/FCP services are substituted. The loader, pin registry,
-// contexts, writer, subscriptions, transport loop and main-hop code are the
-// production implementations. Any accidental legacy/private call fails loudly.
+// Registry, general dispatch, loader, contexts, queue and transport are production.
+// Full SDK/FCP initialization and unrelated native services remain unavailable.
 static void Unexpected(const char *name) { fprintf(stderr, "unexpected legacy dependency: %s\n", name); abort(); }
 void SpliceKit_log(NSString *format, ...) {}
-void SpliceKit_registerPluginMethod(NSString *method, SpliceKitMethodHandler handler, NSDictionary *metadata) { Unexpected(__func__); }
-void SpliceKit_unregisterPluginMethod(NSString *method) { Unexpected(__func__); }
-void SpliceKit_registerPluginManifest(NSString *pluginId, NSDictionary *manifest) { Unexpected(__func__); }
 NSDictionary *SpliceKit_builtinMetadataForMethod(NSString *method) { return nil; }
 NSString *SpliceKit_storeHandle(id object) { Unexpected(__func__); return nil; }
 id SpliceKit_resolveHandle(NSString *handle) { Unexpected(__func__); return nil; }

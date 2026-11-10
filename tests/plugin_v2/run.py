@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-CASES = ("loader", "contexts", "events", "framing", "status", "provider-pin", "load-wire")
+CASES = ("loader", "contexts", "events", "framing", "status", "provider-pin", "load-wire", "legacy-methods-wire")
 parser = argparse.ArgumentParser()
 parser.add_argument("--output", required=True, type=Path)
 parser.add_argument("--case", action="append", choices=CASES)
@@ -71,17 +71,21 @@ def build(output, sources, extra, label, dependencies=()):
     stamp.write_text(json.dumps({"fingerprint": fingerprint, "command": shlex.join(command),
         "inputs": {str(p): digest(p) for p in inputs}, "outputSHA256": digest(output)}, indent=2) + "\n")
 
-build(lib, [repo / "Sources/SpliceKitPluginV2.m", repo / "Sources/SpliceKitRuntime.m",
-            repo / "Sources/SpliceKitPlugins.m", tests / "Support.m"],
+build(lib, [repo / "Sources/SpliceKitPluginV2.m", repo / "Sources/SpliceKitPluginRegistry.m",
+            repo / "Sources/SpliceKitRuntime.m", repo / "Sources/SpliceKitPlugins.m", tests / "Support.m"],
       ["-dynamiclib", "-install_name", str(lib)], "compile-production-boundary")
-for kind in (1, 2, 3):
-    build(out / f"fixture{kind}.dylib", [tests / "Fixture.m"],
-          ["-dynamiclib", f"-DFIXTURE_KIND={kind}", f"-DFIXTURE_FAIL={int(kind == 3)}", str(lib)],
-          f"compile-fixture{kind}", [lib])
-if "status" in cases:
-    build(out / "status-fixture.dylib", [tests / "StatusFixture.m"],
-          ["-dynamiclib", str(lib)], "compile-status-fixture", [lib])
-build(out / "harness", [tests / "Harness.m"], [str(lib)], "compile-harness", [lib])
+if any(case != "legacy-methods-wire" for case in cases):
+    for kind in (1, 2, 3):
+        build(out / f"fixture{kind}.dylib", [tests / "Fixture.m"],
+              ["-dynamiclib", f"-DFIXTURE_KIND={kind}", f"-DFIXTURE_FAIL={int(kind == 3)}", str(lib)],
+              f"compile-fixture{kind}", [lib])
+    if "status" in cases:
+        build(out / "status-fixture.dylib", [tests / "StatusFixture.m"],
+              ["-dynamiclib", str(lib)], "compile-status-fixture", [lib])
+    build(out / "harness", [tests / "Harness.m"], [str(lib)], "compile-harness", [lib])
+if "legacy-methods-wire" in cases:
+    build(out / "legacy-method-fixture.dylib", [tests / "LegacyMethodFixture.m"],
+          ["-dynamiclib", str(lib)], "compile-legacy-method-fixture", [lib])
 build(out / "plugin-v2-helper", [tests / "Helper.m"], [str(lib)], "compile-integration-helper", [lib])
 alias_names = ("alias.dylib", "hardlink.dylib", "copy.dylib", "uuid-alias.dylib") if "loader" in cases else ()
 for name in alias_names:
@@ -96,7 +100,12 @@ for name in alias_names:
         alias.write_bytes((out / "fixture1.dylib").read_bytes() + (b"uuid-alias" if name == "uuid-alias.dylib" else b""))
 for case in cases:
     env = dict(os.environ, SPLICEKIT_FIXTURE_LOG=str(run / (case + "-constructors.log")))
-    command = [sys.executable, str(tests / "wire_load.py"), str(out)] if case == "load-wire" else [out / "harness", out, case]
+    if case == "legacy-methods-wire":
+        command = [sys.executable, str(tests / "wire_legacy_methods.py"), str(out)]
+    elif case == "load-wire":
+        command = [sys.executable, str(tests / "wire_load.py"), str(out)]
+    else:
+        command = [out / "harness", out, case]
     execute(command, "behavior-" + case, env)
 execute(["nm", "-gU", lib], "boundary-exports")
 (run / "results.json").write_text(json.dumps(records, indent=2) + "\n")
