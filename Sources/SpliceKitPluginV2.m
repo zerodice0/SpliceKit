@@ -404,11 +404,29 @@ NSDictionary *SpliceKitV2DebugLoad(NSDictionary *params) {
     NSString *action = params[@"action"] ?: @"load";
     if (params[@"mode"]) {
         NSSet *keys = [NSSet setWithArray:params.allKeys];
-        NSSet *expected = [NSSet setWithArray:@[@"action", @"mode", @"path", @"pluginId", @"dataPath"]];
+        BOOL status = [action isEqual:@"status"];
+        NSSet *expected = [NSSet setWithArray:status ? @[@"action", @"mode", @"pluginId"] :
+            @[@"action", @"mode", @"path", @"pluginId", @"dataPath"]];
         NSError *error = nil;
-        if (![params[@"mode"] isEqual:@"pinnedV2"] || ![action isEqual:@"load"] || ![keys isEqual:expected]) {
-            Fail(&error, SpliceKitPluginInvalidArgumentV2, @"exact pinnedV2 load parameters required");
+        if (![params[@"mode"] isEqual:@"pinnedV2"] || (!status && ![action isEqual:@"load"]) ||
+            ![keys isEqual:expected] || !String(params[@"pluginId"])) {
+            Fail(&error, SpliceKitPluginInvalidArgumentV2, @"exact pinnedV2 load or status parameters required");
             return SpliceKitV2RPCError(error);
+        }
+        if (status) {
+            State(); [sLock lock];
+            NSDictionary *receipt = nil;
+            if (!sStopping) for (NSDictionary *record in sImages) {
+                SpliceKitPluginOwnerV2 *owner = record[@"owner"];
+                if ([record[@"pluginId"] isEqual:params[@"pluginId"]] &&
+                    [record[@"state"] isEqual:@"installed"] && [record[@"pinned"] boolValue] && owner.installed) {
+                    receipt = Capabilities(owner);
+                    break;
+                }
+            }
+            [sLock unlock];
+            if (!receipt) Fail(&error, SpliceKitPluginNotInstalledV2, @"v2 owner not installed");
+            return receipt ?: SpliceKitV2RPCError(error);
         }
         NSDictionary *receipt = SpliceKitPluginInstallPinnedV2(params[@"path"], params[@"pluginId"], params[@"dataPath"], &error);
         return receipt ?: SpliceKitV2RPCError(error);
@@ -819,7 +837,14 @@ void SpliceKitV2ServeClientFd(int fd, NSDictionary *(^fallback)(NSDictionary *))
                     } else {
                         if (SpliceKitV2SubscriptionRequest(c, request)) continue;
                         BOOL handled = NO;
-                        NSDictionary *value = SpliceKitV2DispatchMethod(c, method, params, 20.0, &handled);
+                        NSDictionary *value;
+                        if ([method isEqual:@"debug.loadPlugin"] && [params[@"action"] isEqual:@"status"]) {
+                            // Registry-only status never enters the legacy FCP prelude
+                            // and never allocates a plugin request context.
+                            NSDictionary *status = SpliceKitV2DebugLoad(params);
+                            value = status[@"error"] ? status : @{@"result": status};
+                            handled = YES;
+                        } else value = SpliceKitV2DispatchMethod(c, method, params, 20.0, &handled);
                         if (!handled) value = fallback(request);
                         if (value[@"error"]) response[@"error"] = value[@"error"];
                         else response[@"result"] = value[@"result"] ?: NSNull.null;

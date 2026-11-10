@@ -10,9 +10,41 @@
 {"method":"debug.loadPlugin","params":{"action":"load","mode":"pinnedV2","path":"/absolute/image.dylib","pluginId":"product.owned.id","dataPath":"/absolute/data"}}
 ```
 
-다섯 키가 모두 필요하며 추가 키와 다른 action/mode 조합은 거부합니다. SDK가 `SpliceKitPluginInstallPinnedV2(path, pluginId, dataPath, &error)`를 호출합니다. imagePath와 dataPath는 절대 경로이며 SDK가 dataPath를 생성하거나 초기화하지 않습니다. 성공 시 기존 JSON-RPC result가 아래 capability/receipt dictionary입니다. 실패 시 result 대신 JSON-RPC error가 있으며 `code=-32000`, `message` 문자열, `data={domain:"SpliceKit.PluginV2",code:<정수>}`입니다. 이 route 선택은 별도 RPC나 client 인증 단계를 추가하지 않습니다.
+load에는 위 다섯 키가 모두 필요하며 추가 키와 잘못된 action/mode 조합은 거부합니다. SDK가 `SpliceKitPluginInstallPinnedV2(path, pluginId, dataPath, &error)`를 호출합니다. imagePath와 dataPath는 절대 경로이며 SDK가 dataPath를 생성하거나 초기화하지 않습니다. 성공 시 기존 JSON-RPC result가 아래 capability/receipt dictionary입니다. 실패 시 result 대신 JSON-RPC error가 있으며 `code=-32000`, `message` 문자열, `data={domain:"SpliceKit.PluginV2",code:<정수>}`입니다. 이 route 선택은 별도 RPC나 client 인증 단계를 추가하지 않습니다.
 
 제품 entry는 public header의 `SpliceKitPluginInitFuncV2` 서명입니다. table 순서는 `abiVersion, structSize, copyCapabilities, registerMainRequestMethod, copyRequestIdentity, enqueueRequestEvent, setConnectionClosedHandler`이며 version은2, size는 SDK header의 sizeof입니다. 제품은 table·문자열·block을 보관할 때 복사하고 owner/context를 strong으로 보관합니다. `copy*`는 immutable NSDictionary의 +1 반환이며 `NS_RETURNS_RETAINED`를 명시합니다. 그 외 반환 객체는 +0입니다.
+
+### Read-only installed status
+
+이미 설치된 v2 image는 같은 route의 다음 exact 세 키로만 조회합니다.
+
+```json
+{"method":"debug.loadPlugin","params":{"action":"status","mode":"pinnedV2","pluginId":"product.owned.id"}}
+```
+
+성공 result는 아래 canonical capability/receipt와 **같은 필드·값**이며 status용
+필드를 추가하지 않습니다. SDK의 live installed v2 owner·image/provider pin registry만
+읽습니다. image를 다시 열거나 install/init·repair·plugin request context·native work를
+만들지 않습니다. transport가 이 요청을 legacy FCP 전처리 전에 처리합니다.
+missing/v1/failed/in-progress 또는 runtime 종료로 invalidated된 owner는
+`error={code:-32000,message:<문자열>,data:{domain:"SpliceKit.PluginV2",code:16}}`입니다.
+잘못된 키·mode·pluginId는 같은 error shape의 code1입니다. 미설치를 감지한 뒤
+load로 바꾸거나 retry/poll/reinstall하는 동작은 없습니다. C ABI와 table은 그대로입니다.
+
+공동 seal `70728b5e`의 Motion typed bootstrap은 연결·검토된 후보 신원이 이미 준비된
+상태에서 고수준 호출 한 번만 허용하며, 첫 RPC 전에 다음 중 하나를 명시적으로 고릅니다.
+
+|선택|순서|최대 RPC|
+|---|---|---|
+|fresh|controls load → adapter load → existingXMLPreparationRuntime|3|
+|existing-pair|controls status → adapter status → 같은 runtime getter|3|
+
+fresh의 status는0회이고 existing-pair의 status는 image별1회입니다. readiness5와
+합계8RPC 이하이며 event wait RPC는0회입니다. list/class/marker/version/method-list 등
+추가 probe·혼합 모드·실패 후 복구는 허용하지 않습니다. runtime getter는 실제 registry와
+공개 clock의 metadata만 결속하며 숨은 socket/RPC·private 전처리·wait·snapshot/context
+준비를 하지 않습니다. launcher/startup/stop는 이 예산 밖의 별도 native admission이며
+이 계약이 실제 실행을 승인하지 않습니다.
 
 ## Canonical dictionary와 오류
 
