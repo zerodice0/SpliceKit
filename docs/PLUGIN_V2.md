@@ -2,6 +2,12 @@
 
 이 계약은 격리된 SDK 후보의 오프라인 구현 계약입니다. 배치·실제 FCP/native 수용을 뜻하지 않습니다. v1 table은 바꾸지 않으며 Motion controls와 adapter에는 v1/manual fallback이 없습니다.
 
+public header의 v1 handler params는 nonnull dictionary입니다. 실제 dispatcher가 누락·
+비dictionary params를 빈 dictionary로 바꾼 뒤 호출합니다. v2 error domain도 SDK가
+보유한 nonnull NSString 상수입니다. 이 명시적 nullability는 ABI/table 배치를 바꾸지 않습니다.
+나머지 v1 포인터는 기존의 미지정 계약을 `_Null_unspecified`로 명시하여 유지합니다.
+이는 standalone strict consumer를 위한 완전성 표기이며 nullable/nonnull 보장을 새로 부과하지 않습니다.
+
 ## 공식 loader 진입
 
 기존 `debug.loadPlugin` route를 다음 exact params로 호출합니다. 두 image 모두 이 route를 사용하며 각 image의 고정 `SpliceKitPlugin_initV2`를 SDK가 호출합니다.

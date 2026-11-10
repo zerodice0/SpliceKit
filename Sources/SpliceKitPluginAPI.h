@@ -17,54 +17,57 @@
 #import <objc/runtime.h>
 
 // Handler block type — same type used internally by SpliceKit.
-// Receives JSON-RPC params, returns a result dictionary.
-typedef NSDictionary *(^SpliceKitMethodHandler)(NSDictionary *params);
+// Receives a nonnull params dictionary; invalid/missing params become {}.
+typedef NSDictionary * _Null_unspecified (^SpliceKitMethodHandler)(NSDictionary * _Nonnull params);
 
 typedef struct {
     // API version (currently 1). Check this before using any fields.
     int apiVersion;
 
     // Plugin identity (set by the loader before calling init)
-    const char *pluginId;    // e.g. "com.example.my-plugin"
-    const char *dataPath;    // writable data directory for this plugin
+    const char * _Null_unspecified pluginId;    // e.g. "com.example.my-plugin"
+    const char * _Null_unspecified dataPath;    // writable data directory for this plugin
 
     // --- Method Registration ---
     // Register a JSON-RPC method. The method name will be prefixed with the plugin ID.
     // metadata: optional dict with "description", "params", "readOnly" keys.
-    void (*registerMethod)(NSString *method, SpliceKitMethodHandler handler, NSDictionary *metadata);
-    void (*unregisterMethod)(NSString *method);
+    void (* _Null_unspecified registerMethod)(
+        NSString * _Null_unspecified method, SpliceKitMethodHandler _Null_unspecified handler,
+        NSDictionary * _Null_unspecified metadata);
+    void (* _Null_unspecified unregisterMethod)(NSString * _Null_unspecified method);
 
     // --- Logging ---
-    void (*log)(NSString *format, ...) NS_FORMAT_FUNCTION(1,2);
+    void (* _Null_unspecified log)(NSString * _Null_unspecified format, ...) NS_FORMAT_FUNCTION(1,2);
 
     // --- Thread Management ---
-    void (*executeOnMainThread)(dispatch_block_t block);
-    void (*executeOnMainThreadAsync)(dispatch_block_t block);
+    void (* _Null_unspecified executeOnMainThread)(dispatch_block_t _Null_unspecified block);
+    void (* _Null_unspecified executeOnMainThreadAsync)(dispatch_block_t _Null_unspecified block);
 
     // --- Event Broadcasting ---
     // Push a JSON-RPC notification to all connected clients (MCP, TCP).
-    void (*broadcastEvent)(NSDictionary *event);
+    void (* _Null_unspecified broadcastEvent)(NSDictionary * _Null_unspecified event);
 
     // --- Object Handle System ---
     // Keep ObjC objects alive across multiple RPC calls.
-    NSString *(*storeHandle)(id object);
-    id (*resolveHandle)(NSString *handleId);
-    void (*releaseHandle)(NSString *handleId);
+    NSString * _Null_unspecified (* _Null_unspecified storeHandle)(id _Null_unspecified object);
+    id _Null_unspecified (* _Null_unspecified resolveHandle)(NSString * _Null_unspecified handleId);
+    void (* _Null_unspecified releaseHandle)(NSString * _Null_unspecified handleId);
 
     // --- Swizzling ---
     // Swap a method implementation. Returns the original IMP.
-    IMP (*swizzleMethod)(Class cls, SEL selector, IMP newImpl);
-    BOOL (*unswizzleMethod)(Class cls, SEL selector);
+    IMP _Null_unspecified (* _Null_unspecified swizzleMethod)(
+        Class _Null_unspecified cls, SEL _Null_unspecified selector, IMP _Null_unspecified newImpl);
+    BOOL (* _Null_unspecified unswizzleMethod)(Class _Null_unspecified cls, SEL _Null_unspecified selector);
 
     // --- RPC Passthrough ---
     // Call any built-in SpliceKit JSON-RPC method.
     // request must contain "method" and optionally "params".
-    NSDictionary *(*callMethod)(NSDictionary *request);
+    NSDictionary * _Null_unspecified (* _Null_unspecified callMethod)(NSDictionary * _Null_unspecified request);
 } SpliceKitPluginAPI;
 
 // Native plugin entry point. Called once when the plugin is loaded.
 // Copy the table and its strings during init; the v1 loader uses a local table.
-typedef void (*SpliceKitPluginInitFunc)(SpliceKitPluginAPI *api);
+typedef void (*SpliceKitPluginInitFunc)(SpliceKitPluginAPI * _Null_unspecified api);
 
 
 // v2 is separate from the unchanged v1 table. See docs/PLUGIN_V2.md for the
@@ -83,7 +86,7 @@ typedef NS_ENUM(uint32_t, SpliceKitEventEnqueueResultV2) {
     SpliceKitEventQueueFullV2 = 4
 };
 
-FOUNDATION_EXPORT NSString * const SpliceKitPluginErrorDomainV2;
+FOUNDATION_EXPORT NSString * _Nonnull const SpliceKitPluginErrorDomainV2;
 typedef NS_ENUM(NSInteger, SpliceKitPluginErrorV2) {
     SpliceKitPluginInvalidArgumentV2 = 1,
     SpliceKitPluginDuplicateV2 = 2,
