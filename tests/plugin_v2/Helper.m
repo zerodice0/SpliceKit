@@ -1,4 +1,5 @@
 #import "../../Sources/SpliceKitPluginV2.h"
+#import "../../Sources/SpliceKitPluginRegistry.h"
 #import <CoreFoundation/CoreFoundation.h>
 #import <errno.h>
 #import <limits.h>
@@ -26,6 +27,9 @@ int main(int argc, const char **argv) {
                     if ([request[@"method"] isEqual:@"debug.loadPlugin"]) {
                         fprintf(stderr, "unexpected legacy loader fallback\n"); abort();
                     }
+                    BOOL handled = NO;
+                    NSDictionary *value = SpliceKit_dispatchPluginRequest(request, &handled);
+                    if (handled) return value;
                     return @{@"error": @{@"code": @(-32601), @"message": @"FCP builtin unavailable in headless helper"}};
                 });
                 SpliceKitV2CloseAllConnections();
