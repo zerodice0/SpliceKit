@@ -1,0 +1,98 @@
+# Pinned native plugin v2
+
+이 계약은 격리된 SDK 후보의 오프라인 구현 계약입니다. 배치·실제 FCP/native 수용을 뜻하지 않습니다. v1 table은 바꾸지 않으며 Motion controls와 adapter에는 v1/manual fallback이 없습니다.
+
+## 공식 loader 진입
+
+기존 `debug.loadPlugin` route를 다음 exact params로 호출합니다. 두 image 모두 이 route를 사용하며 각 image의 고정 `SpliceKitPlugin_initV2`를 SDK가 호출합니다.
+
+```json
+{"method":"debug.loadPlugin","params":{"action":"load","mode":"pinnedV2","path":"/absolute/image.dylib","pluginId":"product.owned.id","dataPath":"/absolute/data"}}
+```
+
+다섯 키가 모두 필요하며 추가 키와 다른 action/mode 조합은 거부합니다. SDK가 `SpliceKitPluginInstallPinnedV2(path, pluginId, dataPath, &error)`를 호출합니다. imagePath와 dataPath는 절대 경로이며 SDK가 dataPath를 생성하거나 초기화하지 않습니다. 성공 시 기존 JSON-RPC result가 아래 capability/receipt dictionary입니다. 실패 시 result 대신 JSON-RPC error가 있으며 `code=-32000`, `message` 문자열, `data={domain:"SpliceKit.PluginV2",code:<정수>}`입니다. 이 route 선택은 별도 RPC나 client 인증 단계를 추가하지 않습니다.
+
+제품 entry는 public header의 `SpliceKitPluginInitFuncV2` 서명입니다. table 순서는 `abiVersion, structSize, copyCapabilities, registerMainRequestMethod, copyRequestIdentity, enqueueRequestEvent, setConnectionClosedHandler`이며 version은2, size는 SDK header의 sizeof입니다. 제품은 table·문자열·block을 보관할 때 복사하고 owner/context를 strong으로 보관합니다. `copy*`는 immutable NSDictionary의 +1 반환이며 `NS_RETURNS_RETAINED`를 명시합니다. 그 외 반환 객체는 +0입니다.
+
+## Canonical dictionary와 오류
+
+설치 receipt 및 설치 후 `copyCapabilities`의 exact 필드는 다음과 같습니다.
+
+|필드|JSON type / 값|
+|---|---|
+|abiVersion|정수2|
+|structSize|정수 sizeof(SpliceKitPluginHostV2)|
+|runtimeGeneration|SDK가 process별로 생성한 UUID 문자열|
+|ownerId|SDK가 발급한 UUID 문자열|
+|imageIdentity|아래 image dictionary|
+|providerImageIdentity|아래 SDK provider image dictionary|
+|pinPolicy|문자열 `processLifetime`|
+|loaderGuardPolicy|문자열 `allSdkLoaderAliases`|
+|requestContextVersion|정수2|
+|eventDelivery|문자열 `connectionBoundQueue`|
+|subscriptionBarrier|문자열 `ackFrameEnqueuedBeforeActivation`|
+|disconnectInvalidation|문자열 `beforeCallback`|
+
+image dictionary는 `path` canonical 문자열, `sha256` lowercase64hex 문자열, `device`와 `inode` canonical unsigned decimal 문자열, `uuids` 정렬된 Mach-O LC_UUID 문자열 배열입니다. uint64를 JSON number로 반환하지 않습니다. SDK runtimeGeneration은 제품 launcher generation과 별개입니다. 제품이 자기 receipt에 두 신원을 명시적으로 결속해야 하며 같다고 추측하지 않습니다.
+
+`copyRequestIdentity`의 exact 필드는 `runtimeGeneration, ownerId, connectionId, connectionGeneration, requestId`이며 모두 문자열입니다. UUID 기반 필드는 SDK가 생성하며 `connectionGeneration`은 canonical unsigned decimal 문자열입니다. JSON-RPC id나 fd를 authority로 사용하지 않습니다. close callback identity는 requestId를 제외한 같은 네 필드입니다.
+
+모든 v2 NSError domain은 `SpliceKit.PluginV2`이며 code는 public enum과 일치합니다: 1 invalidArgument, 2 duplicate, 3 busy, 4 imageError, 5 entryError, 6 initError, 7 invalidOwner, 8 invalidContext, 9 connectionClosed, 10 notSubscribed, 11 queueFull, 12 methodConflict, 13 timeout, 14 exception, 15 protected, 16 notInstalled입니다. 성공은 error를 nil로 지우며 실패는 error를 채웁니다. copy/install은 nil, BOOL 함수는 NO를 반환합니다. enqueue는 0 accepted-for-queue, 1 invalidContext/invalid argument/owner/serialization, 2 connectionClosed, 3 notSubscribed, 4 queueFull을 반환하며 NSError가 세부 원인입니다. 불완전한 init 중 copyCapabilities는 nil/notInstalled입니다. init 실패 후 owner/method는 철회되며 해당 image/ID의 재설치는 거부합니다.
+
+## Live context와 main admission
+
+SDK는 완전히 framing된 transport 요청마다 opaque context를 생성하고 v2 main handler에 명시적으로 전달합니다. method 이름은 full name 그대로이며 기존 method를 덮어쓰지 않습니다. 로컬 callMethod·context 없는 async wrapper·params에 넣은 가짜 context는 v2 authority를 만들지 못합니다.
+
+`copyRequestIdentity`는 단순한 저장값 getter가 아닙니다. **새 native 단계마다 호출하여 live owner/context/connection을 검증해야 합니다.** close 또는 main queued timeout 뒤에는 nil을 반환합니다. main admission 이전 timeout은 뒤늦은 handler 실행을 막습니다. 이미 admitted된 native 작업을 물리적으로 중단하지는 않습니다. handler 예외도 context를 철회합니다. 정상 handler/ACK 완료는 retained prepare context의 event authority를 철회하지 않습니다. 이 authority는 owner/connection/subscription이 유효할 때만 event enqueue를 허용하며 새 RPC invocation이나 제품의 terminal lease를 되살리지 않습니다. 제품은 별도 절대 deadline·terminal 상태를 매 단계 검사해야 합니다.
+
+## Writer·ACK·disconnect
+
+wire event는 `{jsonrpc:"2.0",method:"event",params:{type:<eventName>,data:<payload>}}`입니다. Motion은 `fcpAgent.media.existingXMLPreparation.completed` 하나를 사용합니다. SDK는 그 context의 단일 연결에만 enqueue하며 immutable NDJSON bytes를 보관합니다. 성공은 peer 수신·native wait 반환·XML 성공의 증명이 아닙니다.
+
+`events.subscribe`는 기존 patterns exact/wildcard 형식을 유지합니다. result는 `status:"subscribed", patterns:[문자열], connectionId:문자열, connectionGeneration:decimal문자열, subscriptionId:UUID문자열`입니다. ACK frame이 동일 writer queue에 들어간 뒤에만 subscription이 active입니다. prepare ACK 이전 event는 여전히 가능하므로 제품 demux가 필요합니다. `events.unsubscribe`는 먼저 subscription을 철회하고 미전송 subscription frame을 폐기한 뒤 `status:"unsubscribed"` ACK를 같은 writer에 넣습니다. 이미 admitted된 write는 되돌리지 못하지만 뒤에 넣은 unsubscribe ACK를 추월하지 못합니다.
+
+연결당 queued event/control bytes는 1MiB, frame은256개, 개별 frame은1MiB로 제한합니다. 포화 시 event는 queueFull이며 필수 ACK/response enqueue 실패는 연결을 terminal close합니다. writer는 자기 duplicated socket descriptor를 소유하며 dispatch source가 nonblocking send를 처리합니다. reader descriptor가 재사용돼도 old writer가 새 socket에 쓰지 않습니다. close는 generation/context/subscription을 먼저 철회하고 queue를 폐기한 뒤 socket을 shutdown합니다. callback은 main에 비동기로, 그 owner가 context를 받은 연결마다 한 번 전달됩니다. main은 writer drain을 기다리지 않습니다.
+
+## Image 보호
+
+manifest·debug dylib/bundle·reload/unload가 같은 admission registry를 사용합니다. 경로·device/inode·전체 파일 SHA·Mach-O UUID·plugin ID를 preflight하고 constructor 이전 예약을 수행합니다. init/constructor/callback을 호출하면서 registry lock을 보유하지 않습니다. 진행 중 중첩 install은 busy/duplicate로 거부합니다. SDK provider와 설치 image의 실제 handle을 process lifetime 동안 보유하며 SDK alias unload/reload/registry-only remove를 거부합니다. SDK 외부 native 코드가 직접 호출한 dlopen/dlclose를 차단하는 보장은 아닙니다. file identity가 loader 사용 시점까지 바뀌면 실패하며 이미 실행한 constructor의 rollback을 주장하지 않습니다.
+
+## 오프라인 검증
+
+`python3 tests/plugin_v2/run.py --output <자기 agent-work>/final-gate`가 production
+`SpliceKitPluginV2.m`, `SpliceKitRuntime.m`, `SpliceKitPlugins.m`를 격리된 dylib로
+컴파일하고 public-OS socketpair와 작은 fixture dylib로 loader/context/events/framing
+경계를 검증합니다. FCP의 SDK/private initializer와 전체 SDK의 app constructor는
+로드하지 않습니다. 관계없는 legacy/FCP 서비스는 테스트 support 경계에서 trap하고
+logger만 no-op이며, builtin metadata 조회는 nil입니다. 따라서 metadata catalog의
+완전성과 실제 Sentry 동작은 이 harness의 검증 대상이 아닙니다.
+각 compile/run 명령·로그·입력 SHA를 output 아래에 보존합니다. `--case`는 수정 후
+실패한 경계만 다시 실행하는 옵션입니다.
+
+전체 SDK 후보는 준비된 Sentry framework를 명시적으로 결속한 `make all
+BUILD_DIR=<자기 agent-work>/build SENTRY_FRAMEWORK_DIR=<준비된 경로>`로만 빌드합니다.
+기본 dependency recipe는 network fetch를 할 수 있으므로 준비된 framework target을
+make의 `-o <framework 경로>`로 고정하고, 다운로드·설치·배치 target은 실행하지 않습니다.
+오프라인 helper 성공은 실제 FCP의 event/native wait/XML 수용을 뜻하지 않습니다.
+
+### 제품 통합 helper 재사용
+
+runner의 `compile-integration-helper`가 만든 `plugin-v2-helper`는 inherited Unix
+stream FD 하나를 decimal argv로 받습니다. 부모가 `socketpair()`를 만들고 자식에
+한쪽 FD만 상속하여 `<helper> <fd>`로 실행합니다. 부모는 반대쪽에서 기존 NDJSON
+route를 보내며 마지막에는 socket을 닫고 자식 종료를 기다립니다. listener·주소·
+포트·서비스와 SDK/FCP app constructor가 없습니다.
+
+helper는 실제 `SpliceKitV2ServeClientFd`와 main run loop를 사용합니다.
+`debug.loadPlugin` fallback은 실제 `SpliceKitV2DebugLoad`에 연결되고, v2 method와
+events는 production dispatch/queue가 처리합니다. 다른 FCP builtin은 명시적 오류를
+반환합니다. 전체 `SpliceKit_handleRequest`의 FCP 전처리를 headless로 실행했다는
+뜻은 아닙니다.
+
+제품의 public-ObjC FF stand-in을 합성하려면 `plugin-v2-helper.inputs.json`에 기록된
+동일 compile/link 명령에 제품 소유 stand-in `.m`/object를 추가하고 output만 자기
+store로 바꿉니다. 정상 반환/예외 제어는 제품 stand-in의 실제 계약을 따릅니다.
+controls/adapter는 기존 공식 loader wire로 로드하고, owner/context/identity는
+SDK가 발급합니다. 내부 static 함수·가짜 owner/context dictionary·상수 pin proof를
+만들 필요가 없습니다. helper source와 production core dylib·fixture·header·입력/
+link 명령의 SHA를 후보 manifest로 함께 고정해야 합니다.
