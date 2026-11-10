@@ -103,15 +103,33 @@ SDK provider가 먼저 legacy 경로로 registry에 등록되어 있더라도 v2
 모든 일치 record를 lock 안에서 영구 pin으로 승격합니다. 별도 handle이 살아 있다는
 이유만으로 alias unload/record 제거를 허용하지 않습니다.
 
+## 일반 plugin method와 owned v2 method
+
+`initV2`에 제공되는 legacy table의 `registerMethod`는 일반 plugin method에 유효합니다.
+모든 method를 `registerMainRequestMethod`로 옮기지 않습니다. 후자는 실제 owned
+main-request/context 권한이 필요한 경로이며 일반 handler에는 그 권한을 합성하지 않습니다.
+
+`SpliceKitPluginRegistry.m` 하나가 SDK와 FCP-free core의 register/unregister, handler
+copy/lookup, metadata와 일반 dispatch를 소유합니다. mutation은 기존
+`SpliceKitV2SetLegacyMethod` 보호를 거치며 handler는 lookup lock을 푼 뒤 실행합니다.
+params 정규화와 일반 RPC 오류 형식도 공유합니다. scalar error는 최상위 `error`,
+dictionary error는 기존 일반 RPC와 같이 `result.error`를 유지합니다. canonical v2
+loader의 최상위 오류 형식이나 owned-context 우선순위를 바꾸지 않습니다.
+
+`--case legacy-methods-wire`는 실제 fixture의 `initV2 → API.registerMethod`와
+inherited-FD `ServeClientFd`를 통해 상태 변경, metadata copy, callback 중 재등록/해제,
+일반 오류 형식과 owned method의 교체/해제 거부를 검증합니다. 제품 교차 smoke를
+대신하거나 재실행하는 검증은 아닙니다.
+
 ## 오프라인 검증
 
 `python3 tests/plugin_v2/run.py --output <자기 agent-work>/final-gate`가 production
-`SpliceKitPluginV2.m`, `SpliceKitRuntime.m`, `SpliceKitPlugins.m`를 격리된 dylib로
-컴파일하고 public-OS socketpair와 작은 fixture dylib로 loader/context/events/framing
-경계를 검증합니다. FCP의 SDK/private initializer와 전체 SDK의 app constructor는
-로드하지 않습니다. 관계없는 legacy/FCP 서비스는 테스트 support 경계에서 trap하고
-logger만 no-op이며, builtin metadata 조회는 nil입니다. 따라서 metadata catalog의
-완전성과 실제 Sentry 동작은 이 harness의 검증 대상이 아닙니다.
+`SpliceKitPluginV2.m`, `SpliceKitPluginRegistry.m`, `SpliceKitRuntime.m`,
+`SpliceKitPlugins.m`를 격리된 dylib로 컴파일하고 public-OS socketpair와 작은 fixture
+dylib로 경계를 검증합니다. FCP의 SDK/private initializer와 전체 SDK의 app constructor는
+로드하지 않습니다. logger는 no-op이고 builtin metadata catalog는 nil입니다.
+object handle·swizzle·context 없는 `callMethod`·Lua 실행·예외 telemetry는 Support의
+명시적 trap으로 남습니다. metadata catalog의 완전성과 실제 Sentry 동작은 검증하지 않습니다.
 각 compile/run 명령·로그·입력 SHA를 output 아래에 보존합니다. `--case`는 수정 후
 실패한 경계만 다시 실행하는 옵션입니다.
 
@@ -130,10 +148,11 @@ route를 보내며 마지막에는 socket을 닫고 자식 종료를 기다립�
 포트·서비스와 SDK/FCP app constructor가 없습니다.
 
 helper는 실제 `SpliceKitV2ServeClientFd`와 main run loop를 사용합니다. canonical v2
-load/status와 v2 method/events는 production transport/dispatch/queue가 처리합니다.
-debug loader가 legacy fallback에 도달하면 helper는 trap하므로 별도 forwarding wrapper가
-production loader의 wire 오류를 가리지 않습니다. 다른 FCP builtin은 명시적 오류를
-반환하며 전체 `SpliceKit_handleRequest`의 FCP 전처리를 실행했다는 뜻은 아닙니다.
+load/status와 owned method/events는 production transport/dispatch/queue가 처리합니다.
+일반 method와 plugin introspection은 SDK와 같은 production registry/dispatcher가
+처리합니다. debug loader가 legacy fallback에 도달하면 여전히 trap합니다. 지원하지 않는
+FCP builtin은 명시적 오류를 반환합니다. 실제 SDK의 builtin 우선순위와 FCP 전처리는
+Server에 남아 있으며 headless helper가 전체 builtin catalog나 native 동작을 재현하지 않습니다.
 
 제품의 public-ObjC FF stand-in을 합성하려면 `plugin-v2-helper.inputs.json`에 기록된
 동일 compile/link 명령에 제품 소유 stand-in `.m`/object를 추가하고 output만 자기

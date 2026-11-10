@@ -19,6 +19,8 @@ same page or via `appcast.xml`.
 - Permanently protect an SDK provider already admitted through the legacy loader.
 - Return canonical top-level pinned-v2 load errors before legacy RPC wrapping.
 - Annotate public handler parameters and the v2 error domain for strict nullability consumers.
+- Share the production plugin registry and ordinary RPC dispatch with FCP-free
+  helpers, including general methods registered through the legacy table in initV2.
 
 ## [3.3.9] — 2026-08-29
 
