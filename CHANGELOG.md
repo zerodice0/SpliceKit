@@ -12,6 +12,8 @@ same page or via `appcast.xml`.
 - Pinned native plugin v2 with SDK-owned image admission, live connection/request
   contexts, targeted bounded event queues, subscription ACK barriers and
   disconnect invalidation. See [the v2 contract](docs/PLUGIN_V2.md).
+- Read-only pinned-v2 registry status receipts, with an explicit bounded Motion
+  fresh/existing-pair bootstrap contract and no fallback installation.
 
 ## [3.3.9] — 2026-08-29
 

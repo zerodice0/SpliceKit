@@ -122,6 +122,83 @@ static void Loader(void) {
         @"pluginId": @"one", @"dataPath": root, @"extra": @YES})[@"error"]);
     CHECK([Snapshot()[@"initCount"] unsignedIntValue] == 1); checks = 10;
 }
+static NSInteger StatusError(NSDictionary *value) {
+    CHECK([value[@"error"][@"code"] integerValue] == -32000);
+    CHECK([value[@"error"][@"data"][@"domain"] isEqual:SpliceKitPluginErrorDomainV2]);
+    return [value[@"error"][@"data"][@"code"] integerValue];
+}
+static NSDictionary *RegistryStatus(NSString *pluginId) {
+    return SpliceKitV2DebugLoad(@{@"action": @"status", @"mode": @"pinnedV2", @"pluginId": pluginId});
+}
+static void Status(void) {
+    CHECK(StatusError(RegistryStatus(@"missing")) == SpliceKitPluginNotInstalledV2);
+    CHECK(Constructors() == 0);
+    NSArray *invalid = @[
+        @{@"action": @"status", @"mode": @"pinnedV2"},
+        @{@"action": @"status", @"mode": @"pinnedV2", @"pluginId": @0},
+        @{@"action": @"status", @"mode": @"pinnedV2", @"pluginId": @""},
+        @{@"action": @"status", @"mode": @"wrong", @"pluginId": @"status.one"},
+        @{@"action": @"status", @"pluginId": @"status.one"},
+        @{@"action": @"status", @"mode": @"pinnedV2", @"pluginId": @"status.one", @"path": first}
+    ];
+    for (NSDictionary *params in invalid)
+        CHECK(StatusError(SpliceKitV2DebugLoad(params)) == SpliceKitPluginInvalidArgumentV2);
+    CHECK(Constructors() == 0);
+    NSString *path = [root stringByAppendingPathComponent:@"status-fixture.dylib"];
+    NSDictionary *receipt = SpliceKitV2DebugLoad(@{@"action": @"load", @"mode": @"pinnedV2",
+        @"path": path, @"pluginId": @"status.one", @"dataPath": root});
+    CHECK(!receipt[@"error"]);
+    void *handle = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL); CHECK(handle);
+    NSDictionary *(*snapshot)(void) = dlsym(handle, "StatusFixtureSnapshot");
+    NSDictionary *(*capabilities)(void) = dlsym(handle, "StatusFixtureCapabilities");
+    CHECK(snapshot && capabilities); CHECK(dlclose(handle) == 0);
+    CHECK([snapshot()[@"constructorStatus"] integerValue] == SpliceKitPluginNotInstalledV2);
+    CHECK([snapshot()[@"initializingStatus"] integerValue] == SpliceKitPluginNotInstalledV2);
+    CHECK([RegistryStatus(@"status.one") isEqual:receipt]);
+    CHECK([RegistryStatus(@"status.one") isEqual:capabilities()]);
+    unsigned constructors = Constructors();
+    // Registry proof must not reopen the installed image's pathname.
+    NSString *heldPath = [root stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    CHECK(rename(path.fileSystemRepresentation, heldPath.fileSystemRepresentation) == 0);
+    NSDictionary *whileAbsent = nil;
+    @try { whileAbsent = RegistryStatus(@"status.one"); }
+    @finally { CHECK(rename(heldPath.fileSystemRepresentation, path.fileSystemRepresentation) == 0); }
+    CHECK([whileAbsent isEqual:receipt]);
+    CHECK(Constructors() == constructors && [snapshot()[@"initializations"] unsignedIntValue] == 1);
+    NSError *error = nil;
+    CHECK(SpliceKitV2LoadLegacy([root stringByAppendingPathComponent:@"fixture2.dylib"], @"legacy.status", nil, &error));
+    CHECK(StatusError(RegistryStatus(@"legacy.status")) == SpliceKitPluginNotInstalledV2);
+    CHECK(!SpliceKitPluginInstallPinnedV2([root stringByAppendingPathComponent:@"fixture3.dylib"], @"failed.status", root, &error));
+    CHECK(error.code == SpliceKitPluginInitErrorV2);
+    CHECK(StatusError(RegistryStatus(@"failed.status")) == SpliceKitPluginNotInstalledV2);
+    int pair[2]; CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    struct timeval timeout = {5, 0}; setsockopt(pair[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    int server = pair[0]; dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        SpliceKitV2ServeClientFd(server, ^NSDictionary *(NSDictionary *request) { CHECK(NO); return nil; });
+        dispatch_semaphore_signal(finished);
+    });
+    Write(pair[1], @{@"id": @70, @"method": @"debug.loadPlugin",
+        @"params": @{@"action": @"status", @"mode": @"pinnedV2", @"pluginId": @"status.one"}});
+    NSDictionary *wire = Read(pair[1]); CHECK([wire[@"id"] intValue] == 70);
+    CHECK([wire[@"result"] isEqual:receipt]);
+    Write(pair[1], @{@"id": @71, @"method": @"debug.loadPlugin",
+        @"params": @{@"action": @"status", @"mode": @"pinnedV2", @"pluginId": @"missing"}});
+    wire = Read(pair[1]); CHECK([wire[@"id"] intValue] == 71);
+    CHECK(StatusError(wire) == SpliceKitPluginNotInstalledV2);
+    int requestId = 72;
+    for (NSDictionary *params in invalid) {
+        Write(pair[1], @{@"id": @(requestId), @"method": @"debug.loadPlugin", @"params": params});
+        wire = Read(pair[1]); CHECK([wire[@"id"] intValue] == requestId++);
+        CHECK(StatusError(wire) == SpliceKitPluginInvalidArgumentV2);
+    }
+    close(pair[1]); Wait(finished); MainFence();
+    CHECK([snapshot()[@"closes"] unsignedIntValue] == 0); // Status created no owner request context.
+    CHECK([snapshot()[@"initializations"] unsignedIntValue] == 1);
+    SpliceKitV2CloseAllConnections(); MainFence();
+    CHECK(StatusError(RegistryStatus(@"status.one")) == SpliceKitPluginNotInstalledV2);
+    checks = 9;
+}
 static void Contexts(void) {
     Install(); Endpoint *a = Open(); Endpoint *b = Open();
     NSDictionary *one = Dispatch(a, @{@"slot": @"a"})[@"result"];
@@ -246,7 +323,8 @@ int main(int argc, const char **argv) {
         dispatch_async(dispatch_get_global_queue(0, 0), ^{
             @autoreleasepool {
                 if ([which isEqual:@"loader"]) Loader(); else if ([which isEqual:@"contexts"]) Contexts();
-                else if ([which isEqual:@"events"]) Events(); else if ([which isEqual:@"framing"]) Framing(); else CHECK(NO);
+                else if ([which isEqual:@"events"]) Events(); else if ([which isEqual:@"framing"]) Framing();
+                else if ([which isEqual:@"status"]) Status(); else CHECK(NO);
                 SpliceKitV2CloseAllConnections(); MainFence();
                 NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"case": which, @"behaviorGroups": @(checks), @"status": @"passed"} options:0 error:NULL];
                 fwrite(json.bytes, 1, json.length, stdout); fputc('\n', stdout); fflush(stdout); exit(0);

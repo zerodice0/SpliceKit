@@ -9,10 +9,12 @@ import shlex
 import subprocess
 import time
 
+CASES = ("loader", "contexts", "events", "framing", "status")
 parser = argparse.ArgumentParser()
 parser.add_argument("--output", required=True, type=Path)
-parser.add_argument("--case", action="append", choices=["loader", "contexts", "events", "framing"])
+parser.add_argument("--case", action="append", choices=CASES)
 args = parser.parse_args()
+cases = args.case or CASES
 out = args.output.resolve()
 if str(out).startswith(("/tmp/", "/private/tmp/")):
     parser.error("use a helper-managed agent-work output directory")
@@ -75,9 +77,13 @@ for kind in (1, 2, 3):
     build(out / f"fixture{kind}.dylib", [tests / "Fixture.m"],
           ["-dynamiclib", f"-DFIXTURE_KIND={kind}", f"-DFIXTURE_FAIL={int(kind == 3)}", str(lib)],
           f"compile-fixture{kind}", [lib])
+if "status" in cases:
+    build(out / "status-fixture.dylib", [tests / "StatusFixture.m"],
+          ["-dynamiclib", str(lib)], "compile-status-fixture", [lib])
 build(out / "harness", [tests / "Harness.m"], [str(lib)], "compile-harness", [lib])
 build(out / "plugin-v2-helper", [tests / "Helper.m"], [str(lib)], "compile-integration-helper", [lib])
-for name in ("alias.dylib", "hardlink.dylib", "copy.dylib", "uuid-alias.dylib"):
+alias_names = ("alias.dylib", "hardlink.dylib", "copy.dylib", "uuid-alias.dylib") if "loader" in cases else ()
+for name in alias_names:
     alias = out / name
     if alias.exists() or alias.is_symlink():
         continue
@@ -87,7 +93,7 @@ for name in ("alias.dylib", "hardlink.dylib", "copy.dylib", "uuid-alias.dylib"):
         os.link(out / "fixture1.dylib", alias)
     else:
         alias.write_bytes((out / "fixture1.dylib").read_bytes() + (b"uuid-alias" if name == "uuid-alias.dylib" else b""))
-for case in args.case or ("loader", "contexts", "events", "framing"):
+for case in cases:
     env = dict(os.environ, SPLICEKIT_FIXTURE_LOG=str(run / (case + "-constructors.log")))
     execute([out / "harness", out, case], "behavior-" + case, env)
 execute(["nm", "-gU", lib], "boundary-exports")
