@@ -16,6 +16,7 @@
 #import "SpliceKit.h"
 #import "SpliceKitLua.h"
 #import "SpliceKitPluginAPI.h"
+#import "SpliceKitPluginV2.h"
 #import <dlfcn.h>
 
 // The universal dispatcher (defined in SpliceKitServer.m)
@@ -24,8 +25,6 @@ extern NSDictionary *SpliceKit_handleRequest(NSDictionary *request);
 // Current API version. Increment when adding new fields to SpliceKitPluginAPI.
 static const int kPluginAPIVersion = 1;
 
-// Track loaded native plugin handles for unloading
-static NSMutableDictionary<NSString *, NSValue *> *sNativePluginHandles = nil;
 
 // ============================================================================
 #pragma mark - Manifest Parsing
@@ -56,9 +55,9 @@ static BOOL SpliceKitPlugins_validateManifest(NSDictionary *manifest, NSString *
     }
 
     NSNumber *apiVersion = manifest[@"apiVersion"];
-    if (apiVersion && [apiVersion intValue] > kPluginAPIVersion) {
+    if (apiVersion && [apiVersion intValue] > 2) {
         SpliceKit_log(@"[Plugin] %@ requires apiVersion %@ (we support %d), skipping",
-                      manifest[@"id"], apiVersion, kPluginAPIVersion);
+                      manifest[@"id"], apiVersion, 2);
         return NO;
     }
 
@@ -70,10 +69,16 @@ static BOOL SpliceKitPlugins_validateManifest(NSDictionary *manifest, NSString *
 // ============================================================================
 
 static NSArray<NSDictionary *> *SpliceKitPlugins_sortByDependencies(NSArray<NSDictionary *> *manifests) {
-    // Build a lookup by plugin ID
     NSMutableDictionary<NSString *, NSDictionary *> *byId = [NSMutableDictionary dictionary];
+    NSMutableSet<NSString *> *duplicates = [NSMutableSet new];
     for (NSDictionary *m in manifests) {
-        byId[m[@"id"]] = m;
+        NSString *pluginId = m[@"id"];
+        if (byId[pluginId]) [duplicates addObject:pluginId];
+        byId[pluginId] = m;
+    }
+    for (NSString *pluginId in duplicates) {
+        [byId removeObjectForKey:pluginId];
+        SpliceKit_log(@"[Plugin] Rejecting duplicate manifest ID: %@", pluginId);
     }
 
     NSMutableArray<NSDictionary *> *sorted = [NSMutableArray array];
@@ -150,28 +155,18 @@ static BOOL SpliceKitPlugins_loadNative(NSDictionary *manifest, NSString *plugin
         return NO;
     }
 
-    void *handle = dlopen([fullPath UTF8String], RTLD_NOW | RTLD_LOCAL);
-    if (!handle) {
-        const char *err = dlerror();
-        SpliceKit_log(@"[Plugin] dlopen failed for %@: %s", manifest[@"id"], err ?: "unknown");
-        return NO;
-    }
-
-    // Look up the init function
-    SpliceKitPluginInitFunc initFunc = (SpliceKitPluginInitFunc)dlsym(handle, "SpliceKitPlugin_init");
-    if (!initFunc) {
-        SpliceKit_log(@"[Plugin] No SpliceKitPlugin_init symbol in %@", manifest[@"id"]);
-        dlclose(handle);
-        return NO;
-    }
-
-    // Build the data path
+    NSString *pluginId = manifest[@"id"];
     NSString *dataPath = [pluginDir stringByAppendingPathComponent:@"data"];
     [[NSFileManager defaultManager] createDirectoryAtPath:dataPath
                               withIntermediateDirectories:YES attributes:nil error:nil];
 
     // Build the API struct
-    NSString *pluginId = manifest[@"id"];
+    if ([manifest[@"apiVersion"] intValue] == 2) {
+        NSError *error = nil;
+        BOOL installed = SpliceKitPluginInstallPinnedV2(fullPath, pluginId, dataPath, &error) != nil;
+        if (!installed) SpliceKit_log(@"[Plugin] v2 install failed: %@", error.localizedDescription);
+        return installed;
+    }
     SpliceKitPluginAPI api = {
         .apiVersion = kPluginAPIVersion,
         .pluginId = [pluginId UTF8String],
@@ -190,15 +185,16 @@ static BOOL SpliceKitPlugins_loadNative(NSDictionary *manifest, NSString *plugin
         .callMethod = SpliceKit_handleRequest,
     };
 
-    // Call the plugin's init
-    initFunc(&api);
-
-    // Store the handle
-    if (!sNativePluginHandles) sNativePluginHandles = [NSMutableDictionary dictionary];
-    sNativePluginHandles[pluginId] = [NSValue valueWithPointer:handle];
-
-    SpliceKit_log(@"[Plugin] Loaded native plugin: %@", pluginId);
-    return YES;
+    NSError *error = nil;
+    BOOL loaded = SpliceKitV2LoadLegacy(fullPath, pluginId, ^BOOL(void *handle) {
+        SpliceKitPluginInitFunc initFunc = (SpliceKitPluginInitFunc)dlsym(handle, "SpliceKitPlugin_init");
+        if (!initFunc) return NO;
+        SpliceKitPluginAPI localAPI = api;
+        initFunc(&localAPI);
+        return YES;
+    }, &error);
+    if (!loaded) SpliceKit_log(@"[Plugin] Native install failed: %@", error.localizedDescription);
+    return loaded;
 }
 
 // ============================================================================
@@ -206,6 +202,7 @@ static BOOL SpliceKitPlugins_loadNative(NSDictionary *manifest, NSString *plugin
 // ============================================================================
 
 static BOOL SpliceKitPlugins_loadLua(NSDictionary *manifest, NSString *pluginDir) {
+    return SpliceKitV2RunLua(manifest[@"id"], ^BOOL{
     NSDictionary *entry = manifest[@"entry"];
     NSString *luaEntry = entry[@"lua"];
     if (!luaEntry) return NO;
@@ -243,6 +240,7 @@ static BOOL SpliceKitPlugins_loadLua(NSDictionary *manifest, NSString *pluginDir
 
     SpliceKit_log(@"[Plugin] Loaded Lua plugin: %@", pluginId);
     return YES;
+    });
 }
 
 // ============================================================================
@@ -307,6 +305,10 @@ void SpliceKitPlugins_loadAll(void) {
     // Load each plugin
     for (NSDictionary *manifest in sorted) {
         NSString *pluginId = manifest[@"id"];
+        if (SpliceKitV2PluginIsProtected(pluginId)) {
+            SpliceKit_log(@"[Plugin] Refusing protected plugin reload: %@", pluginId);
+            continue;
+        }
         NSString *pluginDir = manifest[@"_dir"];
 
         SpliceKit_log(@"[Plugin] Loading %@ v%@ (%@)",
@@ -340,6 +342,9 @@ void SpliceKitPlugins_loadAll(void) {
 }
 
 NSDictionary *SpliceKitPlugins_reloadPlugin(NSString *pluginId) {
+    if (SpliceKitV2PluginIsProtected(pluginId)) {
+        return @{@"error": @"process-lifetime protected plugin cannot reload"};
+    }
     NSString *appSupport = [NSSearchPathForDirectoriesInDomains(
         NSApplicationSupportDirectory, NSUserDomainMask, YES) firstObject];
     NSString *pluginsDir = [appSupport stringByAppendingPathComponent:@"SpliceKit/plugins"];

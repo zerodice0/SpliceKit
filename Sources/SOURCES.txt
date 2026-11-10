@@ -34,6 +34,7 @@ SpliceKitTimelineOverview.m
 SpliceKitLua.m
 SpliceKitLuaPanel.m
 SpliceKitPlugins.m
+SpliceKitPluginV2.m
 SpliceKitMixerPanel.m
 SpliceKitSidebarCoalesce.m
 SpliceKitTimelineInteractionSuspend.m

@@ -139,10 +139,6 @@ void SpliceKit_installAsync(void);
 NSDictionary *SpliceKit_asyncDispatch(NSString *method,
                                        NSDictionary *params,
                                        NSDictionary *(^handler)(NSDictionary *));
-void SpliceKit_asyncSetCurrentFd(int fd);
-int  SpliceKit_asyncCurrentFd(void);
-void SpliceKit_asyncCleanupFd(int fd);
-BOOL SpliceKit_asyncFdWantsEvent(int fd, NSString *eventType);
 
 #pragma mark - Server
 

@@ -6,6 +6,13 @@ notarization ticket, and Sparkle signature live on the
 Sparkle users are notified automatically; manual download is available from the
 same page or via `appcast.xml`.
 
+## [Unreleased]
+
+### Added
+- Pinned native plugin v2 with SDK-owned image admission, live connection/request
+  contexts, targeted bounded event queues, subscription ACK barriers and
+  disconnect invalidation. See [the v2 contract](docs/PLUGIN_V2.md).
+
 ## [3.3.9] — 2026-08-29
 
 ### Added
