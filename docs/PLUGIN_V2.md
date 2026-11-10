@@ -91,7 +91,26 @@ SDK는 완전히 framing된 transport 요청마다 opaque context를 생성하�
 
 wire event는 `{jsonrpc:"2.0",method:"event",params:{type:<eventName>,data:<payload>}}`입니다. Motion은 `fcpAgent.media.existingXMLPreparation.completed` 하나를 사용합니다. SDK는 그 context의 단일 연결에만 enqueue하며 immutable NDJSON bytes를 보관합니다. 성공은 peer 수신·native wait 반환·XML 성공의 증명이 아닙니다.
 
-`events.subscribe`는 기존 patterns exact/wildcard 형식을 유지합니다. result는 `status:"subscribed", patterns:[문자열], connectionId:문자열, connectionGeneration:decimal문자열, subscriptionId:UUID문자열`입니다. ACK frame이 동일 writer queue에 들어간 뒤에만 subscription이 active입니다. prepare ACK 이전 event는 여전히 가능하므로 제품 demux가 필요합니다. `events.unsubscribe`는 먼저 subscription을 철회하고 미전송 subscription frame을 폐기한 뒤 `status:"unsubscribed"` ACK를 같은 writer에 넣습니다. 이미 admitted된 write는 되돌리지 못하지만 뒤에 넣은 unsubscribe ACK를 추월하지 못합니다.
+`events.subscribe`는 기존 patterns exact/wildcard 형식을 유지합니다. result는 `status:"subscribed", patterns:[문자열], connectionId:문자열, connectionGeneration:decimal문자열, subscriptionId:UUID문자열`입니다. ACK frame이 동일 writer queue에 들어간 뒤에만 subscription이 active입니다. prepare ACK와 completion event는 어느 순서로 도착해도 유효하며 특정 순서를 강제하지 않습니다.
+
+`events.unsubscribe`의 result exact key는 `status, connectionId, connectionGeneration`
+세 개이며 `status`는 문자열 `unsubscribed`입니다. `connectionId`는 SDK가 발급한
+동일 live connection의 비어 있지 않은 opaque 문자열이고, `connectionGeneration`은
+canonical unsigned-decimal 문자열(`0` 또는 `[1-9][0-9]*`)입니다.
+`patterns`와 `subscriptionId`는 없습니다. 이미 unsubscribe된 연결에서도 같은
+connection identity pair를 반환하며 subscribe/unsubscribe가 이 pair를 바꾸지 않습니다.
+
+Motion consumer는 같은 연결의 성공 subscribe ACK에서 보관한 두 문자열과
+unsubscribe ACK의 pair가 byte-for-byte 일치해야 합니다. 추가·누락 key, 잘못된
+type/status, 비정규 generation과 old/foreign pair를 거부합니다. 비교 전에 숫자로
+변환하거나 정규화하지 않으며 필드를 무시하거나 추가 RPC·retry·reconnect·재구독으로
+우회하지 않습니다. 기존 bootstrap/readiness/cleanup 예산은 그대로입니다.
+이 pair로 owner/request-context/native 권한이나 source 성공을 합성하지 않습니다.
+
+unsubscribe는 subscription을 먼저 철회하고 아직 전송이 시작되지 않은 subscription
+frame을 폐기한 뒤 같은 writer에 ACK를 넣습니다. 이미 부분 전송된 frame은 ACK보다
+먼저 완료될 수 있지만 ACK 뒤로 넘어가지 않습니다. 이는 기존 writer/ACK 계약의
+서술 보완이며 runtime wire 형식 변경이나 새 실행·재검증 허가가 아닙니다.
 
 연결당 queued event/control bytes는 1MiB, frame은256개, 개별 frame은1MiB로 제한합니다. 포화 시 event는 queueFull이며 필수 ACK/response enqueue 실패는 연결을 terminal close합니다. writer는 자기 duplicated socket descriptor를 소유하며 dispatch source가 nonblocking send를 처리합니다. reader descriptor가 재사용돼도 old writer가 새 socket에 쓰지 않습니다. close는 generation/context/subscription을 먼저 철회하고 queue를 폐기한 뒤 socket을 shutdown합니다. callback은 main에 비동기로, 그 owner가 context를 받은 연결마다 한 번 전달됩니다. main은 writer drain을 기다리지 않습니다.
 

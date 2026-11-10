@@ -23,6 +23,8 @@ same page or via `appcast.xml`.
   helpers, including general methods registered through the legacy table in initV2.
 - Roll back failed v2 init legacy mutations by thread-scoped record/reservation
   identity without removing preexisting or concurrent foreign registrations.
+- Document the existing three-key `events.unsubscribe` ACK and strict same-connection
+  identity matching without changing SDK runtime wire format or execution budgets.
 
 ## [3.3.9] — 2026-08-29
 
