@@ -21,6 +21,8 @@ same page or via `appcast.xml`.
 - Annotate public handler parameters and the v2 error domain for strict nullability consumers.
 - Share the production plugin registry and ordinary RPC dispatch with FCP-free
   helpers, including general methods registered through the legacy table in initV2.
+- Roll back failed v2 init legacy mutations by thread-scoped record/reservation
+  identity without removing preexisting or concurrent foreign registrations.
 
 ## [3.3.9] — 2026-08-29
 
