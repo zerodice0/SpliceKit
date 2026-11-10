@@ -329,7 +329,9 @@ NSDictionary *SpliceKitPluginInstallPinnedV2(NSString *path, NSString *pluginId,
                     owner.provider = provider;
                     [sLock lock];
                     BOOL present = NO;
-                    for (NSDictionary *r in sImages) if (SameImage(provider, r[@"image"])) { present = YES; break; }
+                    for (NSMutableDictionary *r in sImages) if (SameImage(provider, r[@"image"])) {
+                        r[@"pinned"] = @YES; present = YES;
+                    }
                     if (!present) [sImages addObject:[@{@"image": provider, @"pluginId": @"", @"pinned": @YES,
                         @"state": @"provider", @"handle": [NSValue valueWithPointer:providerHandle]} mutableCopy]];
                     [sLock unlock];
@@ -838,11 +840,12 @@ void SpliceKitV2ServeClientFd(int fd, NSDictionary *(^fallback)(NSDictionary *))
                         if (SpliceKitV2SubscriptionRequest(c, request)) continue;
                         BOOL handled = NO;
                         NSDictionary *value;
-                        if ([method isEqual:@"debug.loadPlugin"] && [params[@"action"] isEqual:@"status"]) {
-                            // Registry-only status never enters the legacy FCP prelude
-                            // and never allocates a plugin request context.
-                            NSDictionary *status = SpliceKitV2DebugLoad(params);
-                            value = status[@"error"] ? status : @{@"result": status};
+                        if ([method isEqual:@"debug.loadPlugin"] &&
+                            (params[@"mode"] || [params[@"action"] isEqual:@"status"])) {
+                            // Explicit v2 loader requests never enter the legacy
+                            // FCP prelude or allocate a plugin request context.
+                            NSDictionary *loader = SpliceKitV2DebugLoad(params);
+                            value = loader[@"error"] ? loader : @{@"result": loader};
                             handled = YES;
                         } else value = SpliceKitV2DispatchMethod(c, method, params, 20.0, &handled);
                         if (!handled) value = fallback(request);

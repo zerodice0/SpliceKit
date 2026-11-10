@@ -130,6 +130,26 @@ static NSInteger StatusError(NSDictionary *value) {
 static NSDictionary *RegistryStatus(NSString *pluginId) {
     return SpliceKitV2DebugLoad(@{@"action": @"status", @"mode": @"pinnedV2", @"pluginId": pluginId});
 }
+static void ProviderPin(void) {
+    Dl_info info; CHECK(dladdr((const void *)&SpliceKitPluginInstallPinnedV2, &info));
+    NSString *provider = @(info.dli_fname);
+    NSError *error = nil;
+    CHECK(SpliceKitV2LoadLegacy(provider, @"legacy.provider", nil, &error));
+    CHECK(!SpliceKitV2PluginIsProtected(@"legacy.provider"));
+    NSDictionary *receipt = SpliceKitPluginInstallPinnedV2(first, @"provider-pin.fixture", root, &error);
+    CHECK(receipt && !error);
+    CHECK([receipt[@"loaderGuardPolicy"] isEqual:@"allSdkLoaderAliases"]);
+    CHECK(SpliceKitV2PluginIsProtected(@"legacy.provider"));
+    NSString *alias = [root stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    CHECK(symlink(provider.fileSystemRepresentation, alias.fileSystemRepresentation) == 0);
+    for (NSString *path in @[provider, alias]) {
+        NSDictionary *result = SpliceKitV2DebugLoad(@{@"action": @"unload", @"path": path});
+        CHECK(StatusError(result) == SpliceKitPluginProtectedV2);
+        CHECK(SpliceKitV2PluginIsProtected(@"legacy.provider"));
+        CHECK([RegistryStatus(@"provider-pin.fixture") isEqual:receipt]);
+    }
+    checks = 3;
+}
 static void Status(void) {
     CHECK(StatusError(RegistryStatus(@"missing")) == SpliceKitPluginNotInstalledV2);
     CHECK(Constructors() == 0);
@@ -324,7 +344,7 @@ int main(int argc, const char **argv) {
             @autoreleasepool {
                 if ([which isEqual:@"loader"]) Loader(); else if ([which isEqual:@"contexts"]) Contexts();
                 else if ([which isEqual:@"events"]) Events(); else if ([which isEqual:@"framing"]) Framing();
-                else if ([which isEqual:@"status"]) Status(); else CHECK(NO);
+                else if ([which isEqual:@"status"]) Status(); else if ([which isEqual:@"provider-pin"]) ProviderPin(); else CHECK(NO);
                 SpliceKitV2CloseAllConnections(); MainFence();
                 NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"case": which, @"behaviorGroups": @(checks), @"status": @"passed"} options:0 error:NULL];
                 fwrite(json.bytes, 1, json.length, stdout); fputc('\n', stdout); fflush(stdout); exit(0);

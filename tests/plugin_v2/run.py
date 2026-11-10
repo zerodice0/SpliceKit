@@ -7,9 +7,10 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import time
 
-CASES = ("loader", "contexts", "events", "framing", "status")
+CASES = ("loader", "contexts", "events", "framing", "status", "provider-pin", "load-wire")
 parser = argparse.ArgumentParser()
 parser.add_argument("--output", required=True, type=Path)
 parser.add_argument("--case", action="append", choices=CASES)
@@ -95,7 +96,8 @@ for name in alias_names:
         alias.write_bytes((out / "fixture1.dylib").read_bytes() + (b"uuid-alias" if name == "uuid-alias.dylib" else b""))
 for case in cases:
     env = dict(os.environ, SPLICEKIT_FIXTURE_LOG=str(run / (case + "-constructors.log")))
-    execute([out / "harness", out, case], "behavior-" + case, env)
+    command = [sys.executable, str(tests / "wire_load.py"), str(out)] if case == "load-wire" else [out / "harness", out, case]
+    execute(command, "behavior-" + case, env)
 execute(["nm", "-gU", lib], "boundary-exports")
 (run / "results.json").write_text(json.dumps(records, indent=2) + "\n")
 print("Evidence:", run)

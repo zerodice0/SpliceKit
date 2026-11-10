@@ -24,8 +24,7 @@ int main(int argc, const char **argv) {
             @autoreleasepool {
                 SpliceKitV2ServeClientFd(fd, ^NSDictionary *(NSDictionary *request) {
                     if ([request[@"method"] isEqual:@"debug.loadPlugin"]) {
-                        NSDictionary *value = SpliceKitV2DebugLoad(request[@"params"]);
-                        return value[@"error"] ? value : @{@"result": value};
+                        fprintf(stderr, "unexpected legacy loader fallback\n"); abort();
                     }
                     return @{@"error": @{@"code": @(-32601), @"message": @"FCP builtin unavailable in headless helper"}};
                 });
