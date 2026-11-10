@@ -1,4 +1,5 @@
 #import "SpliceKitPluginV2.h"
+#import "SpliceKitPluginRegistry.h"
 #import "SpliceKit.h"
 #import "SpliceKitSentry.h"
 #import <CommonCrypto/CommonDigest.h>
@@ -25,6 +26,7 @@ static NSLock *sLock;
 static NSMutableArray *sImages;
 static NSMutableDictionary *sMethods;
 static NSMutableSet *sLegacyNames;
+static NSMutableDictionary<NSString *, NSObject *> *sLegacyRevisions;
 static NSMutableSet *sLuaIds;
 static NSMutableSet *sConnections;
 static NSString *sGeneration;
@@ -91,6 +93,7 @@ static void State(void) {
         sImages = [NSMutableArray new];
         sMethods = [NSMutableDictionary new];
         sLegacyNames = [NSMutableSet new];
+        sLegacyRevisions = [NSMutableDictionary new];
         sLuaIds = [NSMutableSet new];
         sConnections = [NSMutableSet new];
         sGeneration = NSUUID.UUID.UUIDString;
@@ -352,14 +355,20 @@ NSDictionary *SpliceKitPluginInstallPinnedV2(NSString *path, NSString *pluginId,
                         else {
                             SpliceKitPluginAPI legacy = LegacyAPI(owner);
                             NSError *initError = nil;
-                            ok = entry(&legacy, &sHost, owner, &initError);
-                            if (!ok) Fail(error, SpliceKitPluginInitErrorV2, @"initV2 rejected installation");
+                            SpliceKitLegacyInitScope *scope = SpliceKit_beginLegacyPluginInit(owner);
+                            @try {
+                                ok = entry(&legacy, &sHost, owner, &initError);
+                                if (!ok) Fail(error, SpliceKitPluginInitErrorV2, @"initV2 rejected installation");
+                            } @finally {
+                                SpliceKit_endLegacyPluginInit(scope, ok);
+                            }
                         }
                     }
                 }
             }
         }
     } @catch (NSException *exception) {
+        ok = NO;
         Fail(error, SpliceKitPluginExceptionV2, @"plugin installation exception");
     } @finally {
         close(fd);
@@ -714,11 +723,43 @@ void SpliceKitV2Broadcast(NSDictionary *event) {
 BOOL SpliceKitV2HasMethod(NSString *method) {
     State(); [sLock lock]; BOOL exists = sMethods[method] != nil; [sLock unlock]; return exists;
 }
-BOOL SpliceKitV2SetLegacyMethod(NSString *method, dispatch_block_t mutation) {
+BOOL SpliceKitV2MutateLegacyMethod(NSString *method,
+    void (^mutation)(NSObject *, NSObject *, BOOL)) {
     State(); [sLock lock];
-    BOOL ok = sMethods[method] == nil;
-    if (ok) { [sLegacyNames addObject:method]; mutation(); }
-    [sLock unlock]; return ok;
+    @try {
+        if (sMethods[method]) return NO;
+        NSObject *previous = sLegacyRevisions[method];
+        BOOL wasReserved = [sLegacyNames containsObject:method];
+        NSObject *revision = [NSObject new];
+        sLegacyRevisions[method] = revision;
+        [sLegacyNames addObject:method];
+        mutation(previous, revision, wasReserved);
+        return YES;
+    } @finally {
+        [sLock unlock];
+    }
+}
+BOOL SpliceKitV2SetLegacyMethod(NSString *method, dispatch_block_t mutation) {
+    return SpliceKitV2MutateLegacyMethod(method, ^(NSObject *previous, NSObject *revision, BOOL wasReserved) {
+        mutation();
+    });
+}
+BOOL SpliceKitV2RestoreLegacyMethod(NSString *method, NSObject *revision,
+    NSObject *previousRevision, BOOL wasReserved, BOOL (^restore)(void)) {
+    State(); [sLock lock];
+    @try {
+        if (sMethods[method]) return NO;
+        BOOL restored = restore();
+        if (restored && sLegacyRevisions[method] == revision) {
+            if (previousRevision) sLegacyRevisions[method] = previousRevision;
+            else [sLegacyRevisions removeObjectForKey:method];
+            if (wasReserved) [sLegacyNames addObject:method];
+            else [sLegacyNames removeObject:method];
+        }
+        return restored;
+    } @finally {
+        [sLock unlock];
+    }
 }
 NSDictionary *SpliceKitV2Metadata(void) {
     State(); [sLock lock]; NSMutableDictionary *result = [NSMutableDictionary new];

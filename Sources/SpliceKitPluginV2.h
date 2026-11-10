@@ -17,6 +17,10 @@ NSDictionary *SpliceKitV2DispatchMethod(SpliceKitConnectionV2 *connection,
     NSString *method, NSDictionary *params, NSTimeInterval timeout, BOOL *handled);
 BOOL SpliceKitV2HasMethod(NSString *method);
 BOOL SpliceKitV2SetLegacyMethod(NSString *method, dispatch_block_t mutation);
+BOOL SpliceKitV2MutateLegacyMethod(NSString *method,
+    void (^mutation)(NSObject *previousRevision, NSObject *revision, BOOL wasReserved));
+BOOL SpliceKitV2RestoreLegacyMethod(NSString *method, NSObject *revision,
+    NSObject *previousRevision, BOOL wasReserved, BOOL (^restore)(void));
 NSDictionary *SpliceKitV2Metadata(void);
 
 // Shared admission for every SDK loader, including legacy/debug bundles.
