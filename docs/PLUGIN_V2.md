@@ -110,8 +110,10 @@ SDK provider가 먼저 legacy 경로로 registry에 등록되어 있더라도 v2
 main-request/context 권한이 필요한 경로이며 일반 handler에는 그 권한을 합성하지 않습니다.
 
 `SpliceKitPluginRegistry.m` 하나가 SDK와 FCP-free core의 register/unregister, handler
-copy/lookup, metadata와 일반 dispatch를 소유합니다. mutation은 기존
-`SpliceKitV2SetLegacyMethod` 보호를 거치며 handler는 lookup lock을 푼 뒤 실행합니다.
+copy/lookup, metadata와 일반 dispatch를 소유합니다. mutation은
+`SpliceKitV2SetLegacyMethod`와 공유하는 sLock guard를 거칩니다. SDK mutation block은
+sLock 안에서, handler copy·metadata의 shallow copy는 추가로 registry monitor 안에서
+실행됩니다. 실제 plugin handler 호출은 두 lock을 해제한 뒤 실행합니다.
 params 정규화와 일반 RPC 오류 형식도 공유합니다. scalar error는 최상위 `error`,
 dictionary error는 기존 일반 RPC와 같이 `result.error`를 유지합니다. canonical v2
 loader의 최상위 오류 형식이나 owned-context 우선순위를 바꾸지 않습니다.
@@ -120,6 +122,27 @@ loader의 최상위 오류 형식이나 owned-context 우선순위를 바꾸지 
 inherited-FD `ServeClientFd`를 통해 상태 변경, metadata copy, callback 중 재등록/해제,
 일반 오류 형식과 owned method의 교체/해제 거부를 검증합니다. 제품 교차 smoke를
 대신하거나 재실행하는 검증은 아닙니다.
+
+### initV2 실패 rollback
+
+동기 entry에서 수행한 일반 method mutation도 실패 후 method 철회 보장에 포함됩니다.
+SDK는 실제 owner와 entry 실행 thread에 한정된 init scope를 만들고, 성공·NO·예외
+모두 finally에서 scope를 해제합니다. 이는 owned request context나 별도 native 권한이
+아닙니다. NO/예외이면 해당 scope의 mutation을 역순으로 compare-and-restore합니다.
+
+SDK가 발급한 실제 record/reservation revision을 따로 비교하므로 실패한 entry가
+기존 handler·metadata를 덮거나 해제했더라도 원래 binding을 복원합니다. 이후의
+foreign-thread 교체/해제는 덮지 않습니다. 다른 thread가 이름예약만 갱신한 경우에도
+자기 실패 handler·metadata는 철회하되 그 외부 예약은 보존합니다. 자기 revision이
+여전히 현재인 신규 예약만 이전 상태로 되돌립니다.
+
+별도 thread로 넘긴 bare legacy 호출에 init 귀속을 암묵 전파하거나 전역 owner를
+추정하지 않습니다. 그러한 호출은 기존 외부/v1 호출로 남으며 owned-context 권한을
+얻지 않습니다. explicit owner를 받는 owned API의 실패 정리는 그대로 유지합니다.
+
+`--case init-rollback-wire`는 실제 NO/throw, prior binding 복원, pthread의 결정적
+same-name 교체/해제, reservation-only 경합, 후속 entry의 이름 재사용과 scope 해제를
+검증합니다. sleep·poll·제품 교차 smoke는 사용하지 않습니다.
 
 ## 오프라인 검증
 
