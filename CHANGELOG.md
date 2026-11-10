@@ -15,6 +15,10 @@ same page or via `appcast.xml`.
 - Read-only pinned-v2 registry status receipts, with an explicit bounded Motion
   fresh/existing-pair bootstrap contract and no fallback installation.
 
+### Fixed
+- Permanently protect an SDK provider already admitted through the legacy loader.
+- Return canonical top-level pinned-v2 load errors before legacy RPC wrapping.
+
 ## [3.3.9] — 2026-08-29
 
 ### Added

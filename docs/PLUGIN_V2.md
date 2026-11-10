@@ -14,6 +14,10 @@ load에는 위 다섯 키가 모두 필요하며 추가 키와 잘못된 action/
 
 제품 entry는 public header의 `SpliceKitPluginInitFuncV2` 서명입니다. table 순서는 `abiVersion, structSize, copyCapabilities, registerMainRequestMethod, copyRequestIdentity, enqueueRequestEvent, setConnectionClosedHandler`이며 version은2, size는 SDK header의 sizeof입니다. 제품은 table·문자열·block을 보관할 때 복사하고 owner/context를 strong으로 보관합니다. `copy*`는 immutable NSDictionary의 +1 반환이며 `NS_RETURNS_RETAINED`를 명시합니다. 그 외 반환 객체는 +0입니다.
 
+명시적인 v2 loader 요청은 실제 transport가 legacy fallback·FCP 전처리·plugin context
+생성 전에 처리합니다. 성공은 `result`, 실패는 최상위 `error`로 반환하며 `result.error`로
+감싸지 않습니다. mode가 없는 기존 v1 load/unload 경로의 오류 동작은 바꾸지 않습니다.
+
 ### Read-only installed status
 
 이미 설치된 v2 image는 같은 route의 다음 exact 세 키로만 조회합니다.
@@ -89,6 +93,10 @@ wire event는 `{jsonrpc:"2.0",method:"event",params:{type:<eventName>,data:<payl
 
 manifest·debug dylib/bundle·reload/unload가 같은 admission registry를 사용합니다. 경로·device/inode·전체 파일 SHA·Mach-O UUID·plugin ID를 preflight하고 constructor 이전 예약을 수행합니다. init/constructor/callback을 호출하면서 registry lock을 보유하지 않습니다. 진행 중 중첩 install은 busy/duplicate로 거부합니다. SDK provider와 설치 image의 실제 handle을 process lifetime 동안 보유하며 SDK alias unload/reload/registry-only remove를 거부합니다. SDK 외부 native 코드가 직접 호출한 dlopen/dlclose를 차단하는 보장은 아닙니다. file identity가 loader 사용 시점까지 바뀌면 실패하며 이미 실행한 constructor의 rollback을 주장하지 않습니다.
 
+SDK provider가 먼저 legacy 경로로 registry에 등록되어 있더라도 v2 설치 시 기존의
+모든 일치 record를 lock 안에서 영구 pin으로 승격합니다. 별도 handle이 살아 있다는
+이유만으로 alias unload/record 제거를 허용하지 않습니다.
+
 ## 오프라인 검증
 
 `python3 tests/plugin_v2/run.py --output <자기 agent-work>/final-gate`가 production
@@ -115,11 +123,11 @@ stream FD 하나를 decimal argv로 받습니다. 부모가 `socketpair()`를 �
 route를 보내며 마지막에는 socket을 닫고 자식 종료를 기다립니다. listener·주소·
 포트·서비스와 SDK/FCP app constructor가 없습니다.
 
-helper는 실제 `SpliceKitV2ServeClientFd`와 main run loop를 사용합니다.
-`debug.loadPlugin` fallback은 실제 `SpliceKitV2DebugLoad`에 연결되고, v2 method와
-events는 production dispatch/queue가 처리합니다. 다른 FCP builtin은 명시적 오류를
-반환합니다. 전체 `SpliceKit_handleRequest`의 FCP 전처리를 headless로 실행했다는
-뜻은 아닙니다.
+helper는 실제 `SpliceKitV2ServeClientFd`와 main run loop를 사용합니다. canonical v2
+load/status와 v2 method/events는 production transport/dispatch/queue가 처리합니다.
+debug loader가 legacy fallback에 도달하면 helper는 trap하므로 별도 forwarding wrapper가
+production loader의 wire 오류를 가리지 않습니다. 다른 FCP builtin은 명시적 오류를
+반환하며 전체 `SpliceKit_handleRequest`의 FCP 전처리를 실행했다는 뜻은 아닙니다.
 
 제품의 public-ObjC FF stand-in을 합성하려면 `plugin-v2-helper.inputs.json`에 기록된
 동일 compile/link 명령에 제품 소유 stand-in `.m`/object를 추가하고 output만 자기
