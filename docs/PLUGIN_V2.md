@@ -162,6 +162,41 @@ BUILD_DIR=<자기 agent-work>/build SENTRY_FRAMEWORK_DIR=<준비된 경로>`로�
 make의 `-o <framework 경로>`로 고정하고, 다운로드·설치·배치 target은 실행하지 않습니다.
 오프라인 helper 성공은 실제 FCP의 event/native wait/XML 수용을 뜻하지 않습니다.
 
+### BRAW 공통 코드와 full SDK 정적 검증
+
+`ab609755188dad03601d8e4911856424df28f32f`는 SDK 독립 공통 코드 8개 원문
+block만 같은 `.mm` 안에서 이동합니다. 17개 공통 함수는 Raw SDK conditional
+밖에 있고, 전체 156개 global C 함수의 body와 signature는 변경하지 않습니다.
+AVFoundation probe는 공통 helper를 사용하며 bootstrap은 기존 UTI/AV hook의
+conditional variant 정의 뒤에 있습니다. Raw SDK 전용 구현과 기존 SDK-absent
+variant를 새 stub으로 바꾸거나 decoder/default/bundle/phase/hook 조건을 바꾸지 않습니다.
+
+이 source의 arm64·x86_64 `make all`은 각각 종료 코드 0이며, 기존에 빠졌던
+`SpliceKit_bootstrapBRAWAtLaunchPhase`와 `SpliceKit_handleBRAWAVProbe`의 C export를
+모두 생성합니다. 그러나 두 실제 image에 다음 네 own symbol이 unresolved로 남습니다.
+
+```text
+_SpliceKitBRAWLookupPathForFormatDescription
+_SpliceKitBRAW_GetScaledDimensions
+__Z13SpliceKit_logP8NSStringz
+__Z29SpliceKit_executeOnMainThreadU13block_pointerFvvE
+```
+
+기존 Makefile guard의 `^_SpliceKit_`는 이 이름들을 잡지 못하므로 make 종료 코드만으로
+own-symbol 완전성을 주장하지 않습니다. C `SpliceKit_log`와
+`SpliceKit_executeOnMainThread` export는 있지만 위 C++ binding을 충족하지 않습니다.
+따라서 이 결과는 수용 가능한 full SDK 후보가 아니며 universal image를 만들지 않았습니다.
+guard 우회·추가 source 정정·runtime/dlopen·설치·제품 교차 smoke도 수행하지 않았습니다.
+
+준비된 공식 Sentry 9.10.0 macOS framework의 실제 binary는 universal static archive입니다.
+SDK에 정적으로 링크되므로 별도 `Sentry.framework` load command를 기대하지 않습니다.
+정적 링크 성공은 Sentry 초기화·telemetry 동작이나 FCP native 수용의 증명이 아닙니다.
+
+bootstrap의 기존 Toolbox helper 호출도 그대로입니다. 다만
+`SpliceKitBRAWToolboxCheck.m`의 validator는 이미 `#if 0` 안에 있고 활성 helper는
+`YES`를 반환합니다. 이번 이동은 이 상태를 변경하지 않았으며 실제 receipt·소유권
+검증이 활성화됐거나 성공했다고 주장하지 않습니다.
+
 ### 제품 통합 helper 재사용
 
 runner의 `compile-integration-helper`가 만든 `plugin-v2-helper`는 inherited Unix
