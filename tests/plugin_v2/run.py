@@ -10,7 +10,8 @@ import subprocess
 import sys
 import time
 
-CASES = ("loader", "contexts", "events", "framing", "status", "provider-pin", "load-wire", "legacy-methods-wire")
+CASES = ("loader", "contexts", "events", "framing", "status", "provider-pin", "load-wire",
+         "legacy-methods-wire", "init-rollback-wire")
 parser = argparse.ArgumentParser()
 parser.add_argument("--output", required=True, type=Path)
 parser.add_argument("--case", action="append", choices=CASES)
@@ -74,7 +75,7 @@ def build(output, sources, extra, label, dependencies=()):
 build(lib, [repo / "Sources/SpliceKitPluginV2.m", repo / "Sources/SpliceKitPluginRegistry.m",
             repo / "Sources/SpliceKitRuntime.m", repo / "Sources/SpliceKitPlugins.m", tests / "Support.m"],
       ["-dynamiclib", "-install_name", str(lib)], "compile-production-boundary")
-if any(case != "legacy-methods-wire" for case in cases):
+if any(case not in ("legacy-methods-wire", "init-rollback-wire") for case in cases):
     for kind in (1, 2, 3):
         build(out / f"fixture{kind}.dylib", [tests / "Fixture.m"],
               ["-dynamiclib", f"-DFIXTURE_KIND={kind}", f"-DFIXTURE_FAIL={int(kind == 3)}", str(lib)],
@@ -86,6 +87,11 @@ if any(case != "legacy-methods-wire" for case in cases):
 if "legacy-methods-wire" in cases:
     build(out / "legacy-method-fixture.dylib", [tests / "LegacyMethodFixture.m"],
           ["-dynamiclib", str(lib)], "compile-legacy-method-fixture", [lib])
+if "init-rollback-wire" in cases:
+    for kind in range(4):
+        build(out / f"rollback-fixture{kind}.dylib", [tests / "InitRollbackFixture.m"],
+              ["-dynamiclib", f"-DROLLBACK_KIND={kind}", str(lib)],
+              f"compile-rollback-fixture{kind}", [lib])
 build(out / "plugin-v2-helper", [tests / "Helper.m"], [str(lib)], "compile-integration-helper", [lib])
 alias_names = ("alias.dylib", "hardlink.dylib", "copy.dylib", "uuid-alias.dylib") if "loader" in cases else ()
 for name in alias_names:
@@ -102,6 +108,8 @@ for case in cases:
     env = dict(os.environ, SPLICEKIT_FIXTURE_LOG=str(run / (case + "-constructors.log")))
     if case == "legacy-methods-wire":
         command = [sys.executable, str(tests / "wire_legacy_methods.py"), str(out)]
+    elif case == "init-rollback-wire":
+        command = [sys.executable, str(tests / "wire_init_rollback.py"), str(out)]
     elif case == "load-wire":
         command = [sys.executable, str(tests / "wire_load.py"), str(out)]
     else:
