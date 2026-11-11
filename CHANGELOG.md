@@ -25,6 +25,8 @@ same page or via `appcast.xml`.
   identity without removing preexisting or concurrent foreign registrations.
 - Document the existing three-key `events.unsubscribe` ACK and strict same-connection
   identity matching without changing SDK runtime wire format or execution budgets.
+- Bind immersive preview's shared declarations to the existing C providers in
+  Objective-C++; full SDK acceptance remains blocked by two BRAW symbols.
 
 ## [3.3.9] — 2026-08-29
 
