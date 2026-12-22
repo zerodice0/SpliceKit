@@ -1615,8 +1615,7 @@ static void SpliceKitURLImportResolveProviderURL(NSString *provider,
 
     SpliceKit_executeOnMainThread(^{
         @try {
-            id libs = ((id (*)(id, SEL))objc_msgSend)(
-                objc_getClass("FFLibraryDocument"), @selector(copyActiveLibraries));
+            id libs = SpliceKit_activeLibraries();
             if (![libs isKindOfClass:[NSArray class]] || [(NSArray *)libs count] == 0) {
                 return;
             }

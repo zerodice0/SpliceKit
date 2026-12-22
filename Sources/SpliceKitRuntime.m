@@ -13,6 +13,7 @@
 #import <AppKit/AppKit.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
+#include <stdatomic.h>
 
 #pragma mark - Safe Message Sending
 //
@@ -60,35 +61,93 @@ BOOL SpliceKit_sendMsgBool(id target, SEL selector) {
 // of a flag because multiple RPC calls can nest on the main thread.
 // Timer/notification callbacks fire with depth == 0, so breakpoints work on them.
 static _Atomic int sMainThreadRPCDispatchDepth = 0;
+static _Thread_local SpliceKitRPCWaitStatus sRPCWaitStatus = SpliceKitRPCWaitInactive;
+
+SpliceKitRPCWaitStatus SpliceKit_getRPCWaitStatus(void) {
+    return sRPCWaitStatus;
+}
+
+SpliceKitRPCWaitStatus SpliceKit_swapRPCWaitStatus(SpliceKitRPCWaitStatus status) {
+    SpliceKitRPCWaitStatus previous = sRPCWaitStatus;
+    sRPCWaitStatus = status;
+    return previous;
+}
 
 BOOL SpliceKit_isMainThreadInRPCDispatch(void) {
     return [NSThread isMainThread] && sMainThreadRPCDispatchDepth > 0;
 }
 
+static void SpliceKit_runMainThreadBlock(dispatch_block_t block) {
+    sMainThreadRPCDispatchDepth++;
+    @try {
+        block();
+    } @finally {
+        sMainThreadRPCDispatchDepth--;
+    }
+}
+
+static void SpliceKit_raiseRPCWaitTimeout(void) {
+    [NSException raise:@"SpliceKitMainThreadTimeout"
+                format:@"Main-thread dispatch timed out (20s): %@",
+                       sRPCWaitStatus == SpliceKitRPCWaitNotStarted ? @"not started" : @"still running"];
+}
+
 void SpliceKit_executeOnMainThread(dispatch_block_t block) {
     if ([NSThread isMainThread]) {
-        sMainThreadRPCDispatchDepth++;
-        block();
-        sMainThreadRPCDispatchDepth--;
-    } else {
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
-            sMainThreadRPCDispatchDepth++;
-            block();
-            sMainThreadRPCDispatchDepth--;
-            dispatch_semaphore_signal(sem);
-        });
-        CFRunLoopWakeUp(CFRunLoopGetMain());
-
-        // 20s timeout — better than a silent deadlock.
-        // This can happen during startup (CompressorKit load) or heavy modal dialogs.
-        long waitResult = dispatch_semaphore_wait(sem,
-            dispatch_time(DISPATCH_TIME_NOW, 20LL * NSEC_PER_SEC));
-        if (waitResult != 0) {
-            NSLog(@"[SpliceKit] WARNING: Main thread dispatch timed out (20s). "
-                  @"Main thread may be blocked by startup or modal dialog.");
-        }
+        SpliceKit_runMainThreadBlock(block);
+        return;
     }
+    if (sRPCWaitStatus == SpliceKitRPCWaitNotStarted ||
+        sRPCWaitStatus == SpliceKitRPCWaitStillRunning) {
+        // A handler may catch the timeout. Do not schedule more UI work for it.
+        SpliceKit_raiseRPCWaitTimeout();
+        return;
+    }
+
+    enum { Pending, Running, Finished, Cancelled };
+    __block _Atomic int state = Pending;
+    __block dispatch_block_t queuedBlock = block;
+    __block NSException *blockException = nil;
+    BOOL reportToRPC = sRPCWaitStatus == SpliceKitRPCWaitActive;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+        int expected = Pending;
+        if (!atomic_compare_exchange_strong(&state, &expected, Running)) return;
+        @try {
+            SpliceKit_runMainThreadBlock(queuedBlock);
+        } @catch (NSException *exception) {
+            if (reportToRPC) {
+                blockException = exception;
+            } else {
+                NSLog(@"[SpliceKit] Exception in main thread dispatch: %@ - %@",
+                      exception.name, exception.reason);
+            }
+        } @finally {
+            atomic_store(&state, Finished);
+            dispatch_semaphore_signal(sem);
+        }
+    });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 20LL * NSEC_PER_SEC)) != 0) {
+        int expected = Pending;
+        BOOL cancelled = atomic_compare_exchange_strong(&state, &expected, Cancelled);
+        if (cancelled) queuedBlock = nil; // The run loop no longer needs the captured arguments.
+        if (cancelled || expected != Finished) {
+            NSLog(@"[SpliceKit] WARNING: Main thread dispatch timed out (20s): %@",
+                  cancelled ? @"not started (cancelled)" : @"still running");
+            if (reportToRPC) {
+                sRPCWaitStatus = cancelled ? SpliceKitRPCWaitNotStarted : SpliceKitRPCWaitStillRunning;
+                // Unwind before the caller reads output variables a running block may
+                // still be writing. The dispatcher also checks the sticky status.
+                SpliceKit_raiseRPCWaitTimeout();
+            }
+            return;
+        }
+        // The block finished at the deadline; the atomic read already observed
+        // its completion, even if the semaphore signal had not arrived yet.
+    }
+    if (blockException) @throw blockException;
 }
 
 void SpliceKit_executeOnMainThreadAsync(dispatch_block_t block) {
@@ -301,4 +360,15 @@ NSArray *SpliceKit_allLoadedClasses(void) {
     }
     [result sortUsingSelector:@selector(compare:)];
     return result;
+}
+
+NSArray *SpliceKit_activeLibraries(void) {
+    Class cls = objc_getClass("FFLibraryDocument");
+    SEL selector = @selector(copyActiveLibraries);
+    if (!cls || ![cls respondsToSelector:selector]) return nil;
+
+    // Flexo's +[FFLibraryDocument copyActiveLibraries] returns the array at +1.
+    typedef id (*RetainedSend)(id, SEL) NS_RETURNS_RETAINED;
+    id libraries = ((RetainedSend)objc_msgSend)((id)cls, selector);
+    return [libraries isKindOfClass:[NSArray class]] ? libraries : nil;
 }

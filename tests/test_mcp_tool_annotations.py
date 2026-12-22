@@ -5,6 +5,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 class FakeFastMCP:
@@ -63,7 +64,8 @@ def load_server_module():
         spec = importlib.util.spec_from_file_location("splicekit_mcp_server_under_test", module_path)
         module = importlib.util.module_from_spec(spec)
         assert spec.loader is not None
-        spec.loader.exec_module(module)
+        with patch("socket.create_connection", side_effect=ConnectionRefusedError):
+            spec.loader.exec_module(module)
         return module
     finally:
         for name, previous in previous_modules.items():
@@ -116,6 +118,7 @@ class MCPToolAnnotationTests(unittest.TestCase):
             "detect_scene_changes": {"readOnlyHint": True, "destructiveHint": False},
             "background_render_status": {"readOnlyHint": True, "destructiveHint": False},
             "background_render_control": {"readOnlyHint": False, "destructiveHint": False},
+            "bridge_batch": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
             "mark_scene_changes": {"readOnlyHint": False, "destructiveHint": False},
             "blade_scene_changes": {"readOnlyHint": False, "destructiveHint": True},
             "timeline_action": {"readOnlyHint": False, "destructiveHint": True},

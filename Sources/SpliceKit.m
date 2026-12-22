@@ -23,9 +23,15 @@
 #import <mach-o/dyld.h>
 #import <dlfcn.h>
 #import <math.h>
-#import <signal.h>
+#import <errno.h>
 #import <execinfo.h>
+#import <fcntl.h>
+#import <signal.h>
+#import <stdatomic.h>
+#import <stdlib.h>
+#import <string.h>
 #import <time.h>
+#import <unistd.h>
 #import <setjmp.h>
 #import <pthread.h>
 
@@ -47,10 +53,97 @@ extern void SpliceKitVP9_Bootstrap(void);
 // weren't looking at Console — just `cat ~/Library/Logs/SpliceKit/splicekit.log`.
 //
 
-static NSString *sLogPath = nil;
-static NSFileHandle *sLogHandle = nil;
-static dispatch_queue_t sLogQueue = nil;
-static int sLogFD = -1;
+enum { SKLogIdle, SKLogBusy, SKLogCrashed };
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "Fatal log flushing requires lock-free atomics");
+
+static dispatch_queue_t sLogQueue;
+static atomic_int sLogFD = -1;
+static atomic_int sLogState = SKLogIdle;
+static unsigned char sLogBuffer[64 * 1024];
+static size_t sLogLength;
+static BOOL sLogFlushScheduled; // Accessed only on sLogQueue.
+
+// The queue serializes normal writers. The signal handler must not wait for
+// that queue (or the interrupted writer), so it can only drain an idle buffer.
+static BOOL SpliceKit_takeLogBuffer(void) {
+    int expected = SKLogIdle;
+    return atomic_compare_exchange_strong_explicit(&sLogState, &expected, SKLogBusy,
+                                                   memory_order_acquire, memory_order_relaxed);
+}
+
+static void SpliceKit_releaseLogBuffer(void) {
+    int expected = SKLogBusy;
+    atomic_compare_exchange_strong_explicit(&sLogState, &expected, SKLogIdle,
+                                            memory_order_release, memory_order_relaxed);
+}
+
+// Also called by the fatal signal handler: use only async-signal-safe I/O.
+static void SpliceKit_writeLogBytes(int fd, const void *bytes, size_t length) {
+    const unsigned char *cursor = bytes;
+    while (length > 0) {
+        ssize_t written = write(fd, cursor, length);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) return;
+        cursor += written;
+        length -= (size_t)written;
+    }
+}
+
+static void SpliceKit_syncLogFD(int fd) {
+    while (fsync(fd) == -1 && errno == EINTR) {}
+}
+
+static void SpliceKit_drainLogBuffer(int fd) {
+    SpliceKit_writeLogBytes(fd, sLogBuffer, sLogLength);
+    sLogLength = 0;
+}
+
+static void SpliceKit_flushLogOnQueue(BOOL durable) {
+    if (!SpliceKit_takeLogBuffer()) return;
+    int fd = atomic_load_explicit(&sLogFD, memory_order_relaxed);
+    SpliceKit_drainLogBuffer(fd);
+    if (durable) SpliceKit_syncLogFD(fd);
+    SpliceKit_releaseLogBuffer();
+}
+
+static void SpliceKit_flushLogSynchronously(BOOL durable) {
+    if (!sLogQueue) return;
+    dispatch_sync(sLogQueue, ^{
+        SpliceKit_flushLogOnQueue(durable);
+    });
+}
+
+void SpliceKit_flushLog(void) {
+    SpliceKit_flushLogSynchronously(NO);
+}
+
+static void SpliceKit_flushLogAtExit(void) {
+    SpliceKit_flushLogSynchronously(YES);
+}
+
+static void SpliceKit_appendLogBytes(const void *bytes, size_t length) {
+    if (!SpliceKit_takeLogBuffer()) return;
+    int fd = atomic_load_explicit(&sLogFD, memory_order_relaxed);
+
+    if (length > sizeof(sLogBuffer) - sLogLength) SpliceKit_drainLogBuffer(fd);
+    if (length >= sizeof(sLogBuffer)) {
+        SpliceKit_writeLogBytes(fd, bytes, length);
+    } else {
+        memcpy(sLogBuffer + sLogLength, bytes, length);
+        sLogLength += length;
+        if (sLogLength == sizeof(sLogBuffer)) SpliceKit_drainLogBuffer(fd);
+    }
+
+    BOOL needsFlush = sLogLength > 0;
+    SpliceKit_releaseLogBuffer();
+    if (needsFlush && !sLogFlushScheduled) {
+        sLogFlushScheduled = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4), sLogQueue, ^{
+            sLogFlushScheduled = NO;
+            SpliceKit_flushLogOnQueue(NO);
+        });
+    }
+}
 
 static NSString *SpliceKit_logTimestamp(void) {
     struct timespec ts;
@@ -65,23 +158,33 @@ static NSString *SpliceKit_logTimestamp(void) {
 }
 
 static void SpliceKit_initLogging(void) {
-    sLogQueue = dispatch_queue_create("com.splicekit.log", DISPATCH_QUEUE_SERIAL);
-
     NSString *logDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/SpliceKit"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:logDir withIntermediateDirectories:YES attributes:nil error:nil];
-    sLogPath = [logDir stringByAppendingPathComponent:@"splicekit.log"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:logDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *logPath = [logDir stringByAppendingPathComponent:@"splicekit.log"];
 
     // Rotate: keep the previous launch's log so crash-on-startup is diagnosable.
     // splicekit.log -> splicekit.previous.log (overwrite), then start fresh.
     NSString *prevPath = [logDir stringByAppendingPathComponent:@"splicekit.previous.log"];
-    NSFileManager *fm = [NSFileManager defaultManager];
     [fm removeItemAtPath:prevPath error:nil];
-    [fm moveItemAtPath:sLogPath toPath:prevPath error:nil];
+    [fm moveItemAtPath:logPath toPath:prevPath error:nil];
 
-    [fm createFileAtPath:sLogPath contents:nil attributes:nil];
-    sLogHandle = [NSFileHandle fileHandleForWritingAtPath:sLogPath];
-    [sLogHandle seekToEndOfFile];
-    sLogFD = [sLogHandle fileDescriptor];
+    int fd = open(logPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+    if (fd < 0) {
+        int error = errno;
+        NSLog(@"[SpliceKit] Could not open log file %@: %s", logPath, strerror(error));
+        return;
+    }
+    atomic_store_explicit(&sLogFD, fd, memory_order_relaxed);
+    sLogQueue = dispatch_queue_create("com.splicekit.log", DISPATCH_QUEUE_SERIAL);
+
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:NSApplicationWillTerminateNotification
+        object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            SpliceKit_flushLogAtExit();
+        }];
+    // Other termination observers may log after ours has run.
+    atexit(SpliceKit_flushLogAtExit);
 }
 
 void SpliceKit_log(NSString *format, ...) {
@@ -106,16 +209,18 @@ void SpliceKit_log(NSString *format, ...) {
         : @"[SpliceKit] ";
     NSLog(@"%@%@", consolePrefix, message);
 
-    // Append to log file on a serial queue so we don't block the caller
-    if (sLogHandle && sLogQueue) {
+    if (sLogQueue) {
         NSString *timestamp = SpliceKit_logTimestamp();
         NSString *line = [NSString stringWithFormat:@"[%@] [SpliceKit] %@%@\n",
                           timestamp, threadLabel, message];
         NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-        dispatch_async(sLogQueue, ^{
-            [sLogHandle writeData:data];
-            [sLogHandle synchronizeFile];
-        });
+        if (data.length > 0) {
+            // Synchronous submission keeps a burst from piling up retained
+            // lines on the queue. Most submissions just copy into the buffer.
+            dispatch_sync(sLogQueue, ^{
+                SpliceKit_appendLogBytes(data.bytes, data.length);
+            });
+        }
     }
 
     SpliceKit_sentryAddBreadcrumb(@"splicekit.log", message, nil);
@@ -182,10 +287,7 @@ static void SpliceKit_uncaughtExceptionHandler(NSException *exception) {
     }
     SpliceKit_log(@"UserInfo: %@", exception.userInfo);
 
-    // Flush log synchronously so it hits disk before we die
-    if (sLogHandle) {
-        [sLogHandle synchronizeFile];
-    }
+    SpliceKit_flushLogSynchronously(YES);
 
     // Forward to previous handler if one was installed
     if (sPreviousExceptionHandler) {
@@ -193,43 +295,51 @@ static void SpliceKit_uncaughtExceptionHandler(NSException *exception) {
     }
 }
 
-// Signal handler for fatal signals — captures stack trace to log file.
-// Handles SIGTRAP (CloudKit entitlement crashes), SIGABRT, SIGSEGV, SIGBUS.
-static void SpliceKit_signalHandler(int sig) {
-    const char *sigName = "UNKNOWN";
+#define SK_LOG_STRINGIFY_(value) #value
+#define SK_LOG_STRINGIFY(value) SK_LOG_STRINGIFY_(value)
+#define SK_LOG_FATAL_LINE(sig) "\n!!! FATAL SIGNAL: " #sig " (signal " SK_LOG_STRINGIFY(sig) ") !!!\n"
+
+// Claim the log for the fatal signal without waiting for an interrupted writer.
+static int SpliceKit_beginFatalLog(int sig) {
+    int state = atomic_exchange_explicit(&sLogState, SKLogCrashed, memory_order_acq_rel);
+    int fd = atomic_load_explicit(&sLogFD, memory_order_relaxed);
+    if (fd < 0 || state == SKLogCrashed) return -1;
+
+    if (state == SKLogIdle) SpliceKit_writeLogBytes(fd, sLogBuffer, sLogLength);
+    const char *header = "\n!!! FATAL SIGNAL: UNKNOWN !!!\n";
     switch (sig) {
-        case SIGTRAP:  sigName = "SIGTRAP";  break;
-        case SIGABRT:  sigName = "SIGABRT";  break;
-        case SIGSEGV:  sigName = "SIGSEGV";  break;
-        case SIGBUS:   sigName = "SIGBUS";   break;
+        case SIGTRAP: header = SK_LOG_FATAL_LINE(SIGTRAP); break;
+        case SIGABRT: header = SK_LOG_FATAL_LINE(SIGABRT); break;
+        case SIGSEGV: header = SK_LOG_FATAL_LINE(SIGSEGV); break;
+        case SIGBUS:  header = SK_LOG_FATAL_LINE(SIGBUS);  break;
+        case SIGFPE:  header = SK_LOG_FATAL_LINE(SIGFPE);  break;
+        case SIGILL:  header = SK_LOG_FATAL_LINE(SIGILL);  break;
     }
+    SpliceKit_writeLogBytes(fd, header, strlen(header));
+    return fd;
+}
 
-    // Can't use SpliceKit_log (not async-signal-safe), write directly.
-    if (sLogFD >= 0) {
+void SpliceKit_flushLogOnFatalSignal(int sig) {
+    int fd = SpliceKit_beginFatalLog(sig);
+    if (fd >= 0) SpliceKit_syncLogFD(fd);
+}
+
+static void SpliceKit_signalHandler(int sig) {
+    int fd = SpliceKit_beginFatalLog(sig);
+    if (fd >= 0) {
+        static const char stackHeader[] = "Stack trace:\n";
+        SpliceKit_writeLogBytes(fd, stackHeader, sizeof(stackHeader) - 1);
         void *frames[64];
-        int count = backtrace(frames, 64);
-        char **symbols = backtrace_symbols(frames, count);
-
-        char header[256];
-        snprintf(header, sizeof(header),
-                 "\n!!! FATAL SIGNAL: %s (signal %d) !!!\nStack trace:\n", sigName, sig);
-        write(sLogFD, header, strlen(header));
-
-        if (symbols) {
-            for (int i = 0; i < count; i++) {
-                write(sLogFD, "  ", 2);
-                write(sLogFD, symbols[i], strlen(symbols[i]));
-                write(sLogFD, "\n", 1);
-            }
-            free(symbols);
-        }
-        fsync(sLogFD);
+        backtrace_symbols_fd(frames, backtrace(frames, 64), fd);
+        SpliceKit_syncLogFD(fd);
     }
 
-    // Re-raise with default handler so macOS crash reporter also gets it
     signal(sig, SIG_DFL);
     raise(sig);
 }
+#undef SK_LOG_FATAL_LINE
+#undef SK_LOG_STRINGIFY
+#undef SK_LOG_STRINGIFY_
 
 static void SpliceKit_installCrashHandlers(void) {
     sPreviousExceptionHandler = NSGetUncaughtExceptionHandler();
@@ -3076,8 +3186,8 @@ static void SpliceKit_safeInstallHandler(int sig, siginfo_t *info, void *ctx) {
         sSafeInstallActive = 0;
         siglongjmp(sSafeInstallJmpBuf, sig);
     }
-    // Not our context — restore default and re-raise so the normal crash
-    // handler (or macOS crash reporter) picks it up.
+    // Not our context — preserve the log before the default crash handler runs.
+    SpliceKit_flushLogOnFatalSignal(sig);
     signal(sig, SIG_DFL);
     raise(sig);
 }
@@ -4156,6 +4266,7 @@ static void SpliceKit_init(void) {
                 extern void SpliceKitMKV_bootstrapAtLaunchPhase(NSString *phase);
                 SpliceKitMKV_bootstrapAtLaunchPhase(@"will-launch");
             });
+            SpliceKit_safeInstall("ImportScan", ^{ SpliceKit_installImportScanHooks(); });
         }];
 
     // Everything else waits for the app to finish launching

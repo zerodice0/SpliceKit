@@ -139,6 +139,16 @@ static void SpliceKitPlugins_logWrapper(NSString *format, ...) {
     SpliceKit_log(@"%@", msg);
 }
 
+// Keep exceptions inside the Objective-C side of the native plugin ABI.
+// Timeouts remain sticky for the enclosing RPC, including this void callback.
+static void SpliceKitPlugins_executeOnMainThread(dispatch_block_t block) {
+    @try {
+        SpliceKit_executeOnMainThread(block);
+    } @catch (NSException *exception) {
+        SpliceKit_log(@"[Plugin] Main thread dispatch: %@", exception.reason ?: exception.name);
+    }
+}
+
 static BOOL SpliceKitPlugins_loadNative(NSDictionary *manifest, NSString *pluginDir) {
     NSDictionary *entry = manifest[@"entry"];
     NSString *nativePath = entry[@"native"];
@@ -179,7 +189,7 @@ static BOOL SpliceKitPlugins_loadNative(NSDictionary *manifest, NSString *plugin
         .registerMethod = SpliceKit_registerPluginMethod,
         .unregisterMethod = SpliceKit_unregisterPluginMethod,
         .log = SpliceKitPlugins_logWrapper,
-        .executeOnMainThread = SpliceKit_executeOnMainThread,
+        .executeOnMainThread = SpliceKitPlugins_executeOnMainThread,
         .executeOnMainThreadAsync = SpliceKit_executeOnMainThreadAsync,
         .broadcastEvent = SpliceKit_broadcastEvent,
         .storeHandle = SpliceKit_storeHandle,

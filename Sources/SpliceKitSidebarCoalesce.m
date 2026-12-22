@@ -27,11 +27,8 @@
 //  ---
 //  1. `+[FFEffect userVisibleEffectIDs]` returns a conceptually static list —
 //     it only changes when the effect registry changes (plugin load/unload).
-//     Cache the result at class scope. Invalidate via notification observer
-//     on FFEffectRegistry change if we can find one, otherwise accept that a
-//     plugin change won't reflect in the sidebar until next launch (a plugin
-//     load already causes a registry reload which posts notifications that
-//     we hook below).
+//     Cache the result at class scope and invalidate it on effect registry
+//     notifications.
 //
 //  2. `-[FFBKEffectLibraryFolder items]` filters `userVisibleEffectIDs` by
 //     the folder's effect type + genre. Cache per-folder via associated
@@ -50,8 +47,18 @@
 static NSString * const kEffectsSidebarItemsCacheKey = @"SpliceKitEffectsSidebarItemsCache";
 
 static BOOL sCacheInstalled = NO;
+static BOOL sFolderItemsSwizzled = NO;
 static IMP sOrigUserVisibleEffectIDs = NULL;
 static IMP sOrigFolderItems = NULL;
+static id sInvalidationObserver;
+static NSMutableDictionary<NSString *, NSNumber *> *sNotificationClassification;
+
+static NSObject *SpliceKit_effectsSidebarLock(void) {
+    static NSObject *lock;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ lock = [NSObject new]; });
+    return lock;
+}
 
 // Class-level cache for +[FFEffect userVisibleEffectIDs]. Returns a stable
 // NSArray until the effect registry changes.
@@ -75,55 +82,67 @@ static void SpliceKit_effectsSidebarInvalidateCaches(void) {
 // ---- Swizzles ----
 
 static id SpliceKit_swizzled_userVisibleEffectIDs(Class self_, SEL _cmd) {
-    NSArray *cached = sCachedUserVisibleEffectIDs;
-    if (cached) return cached;
-    NSArray *result = ((id (*)(Class, SEL))sOrigUserVisibleEffectIDs)(self_, _cmd);
-    // Retain via strong global. This mirrors the original return (which is an
-    // autoreleased immutable array built from dictionary keys). We're ARC.
-    sCachedUserVisibleEffectIDs = result;
+    NSObject *lock = SpliceKit_effectsSidebarLock();
+    IMP original;
+    NSUInteger generation;
+    @synchronized (lock) {
+        if (sCachedUserVisibleEffectIDs) return sCachedUserVisibleEffectIDs;
+        original = sOrigUserVisibleEffectIDs;
+        generation = sCacheGeneration;
+    }
+
+    // Flexo may post notifications while computing the list.
+    NSArray *result = ((id (*)(Class, SEL))original)(self_, _cmd);
+    @synchronized (lock) {
+        if (sCacheInstalled && generation == sCacheGeneration) sCachedUserVisibleEffectIDs = result;
+    }
     return result;
 }
 
 static id SpliceKit_swizzled_folderItems(id self_, SEL _cmd) {
-    NSNumber *storedGen = objc_getAssociatedObject(self_, kFolderItemsCacheGenKey);
-    if (storedGen && [storedGen unsignedIntegerValue] == sCacheGeneration) {
-        NSArray *cached = objc_getAssociatedObject(self_, kFolderItemsCacheKey);
-        if (cached) return cached;
+    NSObject *lock = SpliceKit_effectsSidebarLock();
+    IMP original;
+    NSUInteger generation;
+    @synchronized (lock) {
+        generation = sCacheGeneration;
+        NSNumber *storedGen = objc_getAssociatedObject(self_, kFolderItemsCacheGenKey);
+        if (storedGen && storedGen.unsignedIntegerValue == generation) {
+            NSArray *cached = objc_getAssociatedObject(self_, kFolderItemsCacheKey);
+            if (cached) return cached;
+        }
+        original = sOrigFolderItems;
     }
-    NSArray *result = ((id (*)(id, SEL))sOrigFolderItems)(self_, _cmd);
-    objc_setAssociatedObject(self_, kFolderItemsCacheKey, result,
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(self_, kFolderItemsCacheGenKey,
-                             @(sCacheGeneration),
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    NSArray *result = ((id (*)(id, SEL))original)(self_, _cmd);
+    @synchronized (lock) {
+        if (sCacheInstalled && generation == sCacheGeneration) {
+            objc_setAssociatedObject(self_, kFolderItemsCacheKey, result, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(self_, kFolderItemsCacheGenKey, @(generation), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
     return result;
 }
 
 // ---- Invalidation ----
-//
-// We hook into FFEffectRegistry change notifications by listening for the
-// `FFEffect` registry callbacks FCP already uses: the folder class itself
-// implements `effectIDWasRegistered:` — its subclasses and hookers fire when
-// the registry adds an effect. We install an NSNotificationCenter observer
-// for any name containing "Effect" and "Registry" as a conservative catch-all
-// — invalidating the cache is cheap, so being too aggressive is fine.
 
 static void SpliceKit_effectsSidebarInstallInvalidation(void) {
-    // All FFEffect-registry notifications we know about fire in response to
-    // plugin installs/removals and user favorites changes. We observe any
-    // notification whose name contains "Effect" — cheap false positives are OK.
-    [[NSNotificationCenter defaultCenter]
-        addObserverForName:nil
-                    object:nil
-                     queue:nil
-                usingBlock:^(NSNotification *note) {
+    // Flexo exposes registry Changed/Removed notifications, but other effect
+    // modules may post additional names. Memoize both outcomes of the existing
+    // conservative predicate rather than scanning every notification's name.
+    if (!sNotificationClassification) sNotificationClassification = [NSMutableDictionary dictionary];
+    sInvalidationObserver = [[NSNotificationCenter defaultCenter]
+        addObserverForName:nil object:nil queue:nil usingBlock:^(NSNotification *note) {
         NSString *name = note.name;
-        if (!name) return;
-        if ([name containsString:@"Effect"]
-            && ([name containsString:@"Registry"]
-                || [name containsString:@"Changed"]
-                || [name containsString:@"Registered"])) {
-            SpliceKit_effectsSidebarInvalidateCaches();
+        @synchronized (SpliceKit_effectsSidebarLock()) {
+            if (!sCacheInstalled) return;
+            NSNumber *invalidates = sNotificationClassification[name];
+            if (!invalidates) {
+                invalidates = @([name containsString:@"Effect"] &&
+                    ([name containsString:@"Registry"] || [name containsString:@"Changed"] ||
+                     [name containsString:@"Registered"]));
+                sNotificationClassification[name] = invalidates;
+            }
+            if (invalidates.boolValue) SpliceKit_effectsSidebarInvalidateCaches();
         }
     }];
 }
@@ -131,59 +150,53 @@ static void SpliceKit_effectsSidebarInstallInvalidation(void) {
 // ---- Install / remove ----
 
 void SpliceKit_installSidebarCoalesceLiveScroll(void) {
-    if (sCacheInstalled) return;
+    @synchronized (SpliceKit_effectsSidebarLock()) {
+        if (sCacheInstalled) return;
 
-    Class effectCls = objc_getClass("FFEffect");
-    Class folderCls = objc_getClass("FFBKEffectLibraryFolder");
-    if (!effectCls || !folderCls) {
-        SpliceKit_log(@"[EffectsSidebarCache] FFEffect/FFBKEffectLibraryFolder not found — skip");
-        return;
+        Class effectCls = objc_getClass("FFEffect");
+        Class folderCls = objc_getClass("FFBKEffectLibraryFolder");
+        if (!effectCls || !folderCls) {
+            SpliceKit_log(@"[EffectsSidebarCache] FFEffect/FFBKEffectLibraryFolder not found — skip");
+            return;
+        }
+
+        Method userVisibleMethod = class_getClassMethod(effectCls, @selector(userVisibleEffectIDs));
+        if (userVisibleMethod) {
+            sOrigUserVisibleEffectIDs = method_setImplementation(
+                userVisibleMethod, (IMP)SpliceKit_swizzled_userVisibleEffectIDs);
+        }
+        IMP folderOriginal = SpliceKit_swizzleMethod(folderCls, @selector(items), (IMP)SpliceKit_swizzled_folderItems);
+        if (folderOriginal) sOrigFolderItems = folderOriginal;
+        sFolderItemsSwizzled = folderOriginal != NULL;
+        if (!userVisibleMethod && !sFolderItemsSwizzled) return;
+
+        SpliceKit_effectsSidebarInstallInvalidation();
+        sCacheInstalled = YES;
     }
-
-    // +[FFEffect userVisibleEffectIDs] is a class method. SpliceKit_swizzleMethod
-    // swaps an instance-method IMP; for a class method we need to swap the IMP
-    // on the metaclass.
-    SEL userVisibleSel = @selector(userVisibleEffectIDs);
-    Method userVisibleMethod = class_getClassMethod(effectCls, userVisibleSel);
-    if (userVisibleMethod) {
-        sOrigUserVisibleEffectIDs = method_setImplementation(
-            userVisibleMethod, (IMP)SpliceKit_swizzled_userVisibleEffectIDs);
-        SpliceKit_log(@"[EffectsSidebarCache] Swizzled +[FFEffect userVisibleEffectIDs]");
-    } else {
-        SpliceKit_log(@"[EffectsSidebarCache] +userVisibleEffectIDs not found");
-    }
-
-    // -[FFBKEffectLibraryFolder items] is an instance method.
-    sOrigFolderItems = SpliceKit_swizzleMethod(folderCls, @selector(items),
-        (IMP)SpliceKit_swizzled_folderItems);
-    if (!sOrigFolderItems) {
-        SpliceKit_log(@"[EffectsSidebarCache] -[FFBKEffectLibraryFolder items] swizzle failed");
-    }
-
-    SpliceKit_effectsSidebarInstallInvalidation();
-    sCacheInstalled = YES;
     SpliceKit_log(@"[EffectsSidebarCache] Installed — sidebar items/userVisibleEffectIDs cached");
 }
 
 void SpliceKit_removeSidebarCoalesceLiveScroll(void) {
-    if (!sCacheInstalled) return;
-    // Unswizzling +userVisibleEffectIDs requires the class method path; the
-    // shared helper only handles instance methods. We leave it swizzled and
-    // just short-circuit the cache by clearing state. Re-enabling reinstalls
-    // cleanly because the guard is sCacheInstalled.
-    Class effectCls = objc_getClass("FFEffect");
-    if (effectCls && sOrigUserVisibleEffectIDs) {
-        Method m = class_getClassMethod(effectCls, @selector(userVisibleEffectIDs));
-        if (m) method_setImplementation(m, sOrigUserVisibleEffectIDs);
+    id observer;
+    @synchronized (SpliceKit_effectsSidebarLock()) {
+        if (!sCacheInstalled) return;
+        sCacheInstalled = NO;
+        SpliceKit_effectsSidebarInvalidateCaches();
+        observer = sInvalidationObserver;
+        sInvalidationObserver = nil;
+
+        Class effectCls = objc_getClass("FFEffect");
+        if (effectCls && sOrigUserVisibleEffectIDs) {
+            Method m = class_getClassMethod(effectCls, @selector(userVisibleEffectIDs));
+            if (m) method_setImplementation(m, sOrigUserVisibleEffectIDs);
+        }
+        if (sFolderItemsSwizzled) {
+            SpliceKit_unswizzleMethod(objc_getClass("FFBKEffectLibraryFolder"), @selector(items));
+            sFolderItemsSwizzled = NO;
+        }
+        // Keep the original IMPs for swizzle calls already in flight.
     }
-    Class folderCls = objc_getClass("FFBKEffectLibraryFolder");
-    if (folderCls) {
-        SpliceKit_unswizzleMethod(folderCls, @selector(items));
-    }
-    sOrigUserVisibleEffectIDs = NULL;
-    sOrigFolderItems = NULL;
-    SpliceKit_effectsSidebarInvalidateCaches();
-    sCacheInstalled = NO;
+    [[NSNotificationCenter defaultCenter] removeObserver:observer];
     SpliceKit_log(@"[EffectsSidebarCache] Removed");
 }
 

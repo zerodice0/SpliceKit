@@ -12,10 +12,13 @@
 
 #import "SpliceKit.h"
 #import <dlfcn.h>
+#import <os/lock.h>
 
 // Keeps the original IMP for every method we've replaced.
 // Keyed by "ClassName.selectorName" so we can reverse any swizzle cleanly.
 static NSMutableDictionary<NSString *, NSValue *> *sOriginalImplementations = nil;
+// Some hooks are installed from FCP's own background threads during launch.
+static os_unfair_lock sSwizzleLock = OS_UNFAIR_LOCK_INIT;
 
 static void ensureStorage(void) {
     static dispatch_once_t onceToken;
@@ -48,12 +51,14 @@ IMP SpliceKit_swizzleMethod(Class cls, SEL selector, IMP newImpl) {
         }
     }
 
-    // Atomically swap in our implementation and grab the old one
-    IMP original = method_setImplementation(method, newImpl);
-
     NSString *key = [NSString stringWithFormat:@"%@.%@",
                      NSStringFromClass(cls), NSStringFromSelector(selector)];
+
+    // Atomically swap in our implementation and grab the old one
+    os_unfair_lock_lock(&sSwizzleLock);
+    IMP original = method_setImplementation(method, newImpl);
     sOriginalImplementations[key] = [NSValue valueWithPointer:original];
+    os_unfair_lock_unlock(&sSwizzleLock);
 
     NSLog(@"[SpliceKit] Swizzled: -[%@ %@]",
           NSStringFromClass(cls), NSStringFromSelector(selector));
@@ -65,19 +70,24 @@ BOOL SpliceKit_unswizzleMethod(Class cls, SEL selector) {
 
     NSString *key = [NSString stringWithFormat:@"%@.%@",
                      NSStringFromClass(cls), NSStringFromSelector(selector)];
+    Method method = class_getInstanceMethod(cls, selector);
+
+    os_unfair_lock_lock(&sSwizzleLock);
     NSValue *origVal = sOriginalImplementations[key];
+    if (origVal && method) {
+        // Put the original implementation back where we found it
+        method_setImplementation(method, [origVal pointerValue]);
+        [sOriginalImplementations removeObjectForKey:key];
+    }
+    os_unfair_lock_unlock(&sSwizzleLock);
+
     if (!origVal) {
         NSLog(@"[SpliceKit] Unswizzle FAIL: no original for -[%@ %@]",
               NSStringFromClass(cls), NSStringFromSelector(selector));
         return NO;
     }
 
-    Method method = class_getInstanceMethod(cls, selector);
     if (!method) return NO;
-
-    // Put the original implementation back where we found it
-    method_setImplementation(method, [origVal pointerValue]);
-    [sOriginalImplementations removeObjectForKey:key];
 
     NSLog(@"[SpliceKit] Unswizzled: -[%@ %@]",
           NSStringFromClass(cls), NSStringFromSelector(selector));

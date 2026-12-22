@@ -16,6 +16,7 @@ Usage:
 import socket
 import json
 import sys
+import threading
 import readline  # enables arrow keys / history in the interactive REPL
 
 SPLICEKIT_HOST = "127.0.0.1"
@@ -33,51 +34,76 @@ class SpliceKit:
         self.host = host
         self.port = port
         self.sock = None
+        self._reader = None
         self._id_counter = 0
-        self._buffer = b""  # leftover bytes from previous recv
+        self._lock = threading.Lock()
         self.connect()
+
+    def _connect(self):
+        if self.sock is None:
+            sock = socket.create_connection((self.host, self.port), timeout=30)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self._reader = sock.makefile("rb", buffering=65536)
+            except OSError:
+                sock.close()
+                raise
+            self.sock = sock
+            print(f"Connected to SpliceKit at {self.host}:{self.port}")
 
     def connect(self):
         """Connect to the SpliceKit TCP server."""
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.connect((self.host, self.port))
-        print(f"Connected to SpliceKit at {self.host}:{self.port}")
+        with self._lock:
+            self._connect()
+
+    def _close(self):
+        if self.sock is not None:
+            try:
+                self._reader.close()
+            finally:
+                self.sock.close()
+                self.sock = self._reader = None
 
     def close(self):
         """Close the connection."""
-        if self.sock:
-            self.sock.close()
-            self.sock = None
+        with self._lock:
+            self._close()
 
     def call(self, method, **params):
         """Send a JSON-RPC request and return the result.
 
-        Reads until a newline delimiter (JSON-RPC framing), buffering
-        any leftover bytes for the next call. Uses 1MB recv chunks
-        since runtime metadata responses can be very large.
+        Reconnects on the next call after an I/O failure, without replaying requests.
         """
-        self._id_counter += 1
-        request = {
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-            "id": self._id_counter,
-        }
-        self.sock.sendall(json.dumps(request).encode() + b"\n")
-
-        # Read until we have a complete newline-delimited response
-        while b"\n" not in self._buffer:
-            chunk = self.sock.recv(1048576)  # 1MB -- responses can be large
-            if not chunk:
-                raise ConnectionError("Server closed connection")
-            self._buffer += chunk
-
-        line, self._buffer = self._buffer.split(b"\n", 1)
-        response = json.loads(line)
-
-        if "error" in response:
-            raise Exception(f"RPC Error: {response['error']}")
-        return response.get("result")
+        with self._lock:
+            self._connect()
+            self._id_counter += 1
+            request = {
+                "jsonrpc": "2.0",
+                "method": method,
+                "params": params,
+                "id": self._id_counter,
+            }
+            data = json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()
+            try:
+                self.sock.sendall(data + b"\n")
+                while True:
+                    line = self._reader.readline()
+                    if not line.endswith(b"\n"):
+                        raise ConnectionError("Server closed connection")
+                    try:
+                        response = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(response, dict) or "method" in response:
+                        continue
+                    response_id = response.get("id")
+                    if "error" in response and (response_id is None or response_id == self._id_counter):
+                        raise RuntimeError(f"RPC Error: {response['error']}")
+                    if response_id == self._id_counter:
+                        return response.get("result")
+            except OSError:
+                self._close()
+                raise
 
     # ---- Convenience methods for common introspection tasks ----
 

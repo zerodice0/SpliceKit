@@ -1173,30 +1173,49 @@ static NSString *SpliceKitLogPanel_eventDescription(NSEvent *event) {
 }
 
 - (NSString *)recentSpliceKitLogText {
-    NSString *path = SpliceKitLogPanel_logPath();
-    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
-    self.readOffset = attrs ? [attrs fileSize] : 0;
+    extern void SpliceKit_flushLog(void);
+    SpliceKit_flushLog();
 
-    NSData *data = [NSData dataWithContentsOfFile:path];
-    if (!data.length) return @"";
+    self.readOffset = 0;
+    NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:SpliceKitLogPanel_logPath()];
+    if (!handle) return @"";
 
-    NSData *slice = data;
-    if (data.length > kSKLogPanelMaxFileBytes) {
-        slice = [data subdataWithRange:NSMakeRange(data.length - kSKLogPanelMaxFileBytes,
-                                                   kSKLogPanelMaxFileBytes)];
-    }
-
-    NSString *text = [[NSString alloc] initWithData:slice encoding:NSUTF8StringEncoding];
-    if (!text) text = [[NSString alloc] initWithData:slice encoding:NSISOLatin1StringEncoding];
-    if (!text) return @"";
-
-    if (data.length > kSKLogPanelMaxFileBytes) {
-        NSRange firstNewline = [text rangeOfString:@"\n"];
-        if (firstNewline.location != NSNotFound && NSMaxRange(firstNewline) < text.length) {
-            text = [text substringFromIndex:NSMaxRange(firstNewline)];
+    unsigned long long fileSize = 0;
+    NSData *data = nil;
+    unsigned long long start = 0;
+    if ([handle seekToEndReturningOffset:&fileSize error:nil] && fileSize > 0) {
+        NSUInteger count = (NSUInteger)MIN(fileSize, kSKLogPanelMaxFileBytes);
+        start = fileSize - count;
+        if ([handle seekToOffset:start error:nil]) {
+            data = [handle readDataUpToLength:count error:nil];
         }
     }
-    return text;
+    [handle closeAndReturnError:nil];
+    if (!data.length) return @"";
+    // The writer may append while the panel reads. Only advance over our snapshot.
+    self.readOffset = start + data.length;
+
+    const unsigned char *bytes = data.bytes;
+    NSUInteger length = data.length;
+    if (start > 0) {
+        NSUInteger firstLineEnd = 0;
+        while (firstLineEnd < length && bytes[firstLineEnd] != '\n') firstLineEnd++;
+        if (firstLineEnd + 1 < length) {
+            bytes += firstLineEnd + 1;
+            length -= firstLineEnd + 1;
+        } else {
+            // One oversized line may fill the entire window. Keep its tail,
+            // dropping only any UTF-8 continuation bytes cut from their lead byte.
+            while (length > 0 && (*bytes & 0xC0) == 0x80) {
+                bytes++;
+                length--;
+            }
+        }
+    }
+
+    NSString *text = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+    if (!text) text = [[NSString alloc] initWithBytes:bytes length:length encoding:NSISOLatin1StringEncoding];
+    return text ?: @"";
 }
 
 - (NSString *)interactionHistoryText {

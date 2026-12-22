@@ -271,14 +271,7 @@ extern NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params);
 
 // Forward-declare helpers we need from the caption panel patterns
 static id SB_findSequenceByPrefix(NSString *prefix) {
-    Class libDocClass = objc_getClass("FFLibraryDocument");
-    if (!libDocClass) return nil;
-    SEL copySel = NSSelectorFromString(@"copyActiveLibraries");
-    if (![libDocClass respondsToSelector:copySel]) return nil;
-    NSArray *libs = ((id (*)(id, SEL))objc_msgSend)((id)libDocClass, copySel);
-    if (![libs isKindOfClass:[NSArray class]]) return nil;
-
-    for (id lib in libs) {
+    for (id lib in SpliceKit_activeLibraries()) {
         SEL deepSel = NSSelectorFromString(@"_deepLoadedSequences");
         if (![lib respondsToSelector:deepSel]) continue;
         id seqSet = ((id (*)(id, SEL))objc_msgSend)(lib, deepSel);
@@ -495,26 +488,21 @@ NSDictionary *SpliceKit_handleStructureGenerateCaptions(NSDictionary *params) {
     // Switch back to user's project
     SpliceKit_executeOnMainThread(^{
         id userSeq = nil;
-        Class libDocClass = objc_getClass("FFLibraryDocument");
-        if (libDocClass) {
-            SEL copySel = NSSelectorFromString(@"copyActiveLibraries");
-            NSArray *libs = ((id (*)(id, SEL))objc_msgSend)((id)libDocClass, copySel);
-            for (id lib in libs) {
-                SEL deepSel = NSSelectorFromString(@"_deepLoadedSequences");
-                if (![lib respondsToSelector:deepSel]) continue;
-                id seqSet = ((id (*)(id, SEL))objc_msgSend)(lib, deepSel);
-                NSArray *seqs = [seqSet isKindOfClass:[NSSet class]]
-                    ? [(NSSet *)seqSet allObjects] : seqSet;
-                for (id seq in seqs) {
-                    NSString *name = ((id (*)(id, SEL))objc_msgSend)(seq,
-                        NSSelectorFromString(@"displayName"));
-                    if ([name isEqualToString:userSequenceName]) {
-                        userSeq = seq;
-                        break;
-                    }
+        for (id lib in SpliceKit_activeLibraries()) {
+            SEL deepSel = NSSelectorFromString(@"_deepLoadedSequences");
+            if (![lib respondsToSelector:deepSel]) continue;
+            id seqSet = ((id (*)(id, SEL))objc_msgSend)(lib, deepSel);
+            NSArray *seqs = [seqSet isKindOfClass:[NSSet class]]
+                ? [(NSSet *)seqSet allObjects] : seqSet;
+            for (id seq in seqs) {
+                NSString *name = ((id (*)(id, SEL))objc_msgSend)(seq,
+                    NSSelectorFromString(@"displayName"));
+                if ([name isEqualToString:userSequenceName]) {
+                    userSeq = seq;
+                    break;
                 }
-                if (userSeq) break;
             }
+            if (userSeq) break;
         }
 
         if (userSeq) {

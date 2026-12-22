@@ -776,8 +776,7 @@ static id SpliceKitLiveCamFindClipNamed(NSString *clipName, NSString *eventName)
 
     SpliceKit_executeOnMainThread(^{
         @try {
-            id libs = ((id (*)(id, SEL))objc_msgSend)(
-                objc_getClass("FFLibraryDocument"), @selector(copyActiveLibraries));
+            id libs = SpliceKit_activeLibraries();
             if (![libs isKindOfClass:[NSArray class]] || [(NSArray *)libs count] == 0) return;
 
             id library = [(NSArray *)libs firstObject];
@@ -1193,13 +1192,22 @@ typedef NS_ENUM(NSInteger, SpliceKitLiveCamSegmentationQuality) {
 @property (nonatomic, strong, readonly) CIImage *previousMaskForBlend;
 @end
 
+@interface SpliceKitLiveCamOverlayCacheEntry : NSObject
+@property (nonatomic, copy) NSString *key;
+@property (nonatomic, strong) CIImage *image;
+@end
+
+@implementation SpliceKitLiveCamOverlayCacheEntry
+@end
+
 @interface SpliceKitLiveCamRenderer ()
 @property (nonatomic, strong) CIContext *ciContext;
 @property (nonatomic, strong) id<MTLDevice> metalDevice;
 @property (nonatomic, strong) id<MTLCommandQueue> commandQueue;
 @property (nonatomic, assign) CGColorSpaceRef colorSpace;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, CIKernel *> *kernels;
-@property (nonatomic, strong) NSMutableDictionary<NSString *, CIImage *> *overlayCache;
+// Only the serial capture video queue accesses these entries after init.
+@property (nonatomic, strong) NSMutableDictionary<NSString *, SpliceKitLiveCamOverlayCacheEntry *> *overlayCache;
 @property (nonatomic, strong) NSMutableArray<CIImage *> *trailFrames;
 @property (nonatomic, strong) CIImage *previousMaskForBlend;
 @property (nonatomic, assign) CVPixelBufferPoolRef maskHistoryPool;
@@ -1334,12 +1342,13 @@ typedef NS_ENUM(NSInteger, SpliceKitLiveCamSegmentationQuality) {
     return noise;
 }
 
-- (CIImage *)overlayImageForKey:(NSString *)cacheKey
+- (CIImage *)overlayImageForKind:(NSString *)kind
+                            key:(NSString *)cacheKey
                            size:(CGSize)size
                       drawBlock:(void (^)(void))drawBlock {
     if (cacheKey.length == 0 || size.width <= 0 || size.height <= 0) return nil;
-    CIImage *cached = self.overlayCache[cacheKey];
-    if (cached) return cached;
+    SpliceKitLiveCamOverlayCacheEntry *entry = self.overlayCache[kind];
+    if ([entry.key isEqualToString:cacheKey]) return entry.image;
 
     NSImage *image = [[NSImage alloc] initWithSize:NSMakeSize(size.width, size.height)];
     [image lockFocus];
@@ -1353,7 +1362,12 @@ typedef NS_ENUM(NSInteger, SpliceKitLiveCamSegmentationQuality) {
 
     CIImage *ciImage = [[CIImage alloc] initWithCGImage:cgImage];
     if (ciImage) {
-        self.overlayCache[cacheKey] = ciImage;
+        if (!entry) {
+            entry = [[SpliceKitLiveCamOverlayCacheEntry alloc] init];
+            self.overlayCache[kind] = entry;
+        }
+        entry.key = cacheKey;
+        entry.image = ciImage;
     }
     return ciImage;
 }
@@ -1365,12 +1379,12 @@ typedef NS_ENUM(NSInteger, SpliceKitLiveCamSegmentationQuality) {
     NSString *text = prefix.length > 0
         ? [NSString stringWithFormat:@"%@ %@", prefix, timestamp ?: @""]
         : (timestamp ?: @"");
-    NSString *cacheKey = [NSString stringWithFormat:@"stamp|%@|%.0fx%.0f|%@",
+    NSString *cacheKey = [NSString stringWithFormat:@"%@|%.0fx%.0f|%@",
                           text,
                           extent.size.width,
                           extent.size.height,
                           tint.description ?: @""];
-    CIImage *overlay = [self overlayImageForKey:cacheKey size:extent.size drawBlock:^{
+    CIImage *overlay = [self overlayImageForKind:@"stamp" key:cacheKey size:extent.size drawBlock:^{
         NSDictionary *attrs = @{
             NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:14 weight:NSFontWeightSemibold],
             NSForegroundColorAttributeName: tint ?: [NSColor colorWithWhite:1 alpha:0.95],
@@ -1384,9 +1398,9 @@ typedef NS_ENUM(NSInteger, SpliceKitLiveCamSegmentationQuality) {
 }
 
 - (CIImage *)recordingOverlayForExtent:(CGRect)extent timestamp:(NSString *)timestamp {
-    NSString *cacheKey = [NSString stringWithFormat:@"rec|%@|%.0fx%.0f",
+    NSString *cacheKey = [NSString stringWithFormat:@"%@|%.0fx%.0f",
                           timestamp ?: @"", extent.size.width, extent.size.height];
-    CIImage *overlay = [self overlayImageForKey:cacheKey size:extent.size drawBlock:^{
+    CIImage *overlay = [self overlayImageForKind:@"rec" key:cacheKey size:extent.size drawBlock:^{
         NSColor *red = [NSColor colorWithRed:0.98 green:0.21 blue:0.23 alpha:0.95];
         [red setFill];
         NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(18, extent.size.height - 30, 12, 12)];

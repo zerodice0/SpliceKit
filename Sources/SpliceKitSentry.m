@@ -7,12 +7,21 @@
 #import "SpliceKit.h"
 #import <Sentry/Sentry.h>
 #import <dlfcn.h>
+#import <os/lock.h>
 
 static BOOL sRuntimeStarted = NO;
 static BOOL sRuntimeEnabled = NO;
 static BOOL sRuntimeLogsEnabled = NO;
 static NSString *sRuntimeLaunchPhase = @"constructor";
 static NSString *sRuntimeLastRPCMethod = nil;
+static os_unfair_lock sRuntimeLastRPCMethodLock = OS_UNFAIR_LOCK_INIT;
+
+static NSString *SpliceKit_sentryLastRPCMethod(void) {
+    os_unfair_lock_lock(&sRuntimeLastRPCMethodLock);
+    NSString *method = sRuntimeLastRPCMethod;
+    os_unfair_lock_unlock(&sRuntimeLastRPCMethodLock);
+    return method;
+}
 static NSDictionary *sRuntimeConfig = nil;
 static NSString *sRuntimeConfigSource = nil;
 static NSString * const kSpliceKitSentryDSN =
@@ -214,15 +223,16 @@ static SentryEvent *SpliceKit_runtimeBeforeSend(SentryEvent *event) {
     tags[@"splicekit_loaded"] = @"true";
     tags[@"startup_phase"] = sRuntimeLaunchPhase ?: @"unknown";
     tags[@"splicekit_in_stack"] = SpliceKit_eventTouchesSpliceKit(event) ? @"true" : @"false";
-    if (sRuntimeLastRPCMethod.length > 0) {
-        tags[@"last_rpc_method"] = SpliceKit_sentryScrubString(sRuntimeLastRPCMethod);
+    NSString *lastMethod = SpliceKit_sentryLastRPCMethod();
+    if (lastMethod.length > 0) {
+        tags[@"last_rpc_method"] = SpliceKit_sentryScrubString(lastMethod);
     }
     event.tags = tags;
 
     NSMutableDictionary *extra = [event.extra mutableCopy] ?: [NSMutableDictionary dictionary];
     extra[@"splicekit_launch_phase"] = sRuntimeLaunchPhase ?: @"unknown";
-    if (sRuntimeLastRPCMethod.length > 0) {
-        extra[@"splicekit_last_rpc_method"] = SpliceKit_sentryScrubString(sRuntimeLastRPCMethod);
+    if (lastMethod.length > 0) {
+        extra[@"splicekit_last_rpc_method"] = SpliceKit_sentryScrubString(lastMethod);
     }
     event.extra = SpliceKit_sentryScrubObject(extra);
 
@@ -253,8 +263,9 @@ static void SpliceKit_configureRuntimeScope(SentryScope *scope, NSString *contex
     if (context.length > 0) {
         [scope setTagValue:SpliceKit_sentryScrubString(context) forKey:@"splicekit_context"];
     }
-    if (sRuntimeLastRPCMethod.length > 0) {
-        [scope setTagValue:SpliceKit_sentryScrubString(sRuntimeLastRPCMethod) forKey:@"last_rpc_method"];
+    NSString *lastMethod = SpliceKit_sentryLastRPCMethod();
+    if (lastMethod.length > 0) {
+        [scope setTagValue:SpliceKit_sentryScrubString(lastMethod) forKey:@"last_rpc_method"];
     }
     if (data.count > 0) {
         [scope setContextValue:SpliceKit_sentryScrubObject(data) forKey:@"splicekit"];
@@ -273,7 +284,7 @@ NSDictionary *SpliceKit_sentryRuntimeStatus(void) {
         @"logsEnabled": @(sRuntimeLogsEnabled),
         @"sdkEnabled": @([SentrySDK isEnabled]),
         @"launchPhase": sRuntimeLaunchPhase ?: @"unknown",
-        @"lastRPCMethod": sRuntimeLastRPCMethod ?: @"",
+        @"lastRPCMethod": SpliceKit_sentryLastRPCMethod() ?: @"",
         @"configSource": sRuntimeConfigSource ?: @"",
         @"config": config ?: @{},
     };
@@ -288,10 +299,16 @@ void SpliceKit_sentrySetLaunchPhase(NSString *phase) {
 }
 
 void SpliceKit_sentrySetLastRPCMethod(NSString *method) {
-    sRuntimeLastRPCMethod = method.length > 0 ? [method copy] : nil;
-    if (!sRuntimeEnabled || method.length == 0) return;
+    NSString *snapshot = method.length > 0 ? [method copy] : nil;
+    os_unfair_lock_lock(&sRuntimeLastRPCMethodLock);
+    sRuntimeLastRPCMethod = snapshot;
+    os_unfair_lock_unlock(&sRuntimeLastRPCMethodLock);
+    if (!sRuntimeEnabled || !snapshot) return;
     [SentrySDK configureScope:^(SentryScope *scope) {
-        [scope setTagValue:SpliceKit_sentryScrubString(method) forKey:@"last_rpc_method"];
+        NSString *lastMethod = SpliceKit_sentryLastRPCMethod();
+        if (lastMethod) {
+            [scope setTagValue:SpliceKit_sentryScrubString(lastMethod) forKey:@"last_rpc_method"];
+        }
     }];
 }
 
@@ -315,8 +332,9 @@ static NSDictionary<NSString *, id> *SpliceKit_sentryBuildLogAttributes(NSString
     result[@"category"] = category.length > 0 ? SpliceKit_sentryScrubString(category) : @"splicekit.log";
     result[@"startup_phase"] = sRuntimeLaunchPhase ?: @"unknown";
     result[@"splicekit_version"] = [NSString stringWithUTF8String:SPLICEKIT_VERSION];
-    if (sRuntimeLastRPCMethod.length > 0) {
-        result[@"last_rpc_method"] = SpliceKit_sentryScrubString(sRuntimeLastRPCMethod);
+    NSString *lastMethod = SpliceKit_sentryLastRPCMethod();
+    if (lastMethod.length > 0) {
+        result[@"last_rpc_method"] = SpliceKit_sentryScrubString(lastMethod);
     }
 
     NSDictionary *scrubbedAttributes = SpliceKit_sentryScrubObject(attributes);

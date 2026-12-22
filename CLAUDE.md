@@ -80,6 +80,8 @@ select_clip_in_lane(lane=0)               # same as selectClipAtPlayhead
 - 1 frame = ~0.042s at 24fps, ~0.033s at 30fps
 - Use `nextFrame` with repeat count for precise positioning
 - `batch_timeline_actions` is fastest for multi-step sequences
+- `bridge_batch` runs any mix of bridge calls in one request; reuse an earlier result with `"as": "name"` and `"$name.field"`
+- On long timelines, narrow `get_timeline_clips()` with `fields`, `start_seconds`/`end_seconds`, and `compact=True`
 - Always go to a known position (goToStart) before stepping
 
 ### Undo After Mistakes
@@ -194,6 +196,7 @@ timeline_action("blade")  # cut there
 ```
 blade_at_times([3.0, 6.0, 9.0, 12.0, 15.0])   # cut at all times in one call
 ```
+One call is one undo step.
 
 ### Cuts at regular intervals across entire timeline
 ```

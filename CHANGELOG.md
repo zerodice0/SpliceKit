@@ -6,6 +6,41 @@ notarization ticket, and Sparkle signature live on the
 Sparkle users are notified automatically; manual download is available from the
 same page or via `appcast.xml`.
 
+## [Unreleased]
+
+### Added
+- **`rpc.batch` and the `bridge_batch` MCP tool run up to 1,000 bridge calls in
+  one request.** Later calls can use earlier results through `$name.field`
+  references, and a batch can stop at the first error.
+- **Clip queries can return less data.** `get_timeline_clips` and
+  `browser_list_clips` accept `fields`, `limit`, and `offset`; timeline queries
+  also accept a time range and compact numeric times.
+
+### Changed
+- **Cuts and markers added by one batch call are now one undo step.** Previously,
+  every cut and marker needed its own undo.
+- **Range, cut, and frame-step commands no longer wait for fixed delays.** They
+  continue as soon as Final Cut Pro reports the new state.
+- **The Media Import window reads only camera folders (such as `DCIM` and
+  `PRIVATE`) on volumes that have them.** Media elsewhere on such a volume no
+  longer appears under Cameras, but can still be imported from the volume itself.
+  Set the `SpliceKitImportScanWholeVolume` default to `YES` to restore the
+  previous scan.
+
+### Fixed
+- **Final Cut Pro no longer keeps every MP4 on a connected camera card open.**
+  This could use several gigabytes shortly after launch, even without opening
+  the Media Import window.
+- **The first title or generator no longer waits two minutes when an FxPlug
+  crashes while loading.** The crashed plug-in remains unavailable.
+- **Marker names and positions from `timeline.addMarkers` are now correct,**
+  including on retimed clips and clips with a nonzero start.
+- **Bridge requests larger than 64 KB now work,** and an edit that times out
+  before it starts is cancelled instead of running later.
+- **Concurrent bridge clients no longer corrupt shared object handles.**
+- **Long LiveCam sessions no longer accumulate overlay images,** and debug
+  logging no longer writes to disk for every line.
+
 ## [3.3.9] — 2026-08-29
 
 ### Added

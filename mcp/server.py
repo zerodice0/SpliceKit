@@ -16,6 +16,7 @@ import json
 import sys
 import time
 import functools
+import threading
 
 try:
     from mcp.server.fastmcp import FastMCP
@@ -37,6 +38,7 @@ except ModuleNotFoundError as exc:
 
 SPLICEKIT_HOST = "127.0.0.1"
 SPLICEKIT_PORT = 9876
+_BRIDGE_TIMEOUT = 30
 
 mcp = FastMCP(
     "splicekit",
@@ -119,7 +121,8 @@ Many actions require a clip to be selected first:
 playPause, goToStart, goToEnd, nextFrame, prevFrame, nextFrame10, prevFrame10
 
 ## Batch Operations
-Use batch_timeline_actions() for multi-step sequences:
+Send multi-step work in one tool call: use bridge_batch() for mixed RPCs or
+batch_timeline_actions() for timeline/playback sequences:
   '[{"type":"playback","action":"goToStart"},
     {"type":"playback","action":"nextFrame","repeat":72},
     {"type":"timeline","action":"blade"},
@@ -287,6 +290,7 @@ DESTRUCTIVE_TOOLS = {
     "import_fcpxml",
     "import_otio",
     "batch_timeline_actions",
+    "bridge_batch",
     "delete_transcript_words",
     "move_transcript_words",
     "delete_transcript_silences",
@@ -653,17 +657,36 @@ class BridgeConnection:
     restarted, socket timed out, etc).
     """
 
-    def __init__(self):
+    def __init__(self, host=SPLICEKIT_HOST, port=SPLICEKIT_PORT):
+        self.host = host
+        self.port = port
         self.sock = None
-        self._buf = b""  # leftover bytes from previous recv (newline-delimited protocol)
-        self._id = 0     # monotonically increasing JSON-RPC request ID
+        self._reader = None
+        self._id = 0
+        self._lock = threading.Lock()
 
-    def ensure_connected(self):
+    def _ensure_connected(self):
         if self.sock is None:
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.sock.settimeout(30)
-            self.sock.connect((SPLICEKIT_HOST, SPLICEKIT_PORT))
-            self._buf = b""
+            sock = socket.create_connection((self.host, self.port), timeout=_BRIDGE_TIMEOUT)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self._reader = sock.makefile("rb", buffering=65536)
+            except OSError:
+                sock.close()
+                raise
+            self.sock = sock
+
+    def _close(self):
+        if self.sock is not None:
+            try:
+                self._reader.close()
+            finally:
+                self.sock.close()
+                self.sock = self._reader = None
+
+    def close(self):
+        with self._lock:
+            self._close()
 
     def call(self, method: str, params_dict=None, **params) -> dict:
         """Send a JSON-RPC request and wait for the response.
@@ -672,58 +695,58 @@ class BridgeConnection:
             bridge.call("method", key="value")       # kwargs
             bridge.call("method", {"key": "value"})  # dict
 
-        Returns the result dict on success, or {"error": "..."} on failure.
-        Handles connection errors gracefully — the next call will auto-reconnect.
+        Connection errors are returned, never replayed. After a write/read failure
+        deliveryUnknown means the method may already have run.
         """
+        return self.call_with_timeout(_BRIDGE_TIMEOUT, method, params_dict, **params)
+
+    def call_with_timeout(self, timeout: float, method: str, params_dict=None, /, **params) -> dict:
+        """Run an RPC with a per-call socket timeout separate from RPC parameters."""
         # Merge positional dict and kwargs so callers can use either style
         if params_dict is not None:
             if isinstance(params_dict, dict):
                 params = {**params_dict, **params}
             # else ignore non-dict positional (shouldn't happen)
-        try:
-            self.ensure_connected()
-        except (ConnectionRefusedError, OSError) as e:
-            return {"error": f"Cannot connect to SpliceKit at {SPLICEKIT_HOST}:{SPLICEKIT_PORT}. "
-                    f"Is the modded FCP running? Error: {e}"}
+        with self._lock:
+            try:
+                self._ensure_connected()
+            except OSError as e:
+                return {"error": f"Cannot connect to SpliceKit at {self.host}:{self.port}. "
+                        f"Is the modded FCP running? Error: {e}", "deliveryUnknown": False}
 
-        self._id += 1
-        expected_id = self._id
-        req = json.dumps({"jsonrpc": "2.0", "method": method, "params": params, "id": expected_id})
-        try:
-            # Protocol: newline-delimited JSON, one request/response per line.
-            # The server may also emit unsolicited `method:"event"` frames
-            # (JSON-RPC notifications) on the same socket. Those must NOT be
-            # consumed as the response. Loop until we see a frame with a
-            # matching `id`; drop anything else.
-            self.sock.sendall(req.encode() + b"\n")
-            while True:
-                while b"\n" not in self._buf:
-                    chunk = self.sock.recv(16777216)  # 16MB — FCPXML responses can be large
-                    if not chunk:
-                        self.sock = None  # server closed the connection, force reconnect next call
-                        return {"error": "Connection closed by SpliceKit"}
-                    self._buf += chunk
-                line, self._buf = self._buf.split(b"\n", 1)
-                if not line.strip():
-                    continue
-                try:
-                    resp = json.loads(line)
-                except json.JSONDecodeError:
-                    # Corrupt frame — skip it and keep reading
-                    continue
-                # Skip notifications (no id, or has a method field)
-                if "method" in resp or "id" not in resp:
-                    continue
-                # Skip responses whose id doesn't match (stale from a prior
-                # call that timed out or got interrupted)
-                if resp.get("id") != expected_id:
-                    continue
-                if "error" in resp:
-                    return {"error": resp["error"]}
-                return resp.get("result", {})
-        except Exception as e:
-            self.sock = None  # toss the broken socket so the next call reconnects
-            return {"error": f"Bridge communication error: {e}"}
+            self._id += 1
+            expected_id = self._id
+            req = json.dumps({"jsonrpc": "2.0", "method": method, "params": params, "id": expected_id},
+                             ensure_ascii=False, separators=(",", ":"))
+            try:
+                if self.sock.gettimeout() != timeout:
+                    self.sock.settimeout(timeout)
+                self.sock.sendall(req.encode() + b"\n")
+                while True:
+                    # Buffered readline scans new data without re-copying or
+                    # re-scanning the accumulated response on every socket read.
+                    line = self._reader.readline()
+                    if not line.endswith(b"\n"):
+                        self._close()
+                        return {"error": "Connection closed by SpliceKit", "deliveryUnknown": True}
+                    try:
+                        resp = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(resp, dict) or "method" in resp:
+                        continue
+                    response_id = resp.get("id")
+                    if "error" in resp and (response_id is None or response_id == expected_id):
+                        return {"error": resp["error"]}
+                    if response_id == expected_id:
+                        return resp.get("result", {})
+            except TimeoutError:
+                self._close()
+                return {"error": f"Bridge call timed out after {timeout:g}s", "deliveryUnknown": True}
+            except OSError as e:
+                # Delivery may have succeeded before the error. Never replay it.
+                self._close()
+                return {"error": f"Bridge communication error: {e}", "deliveryUnknown": True}
 
 
 bridge = BridgeConnection()  # singleton -- shared by all tool functions below
@@ -737,8 +760,8 @@ def _err(r):
 
 
 def _fmt(r):
-    """Pretty-print a bridge response as indented JSON."""
-    return json.dumps(r, indent=2, default=str)
+    """Format a bridge response as compact JSON."""
+    return json.dumps(r, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
 def _call_or_error(method: str, **params) -> str:
@@ -1169,15 +1192,30 @@ def seek_to_time(seconds: float) -> str:
 # This is how the AI "sees" what's in the project.
 
 @mcp.tool(annotations=_tool_annotations("get_timeline_clips"))
-def get_timeline_clips(limit: int = 100) -> str:
-    """Get structured list of all clips in the current timeline.
-    Returns: sequence name, playhead time, duration, and for each item:
-    index, class, name, duration (seconds), lane, mediaType, selected, handle.
+def get_timeline_clips(limit: int = 100, offset: int | None = None,
+                       start_seconds: float | None = None, end_seconds: float | None = None,
+                       fields: list[str] | None = None, compact: bool | None = None) -> str:
+    """Get clips in the current timeline, with the sequence name, playhead and duration.
+
+    Args:
+        limit: Maximum number of clips to return.
+        offset: Skip this many matching clips (default 0).
+        start_seconds: Include only clips overlapping the range from this time.
+        end_seconds: Include only clips overlapping the range up to this time.
+        fields: Return only these per-item fields, e.g. ["index", "name", "startTime", "handle"].
+        compact: Return times as numeric seconds instead of time objects.
+
+    Requests with fields or compact=True return JSON; other requests return a table.
     Handles can be used with get_object_property() for deeper inspection.
     """
-    r = bridge.call("timeline.getDetailedState", limit=limit)
+    params = {"offset": offset, "startSeconds": start_seconds, "endSeconds": end_seconds,
+              "fields": fields, "compact": compact}
+    r = bridge.call("timeline.getDetailedState", limit=limit,
+                    **{key: value for key, value in params.items() if value is not None})
     if _err(r):
         return f"Error: {r.get('error', r)}"
+    if fields is not None or compact:
+        return _fmt(r)
 
     # Build a human-readable table -- the AI reads this to understand the timeline
     lines = []
@@ -1764,15 +1802,112 @@ def get_clip_effects(handle: str = "") -> str:
 # Lets the AI chain many small edits in one round-trip instead
 # of making a separate tool call for each step.
 
+_BATCH_CHUNK_SIZE = 50
+_BATCH_TIMEOUT_MAX = 300
+_BATCH_OUTCOME_UNKNOWN = "Whether the remaining edits were applied is unknown. Check the timeline before retrying."
+
+
+def _batch_timeout(count: int, wait_seconds: float = 0) -> float:
+    return min(_BATCH_TIMEOUT_MAX, _BRIDGE_TIMEOUT + 2 * count + wait_seconds)
+
+
+def _timeline_wait_seconds(actions: list) -> float:
+    seconds = 0.0
+    for action in actions:
+        if not isinstance(action, dict) or action.get("type") != "wait":
+            continue
+        delay = action.get("seconds", 0.5)
+        if isinstance(delay, (float, int)) and 0 < delay < float("inf"):
+            seconds += min(delay, _BATCH_TIMEOUT_MAX)
+        else:
+            seconds += 0.5
+    return seconds
+
+
+def _batch_interruption(error) -> str:
+    message = error.get("message", error) if isinstance(error, dict) else error
+    return f"{message}. {_BATCH_OUTCOME_UNKNOWN}"
+
+
+def _batch_item_timed_out(error) -> bool:
+    if isinstance(error, dict):
+        if error.get("code") == -32001:
+            return True
+        error = error.get("message")
+    return isinstance(error, str) and "timed out" in error.lower()
+
+
+def _rpc_batch(calls: list[dict], stop_on_error: bool = True) -> dict:
+    count = len(calls)
+    wait_seconds = 0.0
+    for call in calls:
+        if isinstance(call, dict) and call.get("method") == "timeline.batchActions":
+            params = call.get("params")
+            actions = params.get("actions") if isinstance(params, dict) else None
+            if isinstance(actions, list):
+                count += len(actions)
+                wait_seconds += _timeline_wait_seconds(actions)
+    result = bridge.call_with_timeout(_batch_timeout(count, wait_seconds), "rpc.batch", calls=calls,
+                                      stopOnError=stop_on_error)
+    if _err(result):
+        error = result["error"]
+        message = error.get("message", "") if isinstance(error, dict) else error
+        method_missing = (isinstance(error, dict) and error.get("code") == -32601
+                          or "method not found" in str(message).lower())
+        if method_missing:
+            raise BridgeError("rpc.batch is not supported by the loaded SpliceKit dylib. "
+                              "Update SpliceKit and restart Final Cut Pro.")
+        raise BridgeError(_batch_interruption(error))
+    return result
+
+
+def _batch_entry(method: str, **params) -> dict:
+    # These internal callers supply literals rather than result references.
+    return {"method": method, "params": {
+        key: "$" + value if isinstance(value, str) and value.startswith("$") else value
+        for key, value in params.items()
+    }}
+
+
+@mcp.tool(annotations=_tool_annotations("bridge_batch"))
+@bridge_tool
+def bridge_batch(calls: list[dict], stop_on_error: bool = True) -> str:
+    """Run up to 1000 SpliceKit RPC calls in order, in one round trip.
+
+    Each call is {"method": "<RPC method>", "params": {...}, "as": "<optional alias>"}.
+    A whole parameter string "$alias.path" or "$0.path" refers to an earlier result;
+    use numeric path parts for arrays, or prefix "$$" to send a literal leading "$".
+    Results hold one result or error per executed call. With stop_on_error=True,
+    the batch stops at the first error and reports stoppedAt (zero-based).
+    Changes made by earlier calls are not rolled back. Nested batches,
+    events.*, debug.breakpoint, and async calls are not allowed.
+
+    Example: find the first clip, select it, add a correction, and verify the effect:
+    [
+      {"method": "timeline.getDetailedState", "params": {"limit": 1, "fields": ["startTime"], "compact": true}, "as": "clip"},
+      {"method": "playback.seekToTime", "params": {"seconds": "$clip.items.0.startTime"}},
+      {"method": "timeline.action", "params": {"action": "selectClipAtPlayhead"}},
+      {"method": "timeline.action", "params": {"action": "addColorBoard"}},
+      {"method": "effects.getClipEffects"}
+    ]
+    """
+    response = _rpc_batch(calls, stop_on_error)
+    if any(_batch_item_timed_out(entry.get("error")) for entry in response["results"]):
+        response["warning"] = _BATCH_OUTCOME_UNKNOWN
+    return _fmt(response)
+
+
 @mcp.tool(annotations=_tool_annotations("batch_timeline_actions"))
 def batch_timeline_actions(actions: str) -> str:
     """Execute multiple timeline/playback actions in sequence.
-    Much more efficient than calling individual tools.
+    Much more efficient than calling individual tools. Long lists are sent in
+    chunks; completed results are reported if a later chunk is interrupted.
 
     actions: JSON array of action objects. Each action:
       {"type": "timeline", "action": "blade"}
       {"type": "playback", "action": "nextFrame"}
       {"type": "playback", "action": "nextFrame", "repeat": 30}
+      {"type": "seek", "seconds": 3.5}
       {"type": "wait", "seconds": 0.5}
 
     Example: blade at 3 positions:
@@ -1791,45 +1926,67 @@ def batch_timeline_actions(actions: str) -> str:
     except json.JSONDecodeError as e:
         return f"Invalid JSON: {e}"
 
-    results = []
-    errors = 0
-    for i, act in enumerate(action_list):
-        act_type = act.get("type", "timeline")
-        action_name = act.get("action", "")
-        repeat = act.get("repeat", 1)
+    if not isinstance(action_list, list) or not all(isinstance(action, dict) for action in action_list):
+        return "Error: actions must be a JSON array of action objects"
+    active = []
+    indices = []
+    results = [""] * len(action_list)
+    for i, action in enumerate(action_list):
+        action_type = action.get("type", "timeline")
+        if action_type in ("timeline", "playback"):
+            repeat = action.get("repeat", 1)
+            if not isinstance(repeat, int):
+                return f"Error: action {i} repeat must be an integer"
+            if repeat <= 0:
+                results[i] = f"[{i}] {action_type}.{action.get('action', '')} -> OK"
+                continue
+        elif action_type == "wait":
+            seconds = action.get("seconds", 0.5)
+            if not isinstance(seconds, (int, float)) or not 0 <= seconds < float("inf"):
+                return f"Error: action {i} wait must use finite, non-negative seconds"
+            if seconds == 0:
+                results[i] = f"[{i}] wait 0s -> OK"
+                continue
+        active.append(action)
+        indices.append(i)
 
-        if act_type == "wait":
-            secs = act.get("seconds", 0.5)
-            time.sleep(secs)
-            results.append(f"[{i}] wait {secs}s -> OK")
-        elif act_type == "playback":
-            r = None
-            for _ in range(repeat):
-                r = bridge.call("playback.action", action=action_name)
-            label = f"[{i}] playback.{action_name}" + (f" x{repeat}" if repeat > 1 else "")
-            if r and _err(r):
-                errors += 1
-                results.append(f"{label} -> FAILED: {r.get('error', '?')}")
-            else:
-                results.append(f"{label} -> OK")
-        elif act_type == "timeline":
-            r = None
-            for _ in range(repeat):
-                r = bridge.call("timeline.action", action=action_name)
-            label = f"[{i}] timeline.{action_name}" + (f" x{repeat}" if repeat > 1 else "")
-            if r and _err(r):
-                errors += 1
-                results.append(f"{label} -> FAILED: {r.get('error', '?')}")
-            else:
-                results.append(f"{label} -> OK")
-        else:
-            errors += 1
-            results.append(f"[{i}] unknown type: {act_type} -> SKIPPED")
+    failed = 0
+    interrupted = None
+    for offset in range(0, len(active), _BATCH_CHUNK_SIZE):
+        chunk = active[offset:offset + _BATCH_CHUNK_SIZE]
+        timeout = _batch_timeout(len(chunk), _timeline_wait_seconds(chunk))
+        response = bridge.call_with_timeout(timeout, "timeline.batchActions", actions=chunk)
+        if _err(response):
+            interrupted = _batch_interruption(response["error"])
+            break
 
-    summary = f"Executed {len(action_list)} actions"
-    if errors:
-        summary += f" ({errors} failed)"
-    return summary + ":\n" + "\n".join(results)
+        errors = {entry["index"]: entry["error"] for entry in response.get("errors", [])}
+        chunk_failed = 0
+        for index, label in enumerate(response["results"]):
+            if label.startswith("unknown type: "):
+                outcome = "SKIPPED"
+                chunk_failed += 1
+            elif index in errors:
+                error = errors[index]
+                outcome = f"FAILED: {error}"
+                chunk_failed += 1
+                if _batch_item_timed_out(error):
+                    interrupted = _BATCH_OUTCOME_UNKNOWN
+            else:
+                outcome = "OK"
+            i = indices[offset + index]
+            results[i] = f"[{i}] {label} -> {outcome}"
+        failed += response.get("failed", chunk_failed)
+        if interrupted:
+            break
+
+    known = [line for line in results if line]
+    summary = f"Executed {len(known)} actions"
+    if failed:
+        summary += f" ({failed} failed)"
+    if interrupted:
+        known.append(f"Batch interrupted: {interrupted}")
+    return summary + ":\n" + "\n".join(known)
 
 
 # ============================================================
@@ -3150,6 +3307,7 @@ def execute_command(action: str, type: str = "timeline") -> str:
 
 
 @mcp.tool(annotations=_tool_annotations("ai_command"))
+@bridge_tool
 def ai_command(query: str) -> str:
     """Use Apple Intelligence (on-device LLM) to interpret a natural language
     editing instruction and execute the appropriate FCP actions.
@@ -3177,69 +3335,105 @@ def ai_command(query: str) -> str:
     if not actions:
         return "No actions determined from query."
 
-    # Execute a single AI action, dispatching by type
-    def _exec_one(act):
+    calls = []
+    group_ends = []
+    outcomes = {}
+
+    def queue(act):
         act_type = act.get("type", "timeline")
-        action_name = act.get("action", "")
-        repeat = act.get("repeat", 1)
-
-        if act_type == "seek":
-            secs = act.get("seconds", 0)
-            er = bridge.call("playback.seekToTime", seconds=secs)
-            if _err(er):
-                return f"Error on seek({secs}s): {er.get('error', er)}"
-            return f"seek -> {secs}s"
-
-        if act_type == "effect":
-            eff_name = act.get("name", "")
-            # Auto-select clip at playhead first
-            bridge.call("timeline.action", action="selectClipAtPlayhead")
-            er = bridge.call("effects.apply", name=eff_name)
-            if _err(er):
-                return f"Error on effect '{eff_name}': {er.get('error', er)}"
-            return f"effect '{eff_name}' -> ok"
-
-        if act_type == "transition":
-            tr_name = act.get("name", "")
-            er = bridge.call("transitions.apply", name=tr_name, freezeExtend=True)
-            if _err(er):
-                return f"Error on transition '{tr_name}': {er.get('error', er)}"
-            return f"transition '{tr_name}' -> ok"
-
         if act_type == "repeat_pattern":
             count = act.get("count", 1)
             inner = act.get("actions", [])
-            msgs = []
-            for i in range(count):
-                for sub in inner:
-                    msgs.append(_exec_one(sub))
-            return f"repeat_pattern x{count}: " + "; ".join(msgs)
+            render = [queue(sub) for _ in range(count) for sub in inner]
 
-        if act_type == "scene_detect":
-            er = bridge.call("scene.detect", threshold=0.35, action="detect", sampleInterval=0.1)
-            if _err(er):
-                return f"Error on scene_detect: {er.get('error', er)}"
-            return f"scene_detect -> {er.get('count', 0)} changes"
+            def render_pattern():
+                known = [message for show in render if (message := show()) is not None]
+                if render and not known:
+                    return None
+                partial = f" (partial: {len(known)}/{len(render)} actions reported)" if len(known) < len(render) else ""
+                return f"repeat_pattern x{count}{partial}: " + "; ".join(known)
 
-        if act_type == "scene_markers":
-            er = bridge.call("scene.detect", threshold=0.35, action="markers", sampleInterval=0.1)
-            if _err(er):
-                return f"Error on scene_markers: {er.get('error', er)}"
-            return f"scene_markers -> {er.get('count', 0)} markers"
+            return render_pattern
 
-        # timeline, playback, or any other type with an action field
-        for _ in range(repeat):
-            er = bridge.call(f"{act_type}.action", action=action_name)
-            if _err(er):
-                return f"Error on {act_type}.{action_name}: {er.get('error', er)}"
-        return f"{act_type}.{action_name}" + (f" x{repeat}" if repeat > 1 else "") + " -> ok"
+        suffix = "ok"
+        if act_type == "seek":
+            seconds = act.get("seconds", 0)
+            label = f"seek({seconds}s)"
+            suffix = f"{seconds}s"
+            calls.append(_batch_entry("playback.seekToTime", seconds=seconds))
+        elif act_type == "effect":
+            name = act.get("name", "")
+            label = f"effect '{name}'"
+            calls.append(_batch_entry("timeline.action", action="selectClipAtPlayhead"))
+            calls.append(_batch_entry("effects.apply", name=name))
+        elif act_type == "transition":
+            name = act.get("name", "")
+            label = f"transition '{name}'"
+            calls.append(_batch_entry("transitions.apply", name=name, freezeExtend=True))
+        elif act_type in {"scene_detect", "scene_markers"}:
+            label = act_type
+            mode = "detect" if act_type == "scene_detect" else "markers"
+            suffix = "changes" if mode == "detect" else "markers"
+            calls.append(_batch_entry("scene.detect", threshold=0.35, action=mode, sampleInterval=0.1))
+        else:
+            action = act.get("action", "")
+            repeat = act.get("repeat", 1)
+            label = f"{act_type}.{action}"
+            if repeat <= 0:
+                return lambda: f"{label} -> ok"
+            if repeat > 1:
+                suffix = f"x{repeat} -> ok"
+            calls.extend([_batch_entry(f"{act_type}.action", action=action)] * repeat)
 
-    # Apple Intelligence returns a list of FCP actions — execute them in order
-    results = []
-    for act in actions:
-        results.append(_exec_one(act))
+        end = len(calls)
+        group_ends.append(end)
 
-    return f"AI executed {len(actions)} action(s):\n" + "\n".join(results)
+        def render():
+            entry = outcomes.get(end)
+            if entry is None:
+                return None
+            if _err(entry):
+                return f"Error on {label}: {entry['error']}"
+            if act_type == "seek":
+                return f"seek -> {suffix}"
+            if act_type in {"scene_detect", "scene_markers"}:
+                return f"{label} -> {entry['result'].get('count', 0)} {suffix}"
+            if suffix != "ok":
+                return f"{label} {suffix}"
+            return f"{label} -> ok"
+
+        return render
+
+    render_results = [queue(act) for act in actions]
+    cursor = 0
+    group = 0
+    interrupted = None
+    while cursor < len(calls) and interrupted is None:
+        try:
+            batch = _rpc_batch(calls[cursor:cursor + _BATCH_CHUNK_SIZE])
+        except BridgeError as e:
+            interrupted = str(e)
+            break
+        for entry in batch["results"]:
+            cursor += 1
+            if _err(entry) or cursor == group_ends[group]:
+                # On an ordinary error skip the rest of this action, but
+                # continue with the next one. A timed-out edit might still run.
+                cursor = group_ends[group]
+                outcomes[cursor] = entry
+                group += 1
+                if _batch_item_timed_out(entry.get("error")):
+                    interrupted = _BATCH_OUTCOME_UNKNOWN
+                    break
+
+    known = [message for render in render_results if (message := render()) is not None]
+    summary = f"AI executed {len(known)} action(s)"
+    if interrupted:
+        previous_end = group_ends[group - 1] if group else 0
+        if cursor > previous_end:
+            known.append(f"Confirmed {cursor - previous_end} RPC step(s) of the unfinished action.")
+        known.append(f"Batch interrupted: {interrupted}")
+    return summary + ":\n" + "\n".join(known)
 
 
 @mcp.tool(annotations=_tool_annotations("ai_command_gemma"))
@@ -4505,6 +4699,7 @@ def export_otio(path: str = "/tmp/splicekit_export.otio", rate: float = 0) -> st
 
 
 @mcp.tool(annotations=_tool_annotations("import_otio"))
+@bridge_tool
 def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
     """Import a timeline file into FCP via OpenTimelineIO.
 
@@ -4621,6 +4816,44 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
         return "Error: no timelines found in OTIO file"
 
     imported = []
+    pending = []
+    estimated_bytes = 0
+    interrupted = None
+
+    def import_pending():
+        nonlocal interrupted
+        cursor = 0
+        requests = [call for call, _ in pending]
+        while cursor < len(requests):
+            try:
+                if len(requests) == 1:
+                    response = bridge.call_with_timeout(_batch_timeout(1), "fcpxml.import", requests[0]["params"])
+                    if "deliveryUnknown" in response:
+                        raise BridgeError(_batch_interruption(response["error"]))
+                    responses = [response if _err(response) else {"result": response}]
+                else:
+                    responses = _rpc_batch(requests[cursor:])["results"]
+            except BridgeError as e:
+                interrupted = str(e)
+                for _, entry in pending[cursor:]:
+                    entry["status"] = "unconfirmed"
+                break
+            for response in responses:
+                _, entry = pending[cursor]
+                cursor += 1
+                if _err(response):
+                    entry["error"] = response["error"]
+                    if _batch_item_timed_out(response["error"]):
+                        entry["status"] = "unconfirmed"
+                        interrupted = _BATCH_OUTCOME_UNKNOWN
+                else:
+                    entry["status"] = "ok"
+            if interrupted:
+                for _, entry in pending[cursor:]:
+                    entry["status"] = "not_sent"
+                break
+        pending.clear()
+
     for tl in timelines:
         _otio_prepare_for_fcp(tl)
         try:
@@ -4635,22 +4868,31 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
             imported.append({"name": getattr(tl, "name", "unknown"), "error": err_msg})
             continue
 
-        r = bridge.call("fcpxml.import", xml=fcpxml_str, internal=True)
+        # JSON can take up to six bytes per input character. Keep bulk import
+        # requests under the server's 64 MiB line limit without encoding twice.
+        estimated_size = 6 * len(fcpxml_str) + 128
+        if len(pending) == _BATCH_CHUNK_SIZE or estimated_bytes + estimated_size > 64 * 1024 * 1024:
+            import_pending()
+            if interrupted:
+                break
+            estimated_bytes = 0
         entry = _otio_timeline_summary(tl)
         entry["converter"] = "python_adapter"
-        if _err(r):
-            entry["error"] = r.get("error", str(r))
-        else:
-            entry["status"] = "ok"
+        pending.append((_batch_entry("fcpxml.import", xml=fcpxml_str, internal=True), entry))
+        estimated_bytes += estimated_size
         imported.append(entry)
+    import_pending()
 
     summary = {
         "status": "ok" if any(i.get("status") == "ok" for i in imported) else "error",
         "format": path.rsplit(".", 1)[-1] if path else "otio_json",
         "timelines_imported": len([i for i in imported if i.get("status") == "ok"]),
-        "timelines_total": len(imported),
+        "timelines_total": len(timelines),
         "details": imported,
     }
+    if interrupted:
+        summary.update(status="partial" if summary["timelines_imported"] else "error",
+                       interrupted=interrupted)
     return _fmt(summary)
 
 
@@ -4720,9 +4962,7 @@ def deploy_and_restart(skip_build: bool = False) -> str:
         return f"Error launching FCP: {e}"
 
     # Step 4: Wait for bridge
-    # Drop the existing connection so we don't use a stale socket
-    bridge.sock = None
-    bridge._buf = b""
+    bridge.close()
 
     max_wait = 30
     start = _time.time()
@@ -4736,8 +4976,7 @@ def deploy_and_restart(skip_build: bool = False) -> str:
                 break
         except Exception:
             pass
-        bridge.sock = None  # reset on failure
-        bridge._buf = b""
+        bridge.close()
 
     if connected:
         results.append(f"Bridge connected ({_time.time() - start:.1f}s)")
@@ -6448,22 +6687,22 @@ def direct_timeline_action(action: str = "", selector: str = "",
 
 
 @mcp.tool(annotations=_tool_annotations("browser_list_clips"))
-def browser_list_clips(event: str = "") -> str:
+def browser_list_clips(event: str = "", fields: list[str] | None = None, limit: int | None = None,
+                       offset: int | None = None, name: str | None = None) -> str:
     """List clips in the FCP browser (media library).
 
     Returns clips from the active library's events with name, duration,
     media type, and handle for further operations.
 
     Args:
-        event: Optional event name to filter by
+        event: Optional event name to filter by.
+        fields: Return only these per-clip fields, e.g. ["name", "handle"].
+        limit: Maximum number of matching clips to return.
+        offset: Skip this many matching clips before returning results.
+        name: Filter clip names by a case-insensitive substring.
     """
-    params = {}
-    if event:
-        params["event"] = event
-    r = bridge.call("browser.listClips", **params)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
-    return _fmt(r)
+    params = {"event": event or None, "fields": fields, "limit": limit, "offset": offset, "name": name}
+    return _call_or_error("browser.listClips", **{key: value for key, value in params.items() if value is not None})
 
 
 @mcp.tool(annotations=_tool_annotations("browser_append_clip"))
@@ -7629,7 +7868,74 @@ Task: Edit a documentary{f' about "{topic}"' if topic else ''}.
 # reducing round-trips for common bulk operations.
 
 
+def _batch_clip_edits(edit: dict, clip_count: int, details) -> dict:
+    select = _batch_entry("timeline.action", action="selectClipAtPlayhead")
+    advance = _batch_entry("timeline.action", action="nextEdit")
+    position = _batch_entry("playback.getPosition")
+    results = []
+    applied = 0
+    remaining = max(0, clip_count)
+    until_end = clip_count == 0
+
+    def summary(interrupted=None):
+        result = {"applied": applied, "errors": len(results) - applied,
+                  "total": len(results), "results": results}
+        if interrupted:
+            result["interrupted"] = interrupted
+        return result
+
+    while True:
+        if until_end:
+            # Without an explicit count, finish when nextEdit stops advancing.
+            # A successful nextEdit dispatch alone does not prove that it moved.
+            calls = [position, select, edit, advance, position]
+        else:
+            count = min(remaining, (_BATCH_CHUNK_SIZE - 1) // 3)
+            remaining -= count
+            calls = [select, edit, advance] * count
+            if not remaining:
+                calls.append(select)  # Match the final selection of the individual tool calls.
+
+        cursor = 0
+        previous_position = None
+        finished = False
+        while cursor < len(calls) and not finished:
+            try:
+                batch = _rpc_batch(calls[cursor:])
+            except BridgeError as e:
+                return summary(str(e))
+            for entry in batch["results"]:
+                call = calls[cursor]
+                cursor += 1
+                if _batch_item_timed_out(entry.get("error")):
+                    if call is edit:
+                        results.append({"clip": len(results), "success": False, "status": "unconfirmed",
+                                        "error": entry["error"]})
+                    return summary(_BATCH_OUTCOME_UNKNOWN)
+                if call is edit:
+                    result = {"clip": len(results), "success": not _err(entry)}
+                    if _err(entry):
+                        result["error"] = entry["error"]
+                    else:
+                        applied += 1
+                        result.update(details(entry["result"]))
+                    results.append(result)
+                elif _err(entry):
+                    if not results:
+                        operation = "selecting initial clip" if call is select else "reading playhead position"
+                        raise BridgeError(f"{operation}: {entry['error']}")
+                    finished = True
+                elif call is position:
+                    seconds = entry["result"]["seconds"]
+                    finished = previous_position is not None and seconds <= previous_position
+                    previous_position = seconds
+
+        if finished or (not until_end and not remaining):
+            return summary()
+
+
 @mcp.tool(annotations=_tool_annotations("batch_apply_effect"))
+@bridge_tool
 def batch_apply_effect(name: str = "", effectID: str = "", clip_count: int = 0) -> str:
     """Apply the same effect to multiple clips sequentially.
 
@@ -7646,50 +7952,13 @@ def batch_apply_effect(name: str = "", effectID: str = "", clip_count: int = 0) 
     if not name and not effectID:
         return "Error: provide either name or effectID"
 
-    results = []
-    applied = 0
-    errors = 0
-    i = 0
-
-    # Select clip at current position
-    r = bridge.call("timeline.action", action="selectClipAtPlayhead")
-    if _err(r):
-        return f"Error selecting initial clip: {r.get('error', r)}"
-
-    while clip_count == 0 or i < clip_count:
-        # Apply effect to current selection
-        params = {}
-        if effectID:
-            params["effectID"] = effectID
-        if name:
-            params["name"] = name
-        r = bridge.call("effects.apply", **params)
-        if _err(r):
-            errors += 1
-            results.append({"clip": i, "success": False, "error": r.get("error", str(r))})
-        else:
-            applied += 1
-            results.append({"clip": i, "success": True, "effect": r.get("effect", "?")})
-
-        i += 1
-
-        # Move to next edit and select
-        r = bridge.call("timeline.action", action="nextEdit")
-        if _err(r):
-            break  # No more edit points
-        r = bridge.call("timeline.action", action="selectClipAtPlayhead")
-        if _err(r):
-            break  # No clip at this position
-
-    return json.dumps({
-        "applied": applied,
-        "errors": errors,
-        "total": i,
-        "results": results,
-    }, indent=2, default=str)
+    params = {key: value for key, value in (("effectID", effectID), ("name", name)) if value}
+    edit = _batch_entry("effects.apply", **params)
+    return _fmt(_batch_clip_edits(edit, clip_count, lambda result: {"effect": result.get("effect", "?")}))
 
 
 @mcp.tool(annotations=_tool_annotations("batch_color_correct"))
+@bridge_tool
 def batch_color_correct(correction: str = "addColorBoard", clip_count: int = 0) -> str:
     """Apply the same color correction to multiple clips sequentially.
 
@@ -7711,40 +7980,10 @@ def batch_color_correct(correction: str = "addColorBoard", clip_count: int = 0) 
     if correction not in valid_corrections:
         return f"Error: correction must be one of: {', '.join(sorted(valid_corrections))}"
 
-    results = []
-    applied = 0
-    errors = 0
-    i = 0
-
-    r = bridge.call("timeline.action", action="selectClipAtPlayhead")
-    if _err(r):
-        return f"Error selecting initial clip: {r.get('error', r)}"
-
-    while clip_count == 0 or i < clip_count:
-        r = bridge.call("timeline.action", action=correction)
-        if _err(r):
-            errors += 1
-            results.append({"clip": i, "success": False, "error": r.get("error", str(r))})
-        else:
-            applied += 1
-            results.append({"clip": i, "success": True, "correction": correction})
-
-        i += 1
-
-        r = bridge.call("timeline.action", action="nextEdit")
-        if _err(r):
-            break
-        r = bridge.call("timeline.action", action="selectClipAtPlayhead")
-        if _err(r):
-            break
-
-    return json.dumps({
-        "applied": applied,
-        "errors": errors,
-        "total": i,
-        "correction": correction,
-        "results": results,
-    }, indent=2, default=str)
+    edit = _batch_entry("timeline.action", action=correction)
+    result = _batch_clip_edits(edit, clip_count, lambda _: {"correction": correction})
+    result["correction"] = correction
+    return _fmt(result)
 
 
 # ============================================================

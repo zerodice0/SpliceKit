@@ -158,7 +158,8 @@ extern NSNotificationName const SpliceKitCaptionDidGenerateNotification;
 // State
 - (NSDictionary *)getState;
 - (void)restorePersistedStateForCurrentSequenceIfNeeded;
-- (void)repairPersistedCaptionsOnCurrentSequenceIfNeeded;
+// Returns YES only when an automatic restore should be tried again.
+- (BOOL)repairPersistedCaptionsOnCurrentSequenceIfNeeded;
 @property (nonatomic, readonly) SpliceKitCaptionStatus status;
 @property (nonatomic, readonly) NSArray<SpliceKitCaptionSegment *> *segments;
 @property (nonatomic, readonly) NSArray<SpliceKitTranscriptWord *> *words;

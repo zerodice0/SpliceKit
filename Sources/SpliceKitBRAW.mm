@@ -5607,6 +5607,31 @@ SPLICEKIT_BRAW_EXTERN_C NSString *SpliceKitBRAWResolveOriginalPathForPublic(NSSt
     return path;
 }
 
+SPLICEKIT_BRAW_EXTERN_C NSString *SpliceKitBRAWLookupPathForFormatDescription(CMFormatDescriptionRef fd) {
+    (void)fd;
+    return nil;
+}
+
+SPLICEKIT_BRAW_EXTERN_C void SpliceKit_bootstrapBRAWAtLaunchPhase(NSString *phase) {
+    (void)phase;
+}
+
+SPLICEKIT_BRAW_EXTERN_C NSDictionary *SpliceKit_handleBRAWAVProbe(NSDictionary *params) {
+    return SpliceKit_handleBRAWProbe(params);
+}
+
+SPLICEKIT_BRAW_EXTERN_C BOOL SpliceKitBRAW_GetScaledDimensions(
+    CFStringRef pathRef,
+    uint32_t scaleHint,
+    uint32_t *outWidth,
+    uint32_t *outHeight)
+{
+    (void)pathRef; (void)scaleHint;
+    if (outWidth) *outWidth = 0;
+    if (outHeight) *outHeight = 0;
+    return NO;
+}
+
 SPLICEKIT_BRAW_EXTERN_C void SpliceKit_installBRAWProviderShim(void) {
 }
 

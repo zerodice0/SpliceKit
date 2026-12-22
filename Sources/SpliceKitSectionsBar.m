@@ -1085,17 +1085,7 @@ typedef NS_ENUM(NSInteger, SBDragMode) {
         library = ((id (*)(id, SEL))objc_msgSend)(sequence, libSel);
     }
     if (!library) {
-        // Fallback: get from FFLibraryDocument
-        Class libDocClass = objc_getClass("FFLibraryDocument");
-        if (libDocClass) {
-            SEL copySel = NSSelectorFromString(@"copyActiveLibraries");
-            if ([libDocClass respondsToSelector:copySel]) {
-                NSArray *libs = ((id (*)(id, SEL))objc_msgSend)((id)libDocClass, copySel);
-                if ([libs isKindOfClass:[NSArray class]] && libs.count > 0) {
-                    library = libs[0];
-                }
-            }
-        }
+        library = [SpliceKit_activeLibraries() firstObject];
     }
 
     NSURL *libURL = nil;

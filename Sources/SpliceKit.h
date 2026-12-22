@@ -29,6 +29,8 @@ const char *SpliceKit_getSocketPath(void);
 // Dual-output logger: NSLog for Console.app + append to ~/Library/Logs/SpliceKit/splicekit.log.
 // The log file is handy for post-mortem debugging when Console isn't open.
 void SpliceKit_log(NSString *format, ...) NS_FORMAT_FUNCTION(1,2);
+// Flushes the pending file log and a fatal signal marker without taking locks.
+void SpliceKit_flushLogOnFatalSignal(int sig);
 
 // Diagnostics: swizzle result tracking and server ready timing
 NSDictionary *SpliceKit_getSwizzleResults(void);
@@ -43,6 +45,12 @@ id SpliceKit_sendMsg1(id target, SEL selector, id arg1);
 id SpliceKit_sendMsg2(id target, SEL selector, id arg1, id arg2);
 BOOL SpliceKit_sendMsgBool(id target, SEL selector);
 
+// Returns the active libraries, or nil if the FCP API is unavailable.
+#ifdef __cplusplus
+extern "C"
+#endif
+NSArray *SpliceKit_activeLibraries(void);
+
 // Enumerate classes loaded from a specific Mach-O image, or grab everything in the process.
 // Useful for reverse-engineering which frameworks FCP pulls in.
 NSArray *SpliceKit_classesInImage(const char *imageName);
@@ -55,6 +63,21 @@ NSArray *SpliceKit_allLoadedClasses(void);
 void SpliceKit_executeOnMainThread(dispatch_block_t block);
 void SpliceKit_executeOnMainThreadAsync(dispatch_block_t block);
 BOOL SpliceKit_isMainThreadInRPCDispatch(void);
+
+// Request-local status, saved and restored by the RPC dispatcher.
+typedef enum {
+    SpliceKitRPCWaitInactive,
+    SpliceKitRPCWaitActive,
+    SpliceKitRPCWaitNotStarted,
+    SpliceKitRPCWaitStillRunning,
+} SpliceKitRPCWaitStatus;
+SpliceKitRPCWaitStatus SpliceKit_getRPCWaitStatus(void);
+SpliceKitRPCWaitStatus SpliceKit_swapRPCWaitStatus(SpliceKitRPCWaitStatus status);
+
+// Share UI preflight state across synchronous nested RPC and Lua calls.
+BOOL *SpliceKit_getRPCDialogCheck(void);
+BOOL *SpliceKit_swapRPCDialogCheck(BOOL *checked);
+void SpliceKit_prepareRPCUI(void);
 
 #pragma mark - Sequence State Persistence
 
@@ -191,6 +214,15 @@ void SpliceKit_installSidebarCoalesceLiveScroll(void);
 void SpliceKit_removeSidebarCoalesceLiveScroll(void);
 void SpliceKit_setSidebarCoalesceLiveScrollEnabled(BOOL enabled);
 BOOL SpliceKit_isSidebarCoalesceLiveScrollEnabled(void);
+
+// Limits the Media Import scan of a camera volume to its card folders (DCIM,
+// PRIVATE, ...) and trims per-file work during that scan. Set the user default
+// SpliceKitImportScanWholeVolume to YES to scan the whole volume as FCP does.
+// Also releases the movie assets of scanned MPEG-4 clips (opt out with
+// SpliceKitImportScanKeepMovieAssets) and keeps an FxPlug that crashes while
+// registering from holding up the first title for two minutes (opt out with
+// SpliceKitWaitForFailedFxPlugs). The opt-outs are read at launch.
+void SpliceKit_installImportScanHooks(void);
 
 // Wraps -[FFMediaExtensionManager copyDecoderInfo:] to swallow the specific
 // NSInvalidArgumentException that VTCopyVideoDecoderExtensionProperties throws

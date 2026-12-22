@@ -26,7 +26,10 @@
 #import <sys/socket.h>
 #import <sys/un.h>
 #import <sys/stat.h>
+#import <sys/uio.h>
 #import <netinet/in.h>
+#import <netinet/tcp.h>
+#import <os/lock.h>
 #import <arpa/inet.h>
 #import <fcntl.h>
 #import <AppKit/AppKit.h>
@@ -121,82 +124,114 @@ static void SpliceKit_searchLayerTreeForMeterPeak(CALayer *layer,
 // like "obj_42" and keep it alive in this dictionary. The client passes handles
 // back in subsequent requests to reference the same object.
 //
-// There's a hard cap to prevent memory leaks from clients that never clean up.
-// When we hit the limit, we dump everything and start fresh. Not perfect, but
-// it beats leaking FCP's entire object graph.
+// Evict the oldest issued handle when the cap is reached. Reusing a handle
+// for the same object does not change its issuance order.
 //
 
+static os_unfair_lock sHandleLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableDictionary<NSString *, id> *sHandleMap = nil;
-static NSMutableDictionary<NSString *, NSString *> *sHandlePointerMap = nil;
+static NSMutableDictionary<NSValue *, NSString *> *sHandlePointerMap = nil;
+static NSMutableOrderedSet<NSString *> *sHandleOrder = nil;
 static uint64_t sHandleCounter = 0;
 
+// Identity key for dictionaries that track objects outside the handle map.
 static NSString *SpliceKit_handlePointerKey(id object) {
+    return object ? [NSString stringWithFormat:@"%p", (__bridge void *)object] : nil;
+}
+
+// Must hold sHandleLock. The caller keeps the removed object alive across
+// unlock: releasing an FCP object can run arbitrary deallocation code.
+static id SpliceKit_removeHandleLocked(NSString *handle) {
+    id object = sHandleMap[handle];
     if (!object) return nil;
-    return [NSString stringWithFormat:@"%p", (__bridge void *)object];
+    [sHandlePointerMap removeObjectForKey:[NSValue valueWithPointer:(__bridge void *)object]];
+    [sHandleOrder removeObject:handle];
+    [sHandleMap removeObjectForKey:handle];
+    return object;
 }
 
 NSString *SpliceKit_storeHandle(id object) {
     if (!object) return nil;
-    if (!sHandleMap) sHandleMap = [NSMutableDictionary dictionary];
-    if (!sHandlePointerMap) sHandlePointerMap = [NSMutableDictionary dictionary];
+    NSValue *pointerKey = [NSValue valueWithPointer:(__bridge void *)object];
+    __attribute__((objc_precise_lifetime)) id evicted = nil;
 
-    NSString *pointerKey = SpliceKit_handlePointerKey(object);
-    NSString *existingHandle = pointerKey ? sHandlePointerMap[pointerKey] : nil;
-    if (existingHandle) {
-        id existingObject = sHandleMap[existingHandle];
-        if (existingObject == object) {
-            return existingHandle;
-        }
-        if (!existingObject && pointerKey) {
-            [sHandlePointerMap removeObjectForKey:pointerKey];
-        }
+    os_unfair_lock_lock(&sHandleLock);
+    if (!sHandleMap) {
+        sHandleMap = [NSMutableDictionary dictionary];
+        sHandlePointerMap = [NSMutableDictionary dictionary];
+        sHandleOrder = [NSMutableOrderedSet orderedSet];
     }
-
-    if (sHandleMap.count >= SPLICEKIT_MAX_HANDLES) {
-        SpliceKit_log(@"Handle limit reached (%d), clearing old handles", SPLICEKIT_MAX_HANDLES);
-        [sHandleMap removeAllObjects];
-        [sHandlePointerMap removeAllObjects];
-    }
-    sHandleCounter++;
-    NSString *handle = [NSString stringWithFormat:@"obj_%llu", sHandleCounter];
-    sHandleMap[handle] = object;
-    if (pointerKey) {
+    NSString *handle = sHandlePointerMap[pointerKey];
+    if (!handle) {
+        if (sHandleMap.count >= SPLICEKIT_MAX_HANDLES) {
+            evicted = SpliceKit_removeHandleLocked(sHandleOrder.firstObject);
+        }
+        handle = [NSString stringWithFormat:@"obj_%llu", ++sHandleCounter];
+        sHandleMap[handle] = object;
         sHandlePointerMap[pointerKey] = handle;
+        [sHandleOrder addObject:handle];
     }
+    os_unfair_lock_unlock(&sHandleLock);
     return handle;
 }
 
 id SpliceKit_resolveHandle(NSString *handleId) {
-    if (!handleId || !sHandleMap) return nil;
-    return sHandleMap[handleId];
+    if (!handleId) return nil;
+    os_unfair_lock_lock(&sHandleLock);
+    id object = sHandleMap[handleId];
+    os_unfair_lock_unlock(&sHandleLock);
+    return object;
+}
+
+static BOOL SpliceKit_removeHandle(NSString *handleId) {
+    if (!handleId) return NO;
+    os_unfair_lock_lock(&sHandleLock);
+    __attribute__((objc_precise_lifetime)) id removed = SpliceKit_removeHandleLocked(handleId);
+    os_unfair_lock_unlock(&sHandleLock);
+    return removed != nil;
 }
 
 void SpliceKit_releaseHandle(NSString *handleId) {
-    id object = sHandleMap[handleId];
-    NSString *pointerKey = SpliceKit_handlePointerKey(object);
-    if (pointerKey && [sHandlePointerMap[pointerKey] isEqualToString:handleId]) {
-        [sHandlePointerMap removeObjectForKey:pointerKey];
-    }
-    [sHandleMap removeObjectForKey:handleId];
+    SpliceKit_removeHandle(handleId);
+}
+
+static NSUInteger SpliceKit_clearHandles(void) {
+    os_unfair_lock_lock(&sHandleLock);
+    NSDictionary *removed = sHandleMap;
+    sHandleMap = nil;
+    sHandlePointerMap = nil;
+    sHandleOrder = nil;
+    os_unfair_lock_unlock(&sHandleLock);
+    return removed.count;
 }
 
 void SpliceKit_releaseAllHandles(void) {
-    [sHandleMap removeAllObjects];
-    [sHandlePointerMap removeAllObjects];
+    SpliceKit_clearHandles();
+}
+
+static NSUInteger SpliceKit_handleCount(void) {
+    os_unfair_lock_lock(&sHandleLock);
+    NSUInteger count = sHandleMap.count;
+    os_unfair_lock_unlock(&sHandleLock);
+    return count;
 }
 
 NSDictionary *SpliceKit_listHandles(void) {
-    NSMutableArray *entries = [NSMutableArray array];
-    for (NSString *key in sHandleMap) {
-        id obj = sHandleMap[key];
+    os_unfair_lock_lock(&sHandleLock);
+    NSDictionary *snapshot = [sHandleMap copy];
+    os_unfair_lock_unlock(&sHandleLock);
+
+    NSMutableArray *entries = [NSMutableArray arrayWithCapacity:snapshot.count];
+    for (NSString *key in snapshot) {
+        id obj = snapshot[key];
+        NSString *description = [obj description] ?: @"";
         [entries addObject:@{
             @"handle": key,
             @"class": NSStringFromClass([obj class]) ?: @"<unknown>",
-            @"description": [[obj description] substringToIndex:
-                MIN((NSUInteger)200, [[obj description] length])]
+            @"description": description.length > 200 ? [description substringToIndex:200] : description
         }];
     }
-    return @{@"handles": entries, @"count": @(sHandleMap.count)};
+    return @{@"handles": entries, @"count": @(snapshot.count)};
 }
 
 #pragma mark - Type Helpers
@@ -221,16 +256,51 @@ static NSDictionary *SpliceKit_serializeCMTime(SpliceKit_CMTime t) {
     return @{@"value": @(t.value), @"timescale": @(t.timescale), @"seconds": @(seconds)};
 }
 
+typedef id (*SpliceKitRetainedSend)(id, SEL) NS_RETURNS_RETAINED;
+typedef id (*SpliceKitInitSend)(id NS_RELEASES_ARGUMENT target, SEL selector) NS_RETURNS_RETAINED;
+typedef id (*SpliceKitInitSend1)(id NS_RELEASES_ARGUMENT target, SEL selector, id argument) NS_RETURNS_RETAINED;
+
+typedef enum {
+    SpliceKitReturnUnretained,
+    SpliceKitReturnRetained,
+    SpliceKitReturnFromInit
+} SpliceKitReturnOwnership;
+
+static BOOL SpliceKit_matchesMethodFamily(const char *selectorName, const char *family) {
+    size_t length = strlen(family);
+    return strncmp(selectorName, family, length) == 0 &&
+        !(selectorName[length] >= 'a' && selectorName[length] <= 'z');
+}
+
+static SpliceKitReturnOwnership SpliceKit_returnOwnership(id target, SEL selector) {
+    // Runtime type encodings do not expose ownership attributes; use the ARC naming convention.
+    const char *name = sel_getName(selector);
+    while (*name == '_') name++;
+
+    if (SpliceKit_matchesMethodFamily(name, "init") && !object_isClass(target))
+        return SpliceKitReturnFromInit;
+    if (SpliceKit_matchesMethodFamily(name, "alloc") ||
+        SpliceKit_matchesMethodFamily(name, "new") ||
+        SpliceKit_matchesMethodFamily(name, "copy") ||
+        SpliceKit_matchesMethodFamily(name, "mutableCopy"))
+        return SpliceKitReturnRetained;
+    return SpliceKitReturnUnretained;
+}
+
 // Takes an NSInvocation that's already been invoked and serializes whatever it returned
 // into a JSON-safe dictionary. Handles objects, primitives, BOOL, CMTime structs, etc.
 // If returnHandle is YES, objects get stored in the handle system instead of stringified.
-static id SpliceKit_serializeReturnValue(NSInvocation *invocation, BOOL returnHandle) {
+static id SpliceKit_serializeReturnValue(NSInvocation *invocation, BOOL returnHandle,
+                                         SpliceKitReturnOwnership ownership) {
     const char *retType = [[invocation methodSignature] methodReturnType];
     if (retType[0] == 'v') return @{@"result": @"void"};
 
     if (retType[0] == '@') {
-        id __unsafe_unretained retObj = nil;
-        [invocation getReturnValue:&retObj];
+        void *rawObject = NULL;
+        [invocation getReturnValue:&rawObject];
+        // Adopt the method's +1, independently of any reference held by the invocation.
+        id retObj = ownership == SpliceKitReturnUnretained
+            ? (__bridge id)rawObject : (__bridge_transfer id)rawObject;
         if (!retObj) return @{@"result": [NSNull null]};
         if (returnHandle) {
             NSString *h = SpliceKit_storeHandle(retObj);
@@ -284,167 +354,70 @@ static id SpliceKit_serializeReturnValue(NSInvocation *invocation, BOOL returnHa
 // Access is serialized through sClientQueue to avoid races.
 //
 
-static NSMutableArray *sConnectedClients = nil;
 static dispatch_queue_t sClientQueue = nil;
-static char sClientQueueSpecificKey;
-static char sClientWriteQueueSpecificKey;
-
-// Per-client write serialization. Events broadcast from the async queue and
-// RPC replies from the per-client accept thread both target the same fd;
-// without serialization, either their bytes interleave mid-line (torn NDJSON)
-// or their frame order gets shuffled.
-//
-// A serial dispatch queue per fd fixes both at once: it gives ordered delivery
-// AND atomic writes. Events arrive on a client in the order they were emitted
-// server-side, and each frame is a single write() call.
-//
-// Keyed by NSNumber(fd), guarded by sClientQueue.
+// Registry access and event enqueueing are serialized by sClientQueue.
+// Socket I/O runs only on the client reader and its own serial write queue.
 static NSMutableDictionary<NSNumber *, dispatch_queue_t> *sClientWriteQueues = nil;
 
-static BOOL SpliceKit_isOnClientQueue(void) {
-    return dispatch_get_specific(&sClientQueueSpecificKey) == &sClientQueueSpecificKey;
+static dispatch_queue_t SpliceKit_addConnectedClientFd(int fd) {
+    dispatch_queue_t queue = dispatch_queue_create("com.splicekit.client.write", DISPATCH_QUEUE_SERIAL);
+    dispatch_sync(sClientQueue, ^{
+        sClientWriteQueues[@(fd)] = queue;
+    });
+    return queue;
 }
 
-static BOOL SpliceKit_isOnWriteQueueForClientFd(int fd) {
-    if (fd < 0) return NO;
-    uintptr_t current = (uintptr_t)dispatch_get_specific(&sClientWriteQueueSpecificKey);
-    return current == (uintptr_t)(fd + 1);
-}
-
-static void SpliceKit_addConnectedClientFd(int fd) {
-    if (!sClientQueue || fd < 0) return;
-    void (^block)(void) = ^{
-        [sConnectedClients addObject:@(fd)];
-    };
-    if (SpliceKit_isOnClientQueue()) {
-        block();
-    } else {
-        dispatch_sync(sClientQueue, block);
-    }
-}
-
-static void SpliceKit_removeConnectedClientFd(int fd) {
-    if (!sClientQueue || fd < 0) return;
-    void (^block)(void) = ^{
-        [sConnectedClients removeObject:@(fd)];
-    };
-    if (SpliceKit_isOnClientQueue()) {
-        block();
-    } else {
-        dispatch_sync(sClientQueue, block);
-    }
-}
-
-static dispatch_queue_t SpliceKit_writeQueueForClientFd(int fd) {
-    if (!sClientQueue || !sClientWriteQueues || fd < 0) return nil;
-    __block dispatch_queue_t q = nil;
-
-    void (^lookupOrCreate)(void) = ^{
-        q = sClientWriteQueues[@(fd)];
-        if (!q) {
-            char label[64];
-            snprintf(label, sizeof(label), "com.splicekit.client.write.%d", fd);
-            q = dispatch_queue_create(label, DISPATCH_QUEUE_SERIAL);
-            dispatch_queue_set_specific(q, &sClientWriteQueueSpecificKey,
-                                        (void *)(uintptr_t)(fd + 1), NULL);
-            sClientWriteQueues[@(fd)] = q;
-        }
-    };
-
-    if (SpliceKit_isOnClientQueue()) {
-        lookupOrCreate();
-    } else {
-        dispatch_sync(sClientQueue, lookupOrCreate);
-    }
-    return q;
-}
-
-static void SpliceKit_releaseWriteQueueForClientFd(int fd) {
-    if (!sClientQueue || fd < 0) return;
-    void (^block)(void) = ^{
+static void SpliceKit_removeConnectedClientFd(int fd, dispatch_queue_t writeQueue) {
+    dispatch_sync(sClientQueue, ^{
         [sClientWriteQueues removeObjectForKey:@(fd)];
+    });
+    SpliceKit_asyncCleanupFd(fd);
+    // No new event writes can be queued after removal. Close only after
+    // queued frames have finished so none can hit a reused descriptor.
+    dispatch_sync(writeQueue, ^{
+        close(fd);
+    });
+}
+
+// Call only from the client's write queue. Keep the newline in the same
+// writev() as the JSON when possible, without copying the serialized frame.
+static BOOL SpliceKit_writeJSONLine(int fd, NSData *json) {
+    struct iovec vectors[] = {
+        { .iov_base = (void *)json.bytes, .iov_len = json.length },
+        { .iov_base = (void *)"\n", .iov_len = 1 },
     };
-    if (SpliceKit_isOnClientQueue()) {
-        block();
-    } else {
-        dispatch_sync(sClientQueue, block);
-    }
-}
-
-static void SpliceKit_drainWriteQueueForClientFd(int fd) {
-    if (fd < 0 || SpliceKit_isOnWriteQueueForClientFd(fd)) return;
-    dispatch_queue_t q = SpliceKit_writeQueueForClientFd(fd);
-    if (!q) return;
-    dispatch_sync(q, ^{});
-}
-
-// Raw write with EINTR handling. Call ONLY from the fd's serial queue so
-// ordering + atomicity are preserved.
-static BOOL SpliceKit_rawWriteAll(int fd, NSData *line) {
-    if (fd < 0 || !line || line.length == 0) return NO;
-    const uint8_t *bytes = line.bytes;
-    size_t remaining = line.length;
-    while (remaining > 0) {
-        ssize_t n = write(fd, bytes, remaining);
+    int first = 0;
+    while (first < 2) {
+        ssize_t n = writev(fd, vectors + first, 2 - first);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
-            if (n < 0 && (errno == EINTR)) continue;
+            // A partial frame cannot be repaired; wake the reader and close.
+            shutdown(fd, SHUT_RDWR);
             return NO;
         }
-        bytes += n;
-        remaining -= (size_t)n;
+        size_t written = (size_t)n;
+        while (first < 2 && written >= vectors[first].iov_len) {
+            written -= vectors[first++].iov_len;
+        }
+        if (first < 2 && written > 0) {
+            vectors[first].iov_base = (uint8_t *)vectors[first].iov_base + written;
+            vectors[first].iov_len -= written;
+        }
     }
     return YES;
 }
 
-// Writes `line` to `fd` on its dedicated serial queue. `line` should already
-// include a trailing newline (NDJSON framing). Dispatch is synchronous when
-// called from any non-main, non-fd-queue thread so the caller doesn't return
-// before the bytes are out — matters for RPC replies on the accept thread.
-static BOOL SpliceKit_writeLineToClientFd(int fd, NSData *line) {
-    if (fd < 0 || !line || line.length == 0) return NO;
-    dispatch_queue_t q = SpliceKit_writeQueueForClientFd(fd);
-    if (!q) return NO;
-    __block BOOL ok = NO;
-    void (^writeBlock)(void) = ^{
-        ok = SpliceKit_rawWriteAll(fd, line);
-    };
-    if (SpliceKit_isOnWriteQueueForClientFd(fd)) {
-        writeBlock();
-    } else {
-        dispatch_sync(q, writeBlock);
-    }
-    return ok;
-}
-
-// Async variant for event broadcasting. Preserves per-fd ordering (serial
-// queue) without blocking the broadcaster on slow clients.
-static void SpliceKit_writeLineToClientFdAsync(int fd, NSData *line) {
-    if (fd < 0 || !line || line.length == 0) return;
-    dispatch_queue_t q = SpliceKit_writeQueueForClientFd(fd);
-    if (!q) return;
-    if (SpliceKit_isOnWriteQueueForClientFd(fd)) {
-        SpliceKit_rawWriteAll(fd, line);
-    } else {
-        dispatch_async(q, ^{
-            SpliceKit_rawWriteAll(fd, line);
-        });
-    }
-}
-
 void SpliceKit_broadcastEvent(NSDictionary *event) {
-    if (!sConnectedClients || !sClientQueue) return;
+    if (!sClientQueue) return;
 
-    NSMutableDictionary *notification = [NSMutableDictionary dictionaryWithDictionary:@{
+    NSDictionary *notification = @{
         @"jsonrpc": @"2.0",
         @"method": @"event",
         @"params": event
-    }];
+    };
 
     NSData *json = [NSJSONSerialization dataWithJSONObject:notification options:0 error:nil];
     if (!json) return;
-
-    NSMutableData *line = [json mutableCopy];
-    [line appendBytes:"\n" length:1];
 
     // events.subscribe installs per-fd allowlists. Default is now
     // deliver-nothing (see SpliceKit_asyncFdWantsEvent). Clients must
@@ -453,14 +426,14 @@ void SpliceKit_broadcastEvent(NSDictionary *event) {
         ? event[@"type"] : nil;
 
     dispatch_async(sClientQueue, ^{
-        NSArray *clients = [sConnectedClients copy];
-        for (NSNumber *fd in clients) {
-            int cfd = [fd intValue];
-            if (!SpliceKit_asyncFdWantsEvent(cfd, eventType)) continue;
-            // Hop to the fd's serial queue so order is preserved AND writes
-            // don't interleave with RPC replies.
-            SpliceKit_writeLineToClientFdAsync(cfd, line);
-        }
+        [sClientWriteQueues enumerateKeysAndObjectsUsingBlock:
+            ^(NSNumber *fd, dispatch_queue_t queue, BOOL *stop) {
+                int cfd = fd.intValue;
+                if (!SpliceKit_asyncFdWantsEvent(cfd, eventType)) return;
+                dispatch_async(queue, ^{
+                    SpliceKit_writeJSONLine(cfd, json);
+                });
+            }];
     });
 }
 
@@ -597,8 +570,18 @@ static NSDictionary *SpliceKit_handleSystemCallMethod(NSDictionary *params) {
                 BOOL boolResult = ((BOOL (*)(id, SEL))objc_msgSend)(target, selector);
                 result = @{@"result": @(boolResult)};
             } else if (returnType[0] == '@') {
-                // Object return
-                returnValue = ((id (*)(id, SEL))objc_msgSend)(target, selector);
+                // Initializers take a +1 receiver as well as returning a +1 result.
+                switch (SpliceKit_returnOwnership(target, selector)) {
+                    case SpliceKitReturnFromInit:
+                        returnValue = ((SpliceKitInitSend)objc_msgSend)(target, selector);
+                        break;
+                    case SpliceKitReturnRetained:
+                        returnValue = ((SpliceKitRetainedSend)objc_msgSend)(target, selector);
+                        break;
+                    case SpliceKitReturnUnretained:
+                        returnValue = ((id (*)(id, SEL))objc_msgSend)(target, selector);
+                        break;
+                }
                 if (returnValue) {
                     result = @{
                         @"result": [returnValue description] ?: @"<nil description>",
@@ -979,8 +962,14 @@ static NSDictionary *SpliceKit_handleCallMethodWithArgs(NSDictionary *params) {
                 }
             }
 
+            SpliceKitReturnOwnership ownership = [sig methodReturnType][0] == '@'
+                ? SpliceKit_returnOwnership(target, selector) : SpliceKitReturnUnretained;
+            if (ownership == SpliceKitReturnFromInit) {
+                // NSInvocation does not supply the +1 receiver consumed by an initializer.
+                (void)CFBridgingRetain(target);
+            }
             [inv invoke];
-            result = SpliceKit_serializeReturnValue(inv, returnHandle);
+            result = SpliceKit_serializeReturnValue(inv, returnHandle, ownership);
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@ - %@",
                         e.name, e.reason]};
@@ -1004,15 +993,11 @@ static NSDictionary *SpliceKit_handleObjectGet(NSDictionary *params) {
 
 static NSDictionary *SpliceKit_handleObjectRelease(NSDictionary *params) {
     if ([params[@"all"] boolValue]) {
-        NSUInteger count = sHandleMap.count;
-        SpliceKit_releaseAllHandles();
-        return @{@"released": @(count)};
+        return @{@"released": @(SpliceKit_clearHandles())};
     }
     NSString *handle = params[@"handle"];
     if (!handle) return @{@"error": @"handle or all:true required"};
-    BOOL existed = (SpliceKit_resolveHandle(handle) != nil);
-    SpliceKit_releaseHandle(handle);
-    return @{@"handle": handle, @"released": @(existed)};
+    return @{@"handle": handle, @"released": @(SpliceKit_removeHandle(handle))};
 }
 
 static NSDictionary *SpliceKit_handleObjectList(NSDictionary *params) {
@@ -1100,10 +1085,164 @@ static NSDictionary *SpliceKit_handleSetProperty(NSDictionary *params) {
 // Each item is an FFAnchoredMediaComponent (clip), FFAnchoredTransition, or gap.
 //
 
+typedef NS_OPTIONS(NSUInteger, SpliceKit_QueryFields) {
+    QueryIndex           = 1 << 0,
+    QueryClass           = 1 << 1,
+    QueryName            = 1 << 2,
+    QueryDuration        = 1 << 3,
+    QueryHandle          = 1 << 4,
+    QueryEvent           = 1 << 5,
+    QueryLane            = 1 << 6,
+    QueryMediaType       = 1 << 7,
+    QuerySelected        = 1 << 8,
+    QueryTrimmedOffset   = 1 << 9,
+    QueryStartTime       = 1 << 10,
+    QueryEndTime         = 1 << 11,
+    QueryIsCompound      = 1 << 12,
+    QueryNestedItemCount = 1 << 13,
+    QueryNestedItems     = 1 << 14,
+};
+
+typedef struct {
+    SpliceKit_QueryFields fields;
+    NSUInteger offset;
+    NSUInteger limit;
+    double start;
+    double end;
+    BOOL filterTime;
+    BOOL compact;
+} SpliceKit_QueryPage;
+
+static const NSUInteger kTimelineDefaultQueryLimit = 200;
+
+static BOOL SpliceKit_queryNumber(id value) {
+    return [value isKindOfClass:[NSNumber class]] &&
+        CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID() &&
+        isfinite([value doubleValue]);
+}
+
+static BOOL SpliceKit_queryPageInteger(id value) {
+    if (!SpliceKit_queryNumber(value)) return NO;
+    double n = [value doubleValue];
+    return n >= 0 && floor(n) == n && [value compare:@(NSIntegerMax)] != NSOrderedDescending;
+}
+
+// Pagination applies after filtering. An omitted fields array returns the existing
+// fields, and an empty array returns empty item objects. Response metadata is not projected.
+static NSString *SpliceKit_parseQueryPage(NSDictionary *params, SpliceKit_QueryFields allowed,
+                                         BOOL allowTime, NSUInteger defaultLimit, SpliceKit_QueryPage *page) {
+    *page = (SpliceKit_QueryPage){.fields = allowed, .limit = defaultLimit, .start = -INFINITY, .end = INFINITY};
+    id fields = params[@"fields"];
+    if (fields) {
+        if (![fields isKindOfClass:[NSArray class]]) return @"fields must be an array of field names";
+        static const struct { __unsafe_unretained NSString *name; SpliceKit_QueryFields flag; } names[] = {
+            {@"index", QueryIndex}, {@"class", QueryClass}, {@"name", QueryName},
+            {@"duration", QueryDuration}, {@"handle", QueryHandle}, {@"event", QueryEvent},
+            {@"lane", QueryLane}, {@"mediaType", QueryMediaType}, {@"selected", QuerySelected},
+            {@"trimmedOffset", QueryTrimmedOffset}, {@"startTime", QueryStartTime}, {@"endTime", QueryEndTime},
+            {@"isCompound", QueryIsCompound}, {@"nestedItemCount", QueryNestedItemCount}, {@"nestedItems", QueryNestedItems},
+        };
+        page->fields = 0;
+        for (id field in fields) {
+            if (![field isKindOfClass:[NSString class]]) return @"fields must contain only field names";
+            SpliceKit_QueryFields flag = 0;
+            for (NSUInteger i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+                if ([field isEqualToString:names[i].name]) {
+                    flag = names[i].flag;
+                    break;
+                }
+            }
+            if (!(allowed & flag)) return [NSString stringWithFormat:@"Unknown field: %@", field];
+            page->fields |= flag;
+        }
+    }
+
+    id offset = params[@"offset"];
+    if (offset) {
+        if (!SpliceKit_queryPageInteger(offset)) return @"offset must be a nonnegative integer";
+        page->offset = [offset unsignedIntegerValue];
+    }
+    id limit = params[@"limit"];
+    if (limit) {
+        BOOL legacyZero = defaultLimit == kTimelineDefaultQueryLimit;
+        if (!SpliceKit_queryPageInteger(limit) || (!legacyZero && [limit unsignedIntegerValue] == 0)) {
+            return legacyZero ? @"limit must be a nonnegative integer" : @"limit must be a positive integer";
+        }
+        // timeline.getDetailedState already treated zero as the default.
+        page->limit = [limit unsignedIntegerValue] ?: defaultLimit;
+    }
+    if (!allowTime) return nil;
+
+    id compact = params[@"compact"];
+    if (compact) {
+        if (![compact isKindOfClass:[NSNumber class]] ||
+            CFGetTypeID((__bridge CFTypeRef)compact) != CFBooleanGetTypeID()) return @"compact must be a boolean";
+        page->compact = [compact boolValue];
+    }
+
+    id start = params[@"startSeconds"], end = params[@"endSeconds"];
+    if (start) {
+        if (!SpliceKit_queryNumber(start)) return @"startSeconds must be a finite number";
+        page->start = [start doubleValue];
+    }
+    if (end) {
+        if (!SpliceKit_queryNumber(end)) return @"endSeconds must be a finite number";
+        page->end = [end doubleValue];
+    }
+    if (page->start >= page->end) return @"startSeconds must be less than endSeconds";
+    page->filterTime = start != nil || end != nil;
+    return nil;
+}
+
+static id SpliceKit_queryTime(SpliceKit_CMTime time, BOOL compact) {
+    if (!compact) return SpliceKit_serializeCMTime(time);
+    return @((time.timescale > 0) ? (double)time.value / time.timescale : 0);
+}
+
+// Flexo resolves this via clippedRangeInContainerSpace:, caching sibling offsets
+// on the first miss. Keep its transition/retiming math rather than summing durations.
+static BOOL SpliceKit_queryItemRange(id container, SEL selector, id item, SpliceKit_CMTimeRange *range) {
+    @try {
+        *range = ((SpliceKit_CMTimeRange (*)(id, SEL, id))STRET_MSG)(container, selector, item);
+        return YES;
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+}
+
+static BOOL SpliceKit_queryRangeOverlaps(SpliceKit_CMTimeRange range, SpliceKit_QueryPage page) {
+    if (range.start.timescale <= 0 || range.duration.timescale <= 0 || range.duration.value <= 0) return NO;
+    double start = (double)range.start.value / range.start.timescale;
+    if (start >= page.end) return NO;
+    if (page.start == -INFINITY) return YES;
+    // Add rational times before converting so adjacent clips do not overlap
+    // a boundary just because addition rounded two independently converted times.
+    CMTime end = CMTimeAdd(CMTimeMake(range.start.value, range.start.timescale),
+                          CMTimeMake(range.duration.value, range.duration.timescale));
+    return CMTimeGetSeconds(end) > page.start;
+}
+
+static void SpliceKit_queryMediaFields(NSMutableDictionary *info, id item, SpliceKit_QueryPage page) {
+    if ((page.fields & QueryName) && [item respondsToSelector:@selector(displayName)]) {
+        id name = ((id (*)(id, SEL))objc_msgSend)(item, @selector(displayName));
+        info[@"name"] = name ?: @"";
+    }
+    if ((page.fields & QueryDuration) && [item respondsToSelector:@selector(duration)]) {
+        SpliceKit_CMTime duration = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, @selector(duration));
+        info[@"duration"] = SpliceKit_queryTime(duration, page.compact);
+    }
+}
+
 NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params) {
+    SpliceKit_QueryPage page;
+    NSString *error = SpliceKit_parseQueryPage(params,
+        QueryIndex | QueryClass | QueryName | QueryDuration | QueryHandle | QueryLane | QueryMediaType |
+        QuerySelected | QueryTrimmedOffset | QueryStartTime | QueryEndTime | QueryIsCompound |
+        QueryNestedItemCount | QueryNestedItems, YES, kTimelineDefaultQueryLimit, &page);
+    if (error) return @{@"error": error};
+
     SpliceKit_installEffectDragSwizzlesNow();
-    NSInteger limit = [params[@"limit"] integerValue] ?: 200;
-    BOOL includeNested = [params[@"include_nested"] boolValue];
+    BOOL includeNested = [params[@"include_nested"] boolValue] && (page.fields & QueryNestedItems);
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
@@ -1136,7 +1275,7 @@ NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params) {
             // Playhead
             if ([timeline respondsToSelector:@selector(playheadTime)]) {
                 SpliceKit_CMTime t = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(timeline, @selector(playheadTime));
-                state[@"playheadTime"] = SpliceKit_serializeCMTime(t);
+                state[@"playheadTime"] = SpliceKit_queryTime(t, page.compact);
             }
 
             // Sequence duration — try sequence.duration first, fall back to summing spine clips
@@ -1145,7 +1284,7 @@ NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params) {
                 SpliceKit_CMTime d = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(sequence, @selector(duration));
                 double secs = (d.timescale > 0) ? (double)d.value / d.timescale : 0;
                 if (secs > 0) {
-                    state[@"duration"] = SpliceKit_serializeCMTime(d);
+                    state[@"duration"] = SpliceKit_queryTime(d, page.compact);
                     durationSet = YES;
                 }
             }
@@ -1172,7 +1311,7 @@ NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params) {
                         }
                         if (totalTs > 0) {
                             SpliceKit_CMTime computed = {totalValue, totalTs, 1, 0};
-                            state[@"duration"] = SpliceKit_serializeCMTime(computed);
+                            state[@"duration"] = SpliceKit_queryTime(computed, page.compact);
                         }
                     }
                 }
@@ -1184,7 +1323,7 @@ NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params) {
             if ([timeline respondsToSelector:selItemsSel]) {
                 id selItems = ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)(timeline, selItemsSel, NO, NO);
                 if ([selItems isKindOfClass:[NSArray class]]) {
-                    selectedSet = [NSSet setWithArray:selItems];
+                    if (page.fields & QuerySelected) selectedSet = [NSSet setWithArray:selItems];
                     state[@"selectedCount"] = @([(NSArray *)selItems count]);
                 }
             }
@@ -1208,112 +1347,101 @@ NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params) {
                 if ([items isKindOfClass:[NSArray class]]) {
                     NSArray *arr = (NSArray *)items;
                     state[@"itemCount"] = @(arr.count);
-                    NSMutableArray *itemList = [NSMutableArray array];
-                    NSInteger count = MIN((NSInteger)arr.count, limit);
+                    NSUInteger first = page.filterTime ? 0 : MIN(page.offset, arr.count);
+                    NSUInteger skip = page.filterTime ? page.offset : 0;
+                    NSMutableArray *itemList = page.filterTime ? [NSMutableArray array]
+                        : [NSMutableArray arrayWithCapacity:MIN(arr.count - first, page.limit)];
 
-                    // Check if container supports effectiveRangeOfObject: for absolute positions
-                    SEL erSel = NSSelectorFromString(@"effectiveRangeOfObject:");
-                    BOOL canGetRange = primaryObj && [primaryObj respondsToSelector:erSel];
+                    SEL erSel = @selector(effectiveRangeOfObject:);
+                    BOOL canGetRange = (page.filterTime || (page.fields & (QueryStartTime | QueryEndTime))) &&
+                        [primaryObj respondsToSelector:erSel];
+                    BOOL inspectCompound = includeNested || (page.fields & (QueryIsCompound | QueryNestedItemCount));
+                    NSUInteger nestedRemaining = 1000;
 
-                    for (NSInteger i = 0; i < count; i++) {
-                        id item = arr[i];
-                        NSMutableDictionary *info = [NSMutableDictionary dictionary];
-                        info[@"index"] = @(i);
-                        info[@"class"] = NSStringFromClass([item class]);
+                    for (NSUInteger i = first; i < arr.count && itemList.count < page.limit; i++) {
+                        @autoreleasepool {
+                            id item = arr[i];
+                            SpliceKit_CMTimeRange range;
+                            BOOL hasRange = canGetRange && SpliceKit_queryItemRange(primaryObj, erSel, item, &range);
+                            if (page.filterTime) {
+                                if (!hasRange || !SpliceKit_queryRangeOverlaps(range, page)) continue;
+                                if (skip > 0) { skip--; continue; }
+                            }
 
-                        if ([item respondsToSelector:@selector(displayName)]) {
-                            id name = ((id (*)(id, SEL))objc_msgSend)(item, @selector(displayName));
-                            info[@"name"] = name ?: @"";
-                        }
-                        if ([item respondsToSelector:@selector(duration)]) {
-                            SpliceKit_CMTime d = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, @selector(duration));
-                            info[@"duration"] = SpliceKit_serializeCMTime(d);
-                        }
-                        if ([item respondsToSelector:@selector(anchoredLane)]) {
-                            long long lane = ((long long (*)(id, SEL))objc_msgSend)(item, @selector(anchoredLane));
-                            info[@"lane"] = @(lane);
-                        }
-                        if ([item respondsToSelector:@selector(mediaType)]) {
-                            long long mt = ((long long (*)(id, SEL))objc_msgSend)(item, @selector(mediaType));
-                            info[@"mediaType"] = @(mt);
-                        }
-
-                        info[@"selected"] = @(selectedSet && [selectedSet containsObject:item]);
-
-                        // Store handle for the item
-                        NSString *h = SpliceKit_storeHandle(item);
-                        info[@"handle"] = h;
-
-                        // Trimmed offset (in-point in source media)
-                        SEL trimOffSel = NSSelectorFromString(@"trimmedOffset");
-                        if ([item respondsToSelector:trimOffSel]) {
-                            SpliceKit_CMTime t = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, trimOffSel);
-                            info[@"trimmedOffset"] = SpliceKit_serializeCMTime(t);
-                        }
-
-                        // Absolute position in timeline via effectiveRangeOfObject:
-                        if (canGetRange) {
-                            @try {
-                                SpliceKit_CMTimeRange range = ((SpliceKit_CMTimeRange (*)(id, SEL, id))STRET_MSG)(
-                                    primaryObj, erSel, item);
-                                info[@"startTime"] = SpliceKit_serializeCMTime(range.start);
-                                // Compute end time = start + duration
+                            NSMutableDictionary *info = [NSMutableDictionary dictionary];
+                            NSString *cls = (inspectCompound || (page.fields & QueryClass))
+                                ? NSStringFromClass([item class]) : nil;
+                            if (page.fields & QueryIndex) info[@"index"] = @(i);
+                            if (page.fields & QueryClass) info[@"class"] = cls;
+                            SpliceKit_queryMediaFields(info, item, page);
+                            if ((page.fields & QueryLane) && [item respondsToSelector:@selector(anchoredLane)]) {
+                                long long lane = ((long long (*)(id, SEL))objc_msgSend)(item, @selector(anchoredLane));
+                                info[@"lane"] = @(lane);
+                            }
+                            if ((page.fields & QueryMediaType) && [item respondsToSelector:@selector(mediaType)]) {
+                                long long mt = ((long long (*)(id, SEL))objc_msgSend)(item, @selector(mediaType));
+                                info[@"mediaType"] = @(mt);
+                            }
+                            if (page.fields & QuerySelected) info[@"selected"] = @([selectedSet containsObject:item]);
+                            if (page.fields & QueryHandle) info[@"handle"] = SpliceKit_storeHandle(item);
+                            if ((page.fields & QueryTrimmedOffset) && [item respondsToSelector:@selector(trimmedOffset)]) {
+                                SpliceKit_CMTime t = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, @selector(trimmedOffset));
+                                info[@"trimmedOffset"] = SpliceKit_queryTime(t, page.compact);
+                            }
+                            if (hasRange && (page.fields & QueryStartTime)) {
+                                info[@"startTime"] = SpliceKit_queryTime(range.start, page.compact);
+                            }
+                            if (hasRange && (page.fields & QueryEndTime)) {
                                 SpliceKit_CMTime endTime = range.start;
                                 if (range.duration.timescale == range.start.timescale) {
-                                    endTime.value = range.start.value + range.duration.value;
+                                    endTime.value += range.duration.value;
                                 } else if (range.duration.timescale > 0) {
-                                    endTime.value = range.start.value +
-                                        (range.duration.value * range.start.timescale / range.duration.timescale);
+                                    endTime.value += range.duration.value * range.start.timescale / range.duration.timescale;
                                 }
-                                info[@"endTime"] = SpliceKit_serializeCMTime(endTime);
-                            } @catch (NSException *e) {
-                                // Silently skip if effectiveRangeOfObject: fails for this item
+                                info[@"endTime"] = SpliceKit_queryTime(endTime, page.compact);
                             }
-                        }
 
-                        // Detect compound clips (FFAnchoredCollection) and expose nested contents
-                        NSString *cls = NSStringFromClass([item class]);
-                        BOOL isCompound = [cls containsString:@"Collection"] || [cls containsString:@"AnchoredClip"];
-                        if (isCompound && [item respondsToSelector:@selector(primaryObject)]) {
-                            info[@"isCompound"] = @YES;
-                            id innerPrimary = ((id (*)(id, SEL))objc_msgSend)(item, @selector(primaryObject));
-                            if (innerPrimary && [innerPrimary respondsToSelector:@selector(containedItems)]) {
-                                id innerItems = ((id (*)(id, SEL))objc_msgSend)(innerPrimary, @selector(containedItems));
-                                if ([innerItems isKindOfClass:[NSArray class]]) {
-                                    info[@"nestedItemCount"] = @([(NSArray *)innerItems count]);
-
-                                    if (includeNested) {
-                                        NSMutableArray *nested = [NSMutableArray array];
-                                        SEL innerErSel = NSSelectorFromString(@"effectiveRangeOfObject:");
-                                        BOOL canGetInnerRange = [innerPrimary respondsToSelector:innerErSel];
-                                        for (id nestedItem in (NSArray *)innerItems) {
-                                            NSMutableDictionary *ni = [NSMutableDictionary dictionary];
-                                            ni[@"class"] = NSStringFromClass([nestedItem class]);
-                                            if ([nestedItem respondsToSelector:@selector(displayName)]) {
-                                                id nn = ((id (*)(id, SEL))objc_msgSend)(nestedItem, @selector(displayName));
-                                                ni[@"name"] = nn ?: @"";
+                            if (inspectCompound &&
+                                ([cls containsString:@"Collection"] || [cls containsString:@"AnchoredClip"]) &&
+                                [item respondsToSelector:@selector(primaryObject)]) {
+                                if (page.fields & QueryIsCompound) info[@"isCompound"] = @YES;
+                                if (includeNested || (page.fields & QueryNestedItemCount)) {
+                                    id innerPrimary = ((id (*)(id, SEL))objc_msgSend)(item, @selector(primaryObject));
+                                    id innerItems = [innerPrimary respondsToSelector:@selector(containedItems)]
+                                        ? ((id (*)(id, SEL))objc_msgSend)(innerPrimary, @selector(containedItems)) : nil;
+                                    if ([innerItems isKindOfClass:[NSArray class]]) {
+                                        NSArray *inner = innerItems;
+                                        if (page.fields & QueryNestedItemCount) info[@"nestedItemCount"] = @(inner.count);
+                                        if (includeNested) {
+                                            NSUInteger count = MIN(nestedRemaining, inner.count);
+                                            nestedRemaining -= count;
+                                            if (count < inner.count) {
+                                                info[@"truncated"] = @YES;
+                                                state[@"truncated"] = @YES;
                                             }
-                                            if ([nestedItem respondsToSelector:@selector(duration)]) {
-                                                SpliceKit_CMTime nd = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(nestedItem, @selector(duration));
-                                                ni[@"duration"] = SpliceKit_serializeCMTime(nd);
+                                            NSMutableArray *nested = [NSMutableArray arrayWithCapacity:count];
+                                            BOOL canGetInnerRange = count > 0 && (page.fields & QueryStartTime) &&
+                                                [innerPrimary respondsToSelector:erSel];
+                                            for (NSUInteger j = 0; j < count; j++) {
+                                                id nestedItem = inner[j];
+                                                NSMutableDictionary *ni = [NSMutableDictionary dictionary];
+                                                if (page.fields & QueryClass) ni[@"class"] = NSStringFromClass([nestedItem class]);
+                                                SpliceKit_queryMediaFields(ni, nestedItem, page);
+                                                if (page.fields & QueryHandle) ni[@"handle"] = SpliceKit_storeHandle(nestedItem);
+                                                SpliceKit_CMTimeRange nr;
+                                                if (canGetInnerRange &&
+                                                    SpliceKit_queryItemRange(innerPrimary, erSel, nestedItem, &nr)) {
+                                                    ni[@"startTime"] = SpliceKit_queryTime(nr.start, page.compact);
+                                                }
+                                                [nested addObject:ni];
                                             }
-                                            ni[@"handle"] = SpliceKit_storeHandle(nestedItem);
-                                            if (canGetInnerRange) {
-                                                @try {
-                                                    SpliceKit_CMTimeRange nr = ((SpliceKit_CMTimeRange (*)(id, SEL, id))STRET_MSG)(
-                                                        innerPrimary, innerErSel, nestedItem);
-                                                    ni[@"startTime"] = SpliceKit_serializeCMTime(nr.start);
-                                                } @catch (NSException *e) {}
-                                            }
-                                            [nested addObject:ni];
+                                            info[@"nestedItems"] = nested;
                                         }
-                                        info[@"nestedItems"] = nested;
                                     }
                                 }
                             }
+                            [itemList addObject:info];
                         }
-
-                        [itemList addObject:info];
                     }
                     state[@"items"] = itemList;
                 }
@@ -1323,7 +1451,7 @@ NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params) {
             SEL frdSel = NSSelectorFromString(@"frameDuration");
             if ([sequence respondsToSelector:frdSel]) {
                 SpliceKit_CMTime fd = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(sequence, frdSel);
-                state[@"frameDuration"] = SpliceKit_serializeCMTime(fd);
+                state[@"frameDuration"] = SpliceKit_queryTime(fd, page.compact);
                 if (fd.value > 0) {
                     state[@"frameRate"] = @((double)fd.timescale / fd.value);
                 }
@@ -1381,6 +1509,11 @@ static BOOL SpliceKit_getSequenceAndSpine(id *outSequence, id *outSpine, NSDicti
 // This is similar to timeline.getDetailedState but focused on the spine items
 // and always returns handles suitable for reordering operations.
 NSDictionary *SpliceKit_handleSpineGetItems(NSDictionary *params) {
+    SpliceKit_QueryPage page;
+    NSString *error = SpliceKit_parseQueryPage(params,
+        QueryIndex | QueryClass | QueryName | QueryDuration | QueryHandle | QueryStartTime, YES, NSUIntegerMax, &page);
+    if (error) return @{@"error": error};
+
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
         @try {
@@ -1396,32 +1529,31 @@ NSDictionary *SpliceKit_handleSpineGetItems(NSDictionary *params) {
                 return;
             }
             NSArray *arr = (NSArray *)items;
-            NSMutableArray *itemList = [NSMutableArray array];
-            SEL erSel = NSSelectorFromString(@"effectiveRangeOfObject:");
-            BOOL canGetRange = [spine respondsToSelector:erSel];
-            for (NSInteger i = 0; i < (NSInteger)arr.count; i++) {
-                id item = arr[i];
-                NSMutableDictionary *info = [NSMutableDictionary dictionary];
-                info[@"index"] = @(i);
-                info[@"class"] = NSStringFromClass([item class]);
-                NSString *h = SpliceKit_storeHandle(item);
-                info[@"handle"] = h;
-                if ([item respondsToSelector:@selector(displayName)]) {
-                    id name = ((id (*)(id, SEL))objc_msgSend)(item, @selector(displayName));
-                    info[@"name"] = name ?: @"";
+            NSUInteger first = page.filterTime ? 0 : MIN(page.offset, arr.count);
+            NSUInteger skip = page.filterTime ? page.offset : 0;
+            NSMutableArray *itemList = page.filterTime ? [NSMutableArray array]
+                : [NSMutableArray arrayWithCapacity:MIN(arr.count - first, page.limit)];
+            SEL erSel = @selector(effectiveRangeOfObject:);
+            BOOL canGetRange = (page.filterTime || (page.fields & QueryStartTime)) && [spine respondsToSelector:erSel];
+            for (NSUInteger i = first; i < arr.count && itemList.count < page.limit; i++) {
+                @autoreleasepool {
+                    id item = arr[i];
+                    SpliceKit_CMTimeRange range;
+                    BOOL hasRange = canGetRange && SpliceKit_queryItemRange(spine, erSel, item, &range);
+                    if (page.filterTime) {
+                        if (!hasRange || !SpliceKit_queryRangeOverlaps(range, page)) continue;
+                        if (skip > 0) { skip--; continue; }
+                    }
+                    NSMutableDictionary *info = [NSMutableDictionary dictionary];
+                    if (page.fields & QueryIndex) info[@"index"] = @(i);
+                    if (page.fields & QueryClass) info[@"class"] = NSStringFromClass([item class]);
+                    if (page.fields & QueryHandle) info[@"handle"] = SpliceKit_storeHandle(item);
+                    SpliceKit_queryMediaFields(info, item, page);
+                    if (hasRange && (page.fields & QueryStartTime)) {
+                        info[@"startTime"] = SpliceKit_queryTime(range.start, page.compact);
+                    }
+                    [itemList addObject:info];
                 }
-                if ([item respondsToSelector:@selector(duration)]) {
-                    SpliceKit_CMTime d = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, @selector(duration));
-                    info[@"duration"] = SpliceKit_serializeCMTime(d);
-                }
-                if (canGetRange) {
-                    @try {
-                        SpliceKit_CMTimeRange range = ((SpliceKit_CMTimeRange (*)(id, SEL, id))STRET_MSG)(
-                            spine, erSel, item);
-                        info[@"startTime"] = SpliceKit_serializeCMTime(range.start);
-                    } @catch (NSException *e) {}
-                }
-                [itemList addObject:info];
             }
             NSString *spineHandle = SpliceKit_storeHandle(spine);
             NSString *seqHandle = SpliceKit_storeHandle(sequence);
@@ -1466,8 +1598,7 @@ static id SpliceKit_getUndoManager(void) {
         library = ((id (*)(id, SEL))objc_msgSend)(delegate, libSel);
     }
     if (!library) {
-        id libs = ((id (*)(id, SEL))objc_msgSend)(
-            objc_getClass("FFLibraryDocument"), @selector(copyActiveLibraries));
+        id libs = SpliceKit_activeLibraries();
         if ([libs respondsToSelector:@selector(firstObject)]) {
             library = ((id (*)(id, SEL))objc_msgSend)(libs, @selector(firstObject));
         }
@@ -1957,9 +2088,9 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
                 result = @{@"error": @"FFXMLTranslationTask class not found"};
                 return;
             }
-            id task = ((id (*)(id, SEL))objc_msgSend)((id)taskClass, @selector(alloc));
+            // initForPasteboard: consumes the result of +alloc and returns at +1.
             SEL initPBSel = NSSelectorFromString(@"initForPasteboard:");
-            task = ((id (*)(id, SEL, id))objc_msgSend)(task, initPBSel, pb);
+            id task = ((SpliceKitInitSend1)objc_msgSend)([taskClass alloc], initPBSel, pb);
             if (!task) {
                 result = @{@"error": @"Failed to create FFXMLTranslationTask from pasteboard"};
                 return;
@@ -1980,8 +2111,7 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
                 result = @{@"error": @"FFXMLImportOptions class not found"};
                 return;
             }
-            id options = ((id (*)(id, SEL))objc_msgSend)(
-                ((id (*)(id, SEL))objc_msgSend)((id)optionsClass, @selector(alloc)), @selector(init));
+            id options = [[optionsClass alloc] init];
 
             // Set incremental import (merge into existing library)
             SEL setIncrementalSel = NSSelectorFromString(@"setIncrementalImport:");
@@ -1996,8 +2126,7 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
             }
 
             // Set the target library (required to avoid "which library?" dialog)
-            id activeLibs = ((id (*)(id, SEL))objc_msgSend)(
-                objc_getClass("FFLibraryDocument"), NSSelectorFromString(@"copyActiveLibraries"));
+            id activeLibs = SpliceKit_activeLibraries();
             if (activeLibs && [(NSArray *)activeLibs count] > 0) {
                 id library = ((id (*)(id, SEL, unsigned long))objc_msgSend)(
                     activeLibs, @selector(objectAtIndex:), 0);
@@ -2138,9 +2267,7 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
                                         [[(NSXMLElement *)projNodes[0] attributeForName:@"name"] stringValue] : nil;
 
                                     if (projName) {
-                                        id libs2 = ((id (*)(id, SEL))objc_msgSend)(
-                                            objc_getClass("FFLibraryDocument"),
-                                            NSSelectorFromString(@"copyActiveLibraries"));
+                                        id libs2 = SpliceKit_activeLibraries();
                                         if (libs2 && [(NSArray *)libs2 count] > 0) {
                                             id lib2 = [(NSArray *)libs2 objectAtIndex:0];
                                             id seqSet = ((id (*)(id, SEL))objc_msgSend)(
@@ -2496,6 +2623,20 @@ static NSUInteger SpliceKit_transitionCount(id timeline);
 // FCP's editing engine. These were found by disassembling Flexo.framework
 // and looking at IB action connections, responder chain handlers, and
 // menu item targets.
+// Check immediately, then let AppKit process events only while the state is pending.
+static BOOL SpliceKit_spinUntil(NSTimeInterval maxWait, BOOL (^condition)(void)) {
+    NSProcessInfo *process = [NSProcessInfo processInfo];
+    NSTimeInterval deadline = process.systemUptime + MAX(0.0, maxWait);
+    for (;;) {
+        @autoreleasepool {
+            if (condition()) return YES;
+            NSTimeInterval remaining = deadline - process.systemUptime;
+            if (remaining <= 0.0) return NO;
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, MIN(remaining, 0.005), true);
+        }
+    }
+}
+
 NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
     SpliceKit_installEffectDragSwizzlesNow();
 
@@ -2545,7 +2686,7 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
 
         // Markers
         @"addMarker":        @"addMarker:",
-        @"addTodoMarker":    @"addTodoMarker:",
+        @"addTodoMarker":    @"addToDoMarker:",
         @"addChapterMarker": @"addChapterMarker:",
         @"deleteMarker":     @"deleteMarker:",
         @"nextMarker":       @"nextMarker:",
@@ -2947,8 +3088,7 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
                 }
                 if (!library) {
                     // Fallback: get first active library
-                    id libs = ((id (*)(id, SEL))objc_msgSend)(
-                        objc_getClass("FFLibraryDocument"), @selector(copyActiveLibraries));
+                    id libs = SpliceKit_activeLibraries();
                     if ([libs respondsToSelector:@selector(firstObject)]) {
                         library = ((id (*)(id, SEL))objc_msgSend)(libs, @selector(firstObject));
                     }
@@ -3271,77 +3411,11 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
         }
     }
 
-    // addTodoMarker: doesn't exist as an IBAction on FFAnchoredTimelineModule or in the
-    // responder chain. Use the direct sequence method that batch markers also uses.
-    if ([action isEqualToString:@"addTodoMarker"]) {
-        __block NSDictionary *todoResult = nil;
-        SpliceKit_executeOnMainThread(^{
-            @try {
-                id timeline = SpliceKit_getActiveTimelineModule();
-                if (!timeline) { todoResult = @{@"error": @"No active timeline module. Is a project open?"}; return; }
-
-                id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
-                if (!sequence) { todoResult = @{@"error": @"No sequence in timeline"}; return; }
-
-                // Get playhead time for marker position
-                SpliceKit_CMTime playheadTime = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(timeline, @selector(playheadTime));
-                SpliceKit_CMTime frameDur = {100, 2400, 1, 0};
-                SEL fdSel = NSSelectorFromString(@"frameDuration");
-                if ([sequence respondsToSelector:fdSel]) {
-                    SpliceKit_CMTime fd = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(sequence, fdSel);
-                    if (fd.timescale > 0) frameDur = fd;
-                }
-
-                // Find the clip at the playhead
-                id primaryObj = [sequence respondsToSelector:@selector(primaryObject)]
-                    ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject)) : nil;
-                id targetClip = primaryObj; // fallback to primary object
-                if (primaryObj && [primaryObj respondsToSelector:@selector(containedItems)]) {
-                    id items = ((id (*)(id, SEL))objc_msgSend)(primaryObj, @selector(containedItems));
-                    if ([items isKindOfClass:[NSArray class]]) {
-                        SEL erSel = NSSelectorFromString(@"effectiveRangeOfObject:");
-                        if ([primaryObj respondsToSelector:erSel]) {
-                            for (id item in (NSArray *)items) {
-                                @try {
-                                    SpliceKit_CMTimeRange range = ((SpliceKit_CMTimeRange (*)(id, SEL, id))STRET_MSG)(
-                                        primaryObj, erSel, item);
-                                    double clipStart = (range.start.timescale > 0) ? (double)range.start.value / range.start.timescale : 0;
-                                    double clipDur = (range.duration.timescale > 0) ? (double)range.duration.value / range.duration.timescale : 0;
-                                    double ph = (playheadTime.timescale > 0) ? (double)playheadTime.value / playheadTime.timescale : 0;
-                                    if (ph >= clipStart - 0.01 && ph < clipStart + clipDur + 0.01) {
-                                        targetClip = item;
-                                        break;
-                                    }
-                                } @catch (NSException *e) {}
-                            }
-                        }
-                    }
-                }
-
-                SEL addSel = NSSelectorFromString(@"actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:");
-                if (![sequence respondsToSelector:addSel]) {
-                    todoResult = @{@"error": @"Sequence does not support actionAddMarkerToAnchoredObject:"};
-                    return;
-                }
-
-                SpliceKit_CMTimeRange range = {playheadTime, frameDur};
-                NSError *err = nil;
-                typedef BOOL (*AddMarkerFn)(id, SEL, id, BOOL, BOOL, SpliceKit_CMTimeRange, NSError **);
-                BOOL ok = ((AddMarkerFn)objc_msgSend)(sequence, addSel, targetClip, YES, NO, range, &err);
-                if (ok) {
-                    todoResult = @{@"action": @"addTodoMarker", @"status": @"ok"};
-                } else {
-                    todoResult = @{@"error": err ? [err localizedDescription] : @"Failed to add todo marker"};
-                }
-            } @catch (NSException *e) {
-                todoResult = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
-            }
-        });
-        return todoResult ?: @{@"error": @"Failed to add todo marker"};
-    }
-
     // First try on the timeline module directly (fastest, most specific)
     NSDictionary *result = SpliceKit_sendTimelineAction(selector);
+    if (result && !result[@"error"] && [action isEqualToString:@"addTodoMarker"]) {
+        return @{@"action": action, @"status": @"ok"};
+    }
 
     // If timeline module doesn't respond, fall back to responder chain
     if (result[@"error"]) {
@@ -4402,14 +4476,191 @@ static NSDictionary *SpliceKit_sendPlayerAction(NSString *selectorName) {
     return result;
 }
 
+static CMTime SpliceKit_readEditTime(id object, SEL selector) {
+    if (![object respondsToSelector:selector]) return kCMTimeInvalid;
+    return ((CMTime (*)(id, SEL))STRET_MSG)(object, selector);
+}
+
+static BOOL SpliceKit_setEditPlayhead(id timeline, CMTime time) {
+    SEL selector = @selector(setPlayheadTime:);
+    if (![timeline respondsToSelector:selector] || !CMTIME_IS_NUMERIC(time)) return NO;
+    ((void (*)(id, SEL, CMTime))objc_msgSend)(timeline, selector, time);
+    return YES;
+}
+
+static BOOL SpliceKit_waitForEditPlayhead(id timeline, CMTime target, NSTimeInterval maxWait) {
+    return SpliceKit_spinUntil(maxWait, ^BOOL{
+        CMTime current = SpliceKit_readEditTime(timeline, @selector(playheadTime));
+        return CMTIME_IS_NUMERIC(current) && CMTimeCompare(current, target) == 0;
+    });
+}
+
+static id SpliceKit_editModelLock(id object) {
+    static id (*modelLockFromRef)(id);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        modelLockFromRef = (id (*)(id))dlsym(RTLD_DEFAULT, "FFModelLockFromRef");
+    });
+    return modelLockFromRef ? modelLockFromRef(object) : nil;
+}
+
+static BOOL SpliceKit_roundStepTime(id skimmable, SEL selector, CMTime *time) {
+    id lock = SpliceKit_editModelLock(skimmable);
+    if (![lock respondsToSelector:@selector(_readLock)] ||
+        ![lock respondsToSelector:@selector(_readUnlock)] ||
+        ![skimmable respondsToSelector:selector]) return NO;
+    ((void (*)(id, SEL))objc_msgSend)(lock, @selector(_readLock));
+    @try {
+        return ((BOOL (*)(id, SEL, CMTime *, int, NSError **))objc_msgSend)(
+            skimmable, selector, time, 0, NULL) && CMTIME_IS_NUMERIC(*time);
+    } @finally {
+        ((void (*)(id, SEL))objc_msgSend)(lock, @selector(_readUnlock));
+    }
+}
+
+static id SpliceKit_stepPlayerModule(SEL action) {
+    id target = [NSApp targetForAction:action to:nil from:nil];
+    SEL routeSel = @selector(moduleForAction:);
+    typedef id (*RouteFn)(id, SEL, SEL);
+    RouteFn route = (RouteFn)objc_msgSend;
+
+    // PEAppController's forwarding order is editActionMgr, then moduleForAction:.
+    if (target && [target isMemberOfClass:objc_getClass("PEAppController")]) {
+        SEL managerSel = @selector(editActionMgr);
+        if (class_getInstanceMethod([target class], action) ||
+            ![target respondsToSelector:managerSel] || ![target respondsToSelector:routeSel] ||
+            [((id (*)(id, SEL))objc_msgSend)(target, managerSel) respondsToSelector:action]) return nil;
+        target = route(target, routeSel, action);
+    }
+
+    if (target && [target isMemberOfClass:objc_getClass("PEEditorContainerModule")]) {
+        // Ten-frame actions are inherited from LKViewModule's forwarding
+        // machinery; unlike the one-frame wrappers they don't pause skimming.
+        if (!class_getInstanceMethod([target class], action)) {
+            return [target respondsToSelector:routeSel] ? route(target, routeSel, action) : nil;
+        }
+        SEL pauseSel = @selector(pauseSkimmingForPlayback);
+        SEL modulesSel = @selector(targetModules);
+        if ((action != @selector(stepForward:) && action != @selector(stepBackward:)) ||
+            ![target respondsToSelector:pauseSel] || ![target respondsToSelector:modulesSel]) return nil;
+
+        // The one-frame wrappers pause skimming before forwarding to the
+        // first eligible player, so resolve the live target afterward.
+        ((void (*)(id, SEL))objc_msgSend)(target, pauseSel);
+        for (id branch in ((id (*)(id, SEL))objc_msgSend)(target, modulesSel)) {
+            if (![branch respondsToSelector:routeSel]) return nil;
+            id module = route(branch, routeSel, action);
+            if (module) return module;
+        }
+        return nil;
+    }
+    return target;
+}
+
+static BOOL SpliceKit_tryStepFrames(NSString *action, NSInteger repeat) {
+    if (repeat <= 1) return NO;
+    BOOL forward = [action isEqualToString:@"nextFrame"] || [action isEqualToString:@"nextFrame10"];
+    BOOL ten = [action isEqualToString:@"nextFrame10"] || [action isEqualToString:@"prevFrame10"];
+    if (!forward && !ten && ![action isEqualToString:@"prevFrame"]) return NO;
+
+    SEL stepAction = forward ? (ten ? @selector(stepForward10Frames:) : @selector(stepForward:))
+                             : (ten ? @selector(stepBackward10Frames:) : @selector(stepBackward:));
+    id module = SpliceKit_stepPlayerModule(stepAction);
+    Class moduleClass = objc_getClass("FFPlayerModule");
+    if (!moduleClass || ![module isMemberOfClass:moduleClass]) return NO;
+
+    SEL playerSel = @selector(player);
+    SEL seekSel = @selector(_stepToTime:);
+    if (![module respondsToSelector:@selector(skimmable)] || ![module respondsToSelector:playerSel] ||
+        ![module respondsToSelector:seekSel] || ![module respondsToSelector:@selector(context)] ||
+        ![module respondsToSelector:@selector(isSkimming)] ||
+        ((BOOL (*)(id, SEL))objc_msgSend)(module, @selector(isSkimming))) return NO;
+
+    // Native frame actions round with the project's skimmable model, not
+    // the separate render provider returned by -provider.
+    id skimmable = ((id (*)(id, SEL))objc_msgSend)(module, @selector(skimmable));
+    if (![skimmable respondsToSelector:@selector(isProject)] ||
+        !((BOOL (*)(id, SEL))objc_msgSend)(skimmable, @selector(isProject))) return NO;
+    id player = ((id (*)(id, SEL))objc_msgSend)(module, playerSel);
+    id context = ((id (*)(id, SEL))objc_msgSend)(module, @selector(context));
+    if (![context respondsToSelector:@selector(showMagicFrame)]) return NO;
+
+    // Flexo's four step actions use the first CMTime in the playback snapshot.
+    typedef struct {
+        CMTime current, unadjusted;
+        double intendedRate, timebaseRate;
+        BOOL flag;
+    } PlaybackSnapshot;
+    SEL snapshotSel = @selector(playbackStateSnapshot);
+    if (![player respondsToSelector:snapshotSel]) return NO;
+    PlaybackSnapshot snapshot = ((PlaybackSnapshot (*)(id, SEL))STRET_MSG)(player, snapshotSel);
+    if (snapshot.intendedRate != 0 || snapshot.timebaseRate != 0) return NO;
+
+    CMTime frame = SpliceKit_readEditTime(player, @selector(frameDuration));
+    CMTime step = SpliceKit_readEditTime(player, @selector(stepDuration));
+    CMTime start = SpliceKit_readEditTime(module, @selector(mediaStart));
+    CMTime duration = SpliceKit_readEditTime(module, @selector(mediaDuration));
+    if (!CMTIME_IS_NUMERIC(frame) || frame.value <= 0 || !CMTIME_IS_NUMERIC(step) ||
+        CMTimeCompare(frame, step) != 0 || !CMTIME_IS_NUMERIC(start) ||
+        !CMTIME_IS_NUMERIC(duration) || duration.value <= 0 || !CMTIME_IS_NUMERIC(snapshot.current)) return NO;
+
+    SEL floorSel = @selector(floorTime:temporalResolutionMode:error:);
+    SEL roundSel = forward ? floorSel : @selector(ceilingTime:temporalResolutionMode:error:);
+    CMTime aligned = snapshot.current;
+    if (!SpliceKit_roundStepTime(skimmable, roundSel, &aligned)) return NO;
+    CMTime ticks = CMTimeConvertScale(aligned, frame.timescale, kCMTimeRoundingMethod_Default);
+    if (ticks.epoch != 0 || ticks.value % frame.value != 0 || CMTimeCompare(ticks, aligned) != 0) return NO;
+
+    // Use wide integers for repeat * frame and clamp by the same UI bounds
+    // as stepForward:/stepBackward: (ten-frame forward has no magic frame).
+    __int128 steps = (__int128)repeat * (ten ? 10 : 1);
+    __int128 delta = steps > UINT64_MAX / frame.value ? UINT64_MAX : steps * frame.value;
+    __int128 targetValue = (__int128)ticks.value + (forward ? delta : -delta);
+    CMTime target;
+    if (forward) {
+        CMTime end = CMTimeAdd(start, duration);
+        if (!ten && ((BOOL (*)(id, SEL))objc_msgSend)(context, @selector(showMagicFrame))) {
+            end = CMTimeAdd(end, frame);
+        }
+        if (!CMTIME_IS_NUMERIC(end) || end.value == INT64_MIN) return NO;
+        if (targetValue > INT64_MAX ||
+            CMTimeCompare(CMTimeMake((int64_t)targetValue, frame.timescale), end) >= 0) {
+            // Native ten-frame stepping with a segmented provider skips
+            // this clamp. Keep its boundary behavior in the responder.
+            if (ten) {
+                SEL providerSel = @selector(provider);
+                if (![module respondsToSelector:providerSel]) return NO;
+                id provider = ((id (*)(id, SEL))objc_msgSend)(module, providerSel);
+                if ([provider isMemberOfClass:objc_getClass("FFAnchoredObjectSegmentedProvider")]) return NO;
+            }
+            target = end;
+            target.value--; // The end is exclusive, even on an exact frame boundary.
+            if (!SpliceKit_roundStepTime(skimmable, floorSel, &target)) return NO;
+        } else {
+            target = CMTimeMake((int64_t)targetValue, frame.timescale);
+        }
+    } else {
+        start = CMTimeMaximum(start, kCMTimeZero);
+        target = targetValue < INT64_MIN ? start :
+            CMTimeMaximum(CMTimeMake((int64_t)targetValue, frame.timescale), start);
+    }
+    ((void (*)(id, SEL, CMTime))objc_msgSend)(module, seekSel, target);
+    return YES;
+}
+
 NSDictionary *SpliceKit_handlePlayback(NSDictionary *params) {
     NSString *action = params[@"action"];
-    if (!action) return @{@"error": @"action parameter required"};
+    if (![action isKindOfClass:[NSString class]] || action.length == 0) {
+        return @{@"error": @"action parameter required"};
+    }
 
     // All playback actions go through the responder chain (NSApp.sendAction:to:from:)
     // This is how FCP's menu items work - they route to FFPlayerModule,
     // PEEditorContainerModule, etc. automatically.
-    NSDictionary *actionMap = @{
+    static NSDictionary *actionMap;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        actionMap = @{
         @"playPause":         @"playPause:",
         @"goToStart":         @"gotoStart:",
         @"goToEnd":           @"gotoEnd:",
@@ -4437,7 +4688,8 @@ NSDictionary *SpliceKit_handlePlayback(NSDictionary *params) {
         @"playRateMinus1X":   @"playRateMinus1X:",
         @"playRateMinus2X":   @"playRateMinus2X:",
         @"playRateMinus32X":  @"playRateMinus32X:",
-    };
+        };
+    });
 
     NSString *selector = actionMap[action];
     if (!selector) {
@@ -4450,9 +4702,13 @@ NSDictionary *SpliceKit_handlePlayback(NSDictionary *params) {
     return SpliceKit_sendAppAction(selector);
 }
 
+static SpliceKit_CMTime SpliceKit_buildCMTime(double seconds, id timeline);
+
 NSDictionary *SpliceKit_handlePlaybackSeek(NSDictionary *params) {
     NSNumber *seconds = params[@"seconds"];
-    if (!seconds) return @{@"error": @"seconds parameter required"};
+    if (![seconds respondsToSelector:@selector(doubleValue)] || !isfinite(seconds.doubleValue)) {
+        return @{@"error": @"finite seconds parameter required"};
+    }
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
@@ -4463,43 +4719,16 @@ NSDictionary *SpliceKit_handlePlaybackSeek(NSDictionary *params) {
                 return;
             }
 
-            // Get the sequence timescale for accurate time construction
-            int32_t timescale = 24000; // default
-            SEL seqSel = @selector(sequence);
-            if ([timeline respondsToSelector:seqSel]) {
-                id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, seqSel);
-                if (sequence) {
-                    // Try to get frameDuration to derive timescale
-                    // On ARM64, objc_msgSend handles struct returns directly
-                    SEL fdSel = NSSelectorFromString(@"frameDuration");
-                    if ([sequence respondsToSelector:fdSel]) {
-                        SpliceKit_CMTime fd = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(
-                            sequence, fdSel);
-                        if (fd.timescale > 0) timescale = fd.timescale;
-                    }
-                }
-            }
-
-            // Build CMTime from seconds
-            double secs = [seconds doubleValue];
-            SpliceKit_CMTime targetTime;
-            targetTime.value = (int64_t)(secs * timescale);
-            targetTime.timescale = timescale;
-            targetTime.flags = 1; // kCMTimeFlags_Valid
-            targetTime.epoch = 0;
-
-            // Call setPlayheadTime: on the timeline module
-            SEL setSel = @selector(setPlayheadTime:);
-            if ([timeline respondsToSelector:setSel]) {
-                ((void (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(
-                    timeline, setSel, targetTime);
+            double secs = seconds.doubleValue;
+            SpliceKit_CMTime time = SpliceKit_buildCMTime(secs, timeline);
+            if (SpliceKit_setEditPlayhead(timeline, CMTimeMake(time.value, time.timescale))) {
                 result = @{
                     @"status": @"ok",
                     @"seconds": @(secs),
-                    @"time": SpliceKit_serializeCMTime(targetTime),
+                    @"time": SpliceKit_serializeCMTime(time),
                 };
             } else {
-                result = @{@"error": @"Timeline module does not respond to setPlayheadTime:"};
+                result = @{@"error": @"Timeline module cannot seek to that time"};
             }
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
@@ -4850,12 +5079,9 @@ static SpliceKit_CMTime SpliceKit_buildCMTime(double seconds, id timeline) {
             }
         }
     }
-    SpliceKit_CMTime t;
-    t.value = (int64_t)(seconds * timescale);
-    t.timescale = timescale;
-    t.flags = 1; // kCMTimeFlags_Valid
-    t.epoch = 0;
-    return t;
+    double ticks = seconds * timescale;
+    if (!(ticks >= -0x1p63 && ticks < 0x1p63)) return (SpliceKit_CMTime){0};
+    return (SpliceKit_CMTime){(int64_t)ticks, timescale, kCMTimeFlags_Valid, 0};
 }
 
 // Helper: simulate a key press in FCP (posts key down + key up events)
@@ -4892,30 +5118,93 @@ static void SpliceKit_simulateKeyPress(unsigned short keyCode, NSString *chars, 
 
 // Helper: seek playhead and mark in/out via direct responder chain (no key simulation)
 static BOOL SpliceKit_seekAndMark(id timeline, SpliceKit_CMTime time, NSString *actionSelector) {
-    // Seek playhead
-    SEL setSel = @selector(setPlayheadTime:);
-    if (![timeline respondsToSelector:setSel]) return NO;
-    ((void (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(timeline, setSel, time);
+    CMTime target = {time.value, time.timescale, time.flags, time.epoch};
+    if (!SpliceKit_setEditPlayhead(timeline, target) ||
+        !SpliceKit_waitForEditPlayhead(timeline, target, 0.05)) return NO;
 
-    // Let FCP update playhead position
-    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    // Preserve FCP's I/O selection rules and responder routing. The collected
+    // range is in timeline time; selectedRangesOfMedia entries may be local.
+    SEL rangeSel = @selector(_collectSelectionRangeForPlayback);
+    BOOL canReadRange = [timeline respondsToSelector:rangeSel];
+    CMTimeRange before = canReadRange
+        ? ((CMTimeRange (*)(id, SEL))STRET_MSG)(timeline, rangeSel) : kCMTimeRangeInvalid;
+    BOOL markingIn = [actionSelector isEqualToString:@"setRangeStart:"];
+    if (![NSApp sendAction:NSSelectorFromString(actionSelector) to:nil from:nil]) {
+        SEL native = markingIn ? @selector(setSelectionStart:) : @selector(setSelectionEnd:);
+        if (![timeline respondsToSelector:native]) return NO;
+        ((void (*)(id, SEL, id))objc_msgSend)(timeline, native, nil);
+    }
 
-    // Send action via responder chain (works for setRangeStart:, setRangeEnd:, clearRange:, etc.)
-    id app = ((id (*)(id, SEL))objc_msgSend)(
-        objc_getClass("NSApplication"), @selector(sharedApplication));
-    SEL actionSel = NSSelectorFromString(actionSelector);
-    BOOL sent = ((BOOL (*)(id, SEL, SEL, id, id))objc_msgSend)(
-        app, @selector(sendAction:to:from:), actionSel, nil, nil);
+    if (canReadRange) {
+        SpliceKit_spinUntil(0.05, ^BOOL{
+            CMTimeRange after = ((CMTimeRange (*)(id, SEL))STRET_MSG)(timeline, rangeSel);
+            if (!CMTIMERANGE_IS_VALID(after)) return NO;
+            CMTime edge = markingIn ? after.start : CMTimeRangeGetEnd(after);
+            return CMTimeCompare(edge, target) == 0 || !CMTimeRangeEqual(before, after);
+        });
+    } else {
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    }
+    return YES;
+}
 
-    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-    return sent;
+@protocol SpliceKit_TimeMarkerConstruction
+- (instancetype)initWithDisplayName:(NSString *)name;
+@end
+
+static NSSet *SpliceKit_itemsAtTime(id root, CMTime time, int iterationFlags) {
+    SEL selector = @selector(itemsAtTime:iterationFlags:);
+    if (![root respondsToSelector:selector] || !CMTIME_IS_NUMERIC(time)) return nil;
+    id items = ((id (*)(id, SEL, CMTime, int))objc_msgSend)(root, selector, time, iterationFlags);
+    return [items isKindOfClass:[NSSet class]] ? items : nil;
+}
+
+static CMTime SpliceKit_markerTimelineStart(id root) {
+    SEL selector = @selector(clippedRange);
+    if (![root respondsToSelector:selector]) return kCMTimeInvalid;
+    return ((CMTimeRange (*)(id, SEL))STRET_MSG)(root, selector).start;
+}
+
+static CMTimeRange SpliceKit_projectMarkerRange(id root, CMTime time, CMTime frame, id __strong *clip) {
+    SEL floorSel = @selector(floorTime:temporalResolutionMode:error:);
+    SEL localSel = @selector(containerToLocalTime:container:);
+    id lock = SpliceKit_editModelLock(root);
+    if (![lock respondsToSelector:@selector(_readLock)] ||
+        ![lock respondsToSelector:@selector(_readUnlock)] ||
+        ![root respondsToSelector:floorSel] || !CMTIME_IS_NUMERIC(time)) return kCMTimeRangeInvalid;
+    ((void (*)(id, SEL))objc_msgSend)(lock, @selector(_readLock));
+    @try {
+        // Flags 0 restrict lookup to the primary storyline.
+        NSSet *items = SpliceKit_itemsAtTime(root, time, 0);
+        id target = items.count == 1 ? items.anyObject : nil;
+        if (![target respondsToSelector:localSel] || ![target respondsToSelector:@selector(hasVideo)])
+            return kCMTimeRangeInvalid;
+
+        // Flexo floors in timeline coordinates first, then converts the point
+        // into the anchored object's coordinates before adding the marker.
+        BOOL video = ((BOOL (*)(id, SEL))objc_msgSend)(target, @selector(hasVideo));
+        if (!((BOOL (*)(id, SEL, CMTime *, int, NSError **))objc_msgSend)(
+                root, floorSel, &time, video ? 0 : 1, NULL) || !CMTIME_IS_NUMERIC(time)) return kCMTimeRangeInvalid;
+        CMTime local = ((CMTime (*)(id, SEL, CMTime, id))STRET_MSG)(target, localSel, time, root);
+        CMTime duration = video ? frame : SpliceKit_readEditTime(root, @selector(audioSampleDuration));
+        if (!CMTIME_IS_NUMERIC(local) || !CMTIME_IS_NUMERIC(duration) || duration.value <= 0)
+            return kCMTimeRangeInvalid;
+
+        *clip = target;
+        return CMTimeRangeMake(local, duration);
+    } @finally {
+        ((void (*)(id, SEL))objc_msgSend)(lock, @selector(_readUnlock));
+    }
 }
 
 // Batch add markers at specific times using direct ObjC calls (no playhead movement needed)
 static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
     NSArray *markers = params[@"markers"];
-    if (!markers || ![markers isKindOfClass:[NSArray class]] || markers.count == 0) {
+    if (![markers isKindOfClass:[NSArray class]]) {
         return @{@"error": @"markers array required (each: {time, name, kind})"};
+    }
+    if (markers.count == 0) {
+        return @{@"status": @"ok", @"count": @0, @"applied": @0, @"markers": @[], @"undoSteps": @0};
     }
 
     __block NSDictionary *result = nil;
@@ -4927,137 +5216,131 @@ static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
             id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
             if (!sequence) { result = @{@"error": @"No sequence in timeline"}; return; }
 
-            // Get frame duration for marker length
-            SpliceKit_CMTime frameDur = {100, 2400, 1, 0}; // default 24fps
-            SEL fdSel = NSSelectorFromString(@"frameDuration");
-            if ([sequence respondsToSelector:fdSel]) {
-                SpliceKit_CMTime fd = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(sequence, fdSel);
-                if (fd.timescale > 0) frameDur = fd;
-            }
+            CMTime frameDur = SpliceKit_readEditTime(sequence, @selector(frameDuration));
+            if (!CMTIME_IS_NUMERIC(frameDur) || frameDur.value <= 0) frameDur = CMTimeMake(1, 24);
+            id root = [timeline respondsToSelector:@selector(rootItem)]
+                ? ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(rootItem)) : nil;
+            if (!root) { result = @{@"error": @"Cannot access primary storyline"}; return; }
+            CMTime timelineStart = SpliceKit_markerTimelineStart(root);
 
-            // Build a list of clips with their timeline start/end times so we can
-            // target the correct clip for each marker (not just the longest one).
-            // Spine items are sequential, so we compute positions by summing durations.
-            id primaryObj = [sequence respondsToSelector:@selector(primaryObject)]
-                ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject)) : nil;
-            if (!primaryObj) { result = @{@"error": @"Cannot access primary storyline"}; return; }
-
-            id containedItems = ((id (*)(id, SEL))objc_msgSend)(primaryObj, @selector(containedItems));
-            NSMutableArray *clipInfos = [NSMutableArray array];
-
-            // Detect timeline start offset (e.g. 01:00:00:00 = 3600s) using the first clip's
-            // effective range. Input times are relative to content (0 = first frame), so we
-            // add this offset when creating CMTimes for marker placement.
-            double timelineStartOffset = 0;
-            SEL erSel = NSSelectorFromString(@"effectiveRangeOfObject:");
-            BOOL canGetRange = [primaryObj respondsToSelector:erSel];
-
-            if ([containedItems isKindOfClass:[NSArray class]]) {
-                double cumulativeStart = 0;
-                BOOL firstClip = YES;
-                for (id item in (NSArray *)containedItems) {
-                    if (![item respondsToSelector:@selector(duration)]) continue;
-                    SpliceKit_CMTime d = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, @selector(duration));
-                    double dur = (d.timescale > 0) ? (double)d.value / d.timescale : 0;
-
-                    // Get start offset from first clip's absolute position
-                    if (firstClip && canGetRange) {
-                        firstClip = NO;
-                        @try {
-                            SpliceKit_CMTimeRange range = ((SpliceKit_CMTimeRange (*)(id, SEL, id))STRET_MSG)(
-                                primaryObj, erSel, item);
-                            double absStart = (range.start.timescale > 0) ? (double)range.start.value / range.start.timescale : 0;
-                            timelineStartOffset = absStart; // e.g. 3600.0 for 01:00:00:00
-                        } @catch (NSException *e) {}
-                    }
-
-                    [clipInfos addObject:@{@"clip": item, @"start": @(cumulativeStart), @"end": @(cumulativeStart + dur)}];
-                    cumulativeStart += dur;
-                }
-            }
-            if (clipInfos.count == 0) { result = @{@"error": @"No clips found in timeline"}; return; }
-
-            SEL addSel = NSSelectorFromString(@"actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:");
+            SEL addSel = @selector(actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:);
             if (![sequence respondsToSelector:addSel]) {
                 result = @{@"error": @"Sequence does not support actionAddMarkerToAnchoredObject:"};
                 return;
             }
 
-            // For renaming markers after creation
-            SEL renameSel = NSSelectorFromString(@"actionChangeMarkerDisplayName:marker:error:");
-            BOOL canRename = [timeline respondsToSelector:renameSel];
+            // Use the same primitive as the single-marker action, with one
+            // named edit and deferred updates for the batch. The marker
+            // instance is known at creation, even when times are duplicated.
+            SEL beginSel = @selector(actionBegin:animationHint:deferUpdates:);
+            SEL endSel = @selector(actionEnd:save:error:);
+            SEL attachSel = @selector(addTimeMarker:toParent:withRange:changeDict:error:);
+            SEL initSel = @selector(initWithDisplayName:);
+            SEL defaultSel = @selector(defaultMarkerDisplayName);
+            SEL todoSel = @selector(setIsTodo:);
+            SEL chapterSel = @selector(setIsChapter:);
+            SEL defaultFlagSel = @selector(setDisplayNameIsDefault:);
+            Class markerClass = objc_getClass("FFAnchoredTimeMarker");
+            Class objectClass = objc_getClass("FFAnchoredObject");
+            BOOL grouped = [sequence respondsToSelector:beginSel] && [sequence respondsToSelector:endSel] &&
+                [sequence respondsToSelector:defaultSel] && [objectClass respondsToSelector:attachSel] &&
+                [markerClass instancesRespondToSelector:initSel] &&
+                [markerClass instancesRespondToSelector:todoSel] &&
+                [markerClass instancesRespondToSelector:chapterSel] &&
+                [markerClass instancesRespondToSelector:defaultFlagSel];
+            NSString *defaultName = grouped ? ((id (*)(id, SEL))objc_msgSend)(sequence, defaultSel) : nil;
+            grouped = grouped && defaultName != nil;
+            NSString *editName = @"Add Markers";
+            SEL renameSel = @selector(actionChangeMarkerDisplayName:marker:error:);
+            SEL markersSel = @selector(timeMarkersForItem:atTime:);
+            BOOL legacyRename = !grouped && [sequence respondsToSelector:renameSel] &&
+                [objectClass respondsToSelector:markersSel];
 
-            typedef BOOL (*AddMarkerFn)(id, SEL, id, BOOL, BOOL, SpliceKit_CMTimeRange, NSError **);
-            AddMarkerFn addMarker = (AddMarkerFn)objc_msgSend;
-
-            int32_t ts = frameDur.timescale > 0 ? frameDur.timescale : 600;
+            int32_t ts = frameDur.timescale;
             NSUInteger applied = 0;
-            NSMutableArray *results = [NSMutableArray array];
-
-            for (NSDictionary *m in markers) {
-                double t = [m[@"time"] doubleValue];
-                NSString *name = m[@"name"];
-                NSString *kind = m[@"kind"] ?: @"standard";
+            NSMutableArray *results = [NSMutableArray arrayWithCapacity:markers.count];
+            BOOL editOpen = NO, commit = NO;
+            NSError *commitError = nil;
+            @try {
+            for (id entry in markers) {
+                NSDictionary *m = [entry isKindOfClass:[NSDictionary class]] ? entry : nil;
+                NSNumber *time = m[@"time"];
+                NSString *name = [m[@"name"] isKindOfClass:[NSString class]] ? m[@"name"] : nil;
+                NSString *kind = [m[@"kind"] isKindOfClass:[NSString class]] ? m[@"kind"] : nil;
+                double t = [time isKindOfClass:[NSNumber class]] ? time.doubleValue : NAN;
+                double ticks = t * ts;
+                if (!(ticks >= -0x1p63 && ticks < 0x1p63)) {
+                    [results addObject:@{@"time": [NSNull null], @"success": @NO, @"error": @"Invalid marker time"}];
+                    continue;
+                }
                 BOOL isToDo = [kind isEqualToString:@"todo"];
                 BOOL isChapter = [kind isEqualToString:@"chapter"];
 
-                // Find the clip that contains this time
                 id targetClip = nil;
-                for (NSDictionary *ci in clipInfos) {
-                    double cStart = [ci[@"start"] doubleValue];
-                    double cEnd = [ci[@"end"] doubleValue];
-                    if (t >= cStart - 0.01 && t < cEnd + 0.01) {
-                        targetClip = ci[@"clip"];
-                        break;
-                    }
+                // Inputs are relative to the beginning of the active storyline.
+                CMTime markerTime = CMTimeAdd(timelineStart, CMTimeMake((int64_t)ticks, ts));
+                CMTimeRange range = SpliceKit_projectMarkerRange(root, markerTime, frameDur, &targetClip);
+                if (!CMTIMERANGE_IS_VALID(range)) {
+                    [results addObject:@{@"time": @(t), @"success": @NO,
+                        @"error": @"No clip at marker time or could not resolve its local time"}];
+                    continue;
                 }
-                // Fallback: use the last clip if marker time is past all clips
-                if (!targetClip) targetClip = [clipInfos lastObject][@"clip"];
-
-                // Add timeline start offset so relative times map to absolute FCP positions
-                double absoluteTime = t + timelineStartOffset;
-                SpliceKit_CMTime markerTime = {(int64_t)round(absoluteTime * ts), ts, 1, 0};
-                SpliceKit_CMTimeRange range = {markerTime, frameDur};
                 NSError *err = nil;
-                BOOL ok = addMarker(sequence, addSel, targetClip, isToDo, isChapter, range, &err);
-                if (ok) {
-                    applied++;
-
-                    // Rename the marker if a name was provided
-                    if (name.length > 0 && canRename) {
-                        // Find the marker we just added on this clip by looking for a marker
-                        // at the exact time we placed it
-                        SEL markersSel = NSSelectorFromString(@"markersInTimeRange:");
-                        if ([sequence respondsToSelector:markersSel]) {
-                            SpliceKit_CMTime searchEnd = markerTime;
-                            searchEnd.value += frameDur.value;
-                            SpliceKit_CMTimeRange searchRange = {markerTime, frameDur};
-                            id foundMarkers = ((id (*)(id, SEL, SpliceKit_CMTimeRange))objc_msgSend)(
-                                sequence, markersSel, searchRange);
-                            if ([foundMarkers respondsToSelector:@selector(lastObject)]) {
-                                id marker = ((id (*)(id, SEL))objc_msgSend)(foundMarkers, @selector(lastObject));
-                                if (marker) {
-                                    NSError *renameErr = nil;
-                                    ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(
-                                        timeline, renameSel, name, marker, &renameErr);
-                                }
-                            }
+                BOOL ok;
+                if (grouped) {
+                    if (!editOpen) {
+                        ((void (*)(id, SEL, id, id, BOOL))objc_msgSend)(sequence, beginSel, editName, nil, YES);
+                        editOpen = YES;
+                    }
+                    id marker = [(id<SpliceKit_TimeMarkerConstruction>)[markerClass alloc]
+                        initWithDisplayName:name.length > 0 ? name : defaultName];
+                    ok = marker && ((BOOL (*)(id, SEL, id, id, CMTimeRange, id, NSError **))objc_msgSend)(
+                        objectClass, attachSel, marker, targetClip, range, nil, &err);
+                    if (ok) {
+                        ((void (*)(id, SEL, BOOL))objc_msgSend)(marker, defaultFlagSel, name.length == 0);
+                        ((void (*)(id, SEL, BOOL))objc_msgSend)(marker, todoSel, isToDo);
+                        ((void (*)(id, SEL, BOOL))objc_msgSend)(marker, chapterSel, isChapter);
+                    }
+                } else {
+                    ok = ((BOOL (*)(id, SEL, id, BOOL, BOOL, CMTimeRange, NSError **))objc_msgSend)(
+                        sequence, addSel, targetClip, isToDo, isChapter, range, &err);
+                    if (ok && name.length > 0 && legacyRename) {
+                        NSSet *found = ((id (*)(id, SEL, id, CMTime))objc_msgSend)(objectClass, markersSel,
+                            targetClip, range.start);
+                        id marker = found.anyObject;
+                        if (marker) {
+                            ((BOOL (*)(id, SEL, id, id, NSError **))objc_msgSend)(sequence, renameSel, name, marker, NULL);
                         }
                     }
-
+                }
+                if (ok) {
+                    applied++;
                     [results addObject:@{@"time": @(t), @"success": @YES}];
                 } else {
                     [results addObject:@{@"time": @(t), @"success": @NO,
-                        @"error": err ? [err localizedDescription] : @"unknown"}];
+                        @"error": err.localizedDescription ?: @"Marker could not be added"}];
                 }
             }
+            commit = applied > 0;
+            } @finally {
+                if (editOpen) {
+                    commit = ((BOOL (*)(id, SEL, id, BOOL, NSError **))objc_msgSend)(
+                        sequence, endSel, editName, commit, &commitError) && commit;
+                }
+            }
+            if (editOpen && applied > 0 && !commit) {
+                result = @{@"error": commitError.localizedDescription ?: @"Failed to commit markers"};
+                return;
+            }
 
-            result = @{
+            NSMutableDictionary *response = [@{
                 @"status": @"ok",
                 @"count": @(markers.count),
                 @"applied": @(applied),
                 @"markers": results,
-            };
+            } mutableCopy];
+            if (grouped) response[@"undoSteps"] = @(applied > 0 ? 1 : 0);
+            result = response;
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
         }
@@ -5065,11 +5348,121 @@ static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
     return result ?: @{@"error": @"Failed to add markers"};
 }
 
-// Batch blade at specific times using seek + blade (no manual playhead stepping needed)
+static id SpliceKit_editTimelineView(id timeline) {
+    return [timeline respondsToSelector:@selector(timelineView)]
+        ? ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(timelineView)) : nil;
+}
+
+static BOOL SpliceKit_editTimelineIsPaused(id timeline) {
+    id view = SpliceKit_editTimelineView(timeline);
+    return [view respondsToSelector:@selector(playing)] &&
+        !((BOOL (*)(id, SEL))objc_msgSend)(view, @selector(playing));
+}
+
+enum { SpliceKitBladeIncludeConnectedItems = 3 };
+
+static BOOL SpliceKit_newBladeBoundary(id root, CMTime probe, CMTime from, CMTime through, NSSet *before) {
+    if (!before) return NO;
+    NSSet *after = SpliceKit_itemsAtTime(root, probe, SpliceKitBladeIncludeConnectedItems);
+    SEL rangeSel = @selector(clippedRangeInContainerSpace:);
+    for (id item in after) {
+        if ([before containsObject:item] || ![item respondsToSelector:rangeSel]) continue;
+        CMTimeRange range = ((CMTimeRange (*)(id, SEL, id))STRET_MSG)(item, rangeSel, root);
+        if (CMTIME_IS_NUMERIC(range.start) && CMTimeCompare(range.start, from) >= 0 &&
+            CMTimeCompare(range.start, through) <= 0) return YES;
+    }
+    return NO;
+}
+
+static BOOL SpliceKit_bladeThroughTimeline(id timeline, id root, CMTime target, CMTime frame, NSString **error) {
+    if (!SpliceKit_setEditPlayhead(timeline, target) ||
+        !SpliceKit_waitForEditPlayhead(timeline, target, 0.03)) {
+        if (error) *error = @"Playhead did not reach cut time";
+        return NO;
+    }
+
+    CMTime probe = target;
+    CMTime skim = SpliceKit_readEditTime(timeline, @selector(skimmingTime));
+    if (CMTIME_IS_NUMERIC(skim) && SpliceKit_editTimelineIsPaused(timeline)) probe = skim;
+    CMTime previous = CMTimeSubtract(probe, frame);
+    CMTime next = CMTimeAdd(probe, frame);
+    NSSet *before = SpliceKit_itemsAtTime(root, probe, SpliceKitBladeIncludeConnectedItems);
+    NSSet *beforeNext = SpliceKit_itemsAtTime(root, next, SpliceKitBladeIncludeConnectedItems);
+    NSDictionary *response = SpliceKit_handleTimelineAction(@{@"action": @"blade"});
+    if (!response || response[@"error"]) {
+        if (error) *error = response[@"error"] ?: @"Blade action failed";
+        return NO;
+    }
+
+    // A responder accepting the action is not evidence of a cut. Compare
+    // identities both at the requested time and one frame later in case FCP
+    // conformed an unaligned request before splitting.
+    BOOL changed = SpliceKit_spinUntil(0.03, ^BOOL{
+        return SpliceKit_newBladeBoundary(root, probe, previous, next, before) ||
+            SpliceKit_newBladeBoundary(root, next, previous, next, beforeNext);
+    });
+    if (!changed && error) *error = @"No new edit point at cut time";
+    return changed;
+}
+
+static BOOL SpliceKit_canDirectBlade(id timeline) {
+    if (!SpliceKit_editTimelineIsPaused(timeline) ||
+        ![timeline respondsToSelector:@selector(isToolSkimming)] ||
+        ![timeline respondsToSelector:@selector(selectedItems:)] ||
+        ![timeline respondsToSelector:@selector(selectedRangesOfMedia)] ||
+        ((BOOL (*)(id, SEL))objc_msgSend)(timeline, @selector(isToolSkimming)) ||
+        [((id (*)(id, SEL, BOOL))objc_msgSend)(timeline, @selector(selectedItems:), NO) count] != 0 ||
+        [((id (*)(id, SEL))objc_msgSend)(timeline, @selector(selectedRangesOfMedia)) count] != 0)
+        return NO;
+
+    // Blade cuts at skimmingTime while paused; direct cuts are only
+    // equivalent when that still follows the playhead.
+    CMTime skim = SpliceKit_readEditTime(timeline, @selector(skimmingTime));
+    CMTime playhead = SpliceKit_readEditTime(timeline, @selector(playheadTime));
+    return CMTIME_IS_NUMERIC(skim) && CMTIME_IS_NUMERIC(playhead) && CMTimeCompare(skim, playhead) == 0;
+}
+
+static id SpliceKit_directBladeItem(id timeline, id root, CMTime target) {
+    // Match Flexo's candidate query for Blade without a selection. When it
+    // finds multiple candidates, leave the playhead-dependent routing to FCP.
+    static NSSet *types;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        types = [NSSet setWithArray:@[@"clip", @"angle", @"transition", @"stack",
+                                     @"component", @"audioComponent", @"collection"]];
+    });
+    SEL itemsSel = @selector(itemsAtTime:ofItemTypes:iterationFlags:);
+    SEL audioSel = @selector(itemIsAudioComponent:);
+    if (![root respondsToSelector:itemsSel] || ![root respondsToSelector:@selector(isMultiAngle)] ||
+        ((BOOL (*)(id, SEL))objc_msgSend)(root, @selector(isMultiAngle)) ||
+        ![timeline respondsToSelector:audioSel]) return nil;
+
+    NSSet *items = ((id (*)(id, SEL, CMTime, id, int))objc_msgSend)(root, itemsSel, target, types, 12);
+    if (items.count != 1) return nil;
+    id item = items.anyObject;
+    SEL rangeSel = @selector(clippedRangeInContainerSpace:);
+    if (![item respondsToSelector:@selector(container)] ||
+        ![item respondsToSelector:@selector(isTransition)] ||
+        ![item respondsToSelector:rangeSel] ||
+        ((id (*)(id, SEL))objc_msgSend)(item, @selector(container)) != root ||
+        ((BOOL (*)(id, SEL))objc_msgSend)(item, @selector(isTransition)) ||
+        ((BOOL (*)(id, SEL, id))objc_msgSend)(timeline, audioSel, item)) return nil;
+    CMTimeRange range = ((CMTimeRange (*)(id, SEL, id))STRET_MSG)(item, rangeSel, root);
+    return CMTimeRangeContainsTime(range, target) ? item : nil;
+}
+
 static NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
     NSArray *times = params[@"times"];
-    if (!times || ![times isKindOfClass:[NSArray class]] || times.count == 0) {
+    if (![times isKindOfClass:[NSArray class]]) {
         return @{@"error": @"times array required (list of seconds, e.g. [3.0, 6.0, 9.0])"};
+    }
+    for (id number in times) {
+        if (![number isKindOfClass:[NSNumber class]] || !isfinite([number doubleValue])) {
+            return @{@"error": @"times must contain finite numbers"};
+        }
+    }
+    if (times.count == 0) {
+        return @{@"status": @"ok", @"count": @0, @"applied": @0, @"cuts": @[], @"undoSteps": @0};
     }
 
     // Sort times ascending so we blade left-to-right (avoids offset issues)
@@ -5081,23 +5474,133 @@ static NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
             id timeline = SpliceKit_getActiveTimelineModule();
             if (!timeline) { result = @{@"error": @"No active timeline module"}; return; }
 
+            id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
+            id root = [timeline respondsToSelector:@selector(rootItem)]
+                ? ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(rootItem)) : nil;
+            if (!sequence || !root) { result = @{@"error": @"No active timeline sequence"}; return; }
+            SEL rangeSel = @selector(clippedRange);
+            if (![sequence respondsToSelector:rangeSel]) {
+                result = @{@"error": @"Cannot read timeline bounds"};
+                return;
+            }
+            CMTimeRange bounds = ((CMTimeRange (*)(id, SEL))STRET_MSG)(sequence, rangeSel);
+            CMTime end = CMTimeRangeGetEnd(bounds);
+            CMTime frame = SpliceKit_readEditTime(sequence, @selector(frameDuration));
+            if (!CMTIME_IS_NUMERIC(frame) || frame.value <= 0) frame = CMTimeMake(1, 24);
+            int32_t scale = frame.timescale;
+
+            SEL beginSel = @selector(actionBeginEditing);
+            SEL endSel = @selector(actionEndEditing:error:);
+            SEL splitSel = @selector(actionSplitItems:atTime:forContainer:error:);
+            SEL canSplitSel = @selector(actionCanSplitItems:atTime:forContainer:);
+            SEL undoHandlerSel = @selector(undoHandler);
+            id undoHandler = [sequence respondsToSelector:undoHandlerSel]
+                ? ((id (*)(id, SEL))objc_msgSend)(sequence, undoHandlerSel) : nil;
+            NSUndoManager *undo = [undoHandler respondsToSelector:@selector(undoManager)]
+                ? ((id (*)(id, SEL))objc_msgSend)(undoHandler, @selector(undoManager)) : nil;
+            BOOL supportsDirectBlade = undo.isUndoRegistrationEnabled &&
+                [root respondsToSelector:@selector(containedItems)] &&
+                [sequence respondsToSelector:beginSel] && [sequence respondsToSelector:endSel] &&
+                [sequence respondsToSelector:splitSel] && [sequence respondsToSelector:canSplitSel];
+            BOOL canSplitDirectly = supportsDirectBlade && SpliceKit_canDirectBlade(timeline);
+
             NSUInteger applied = 0;
-            NSMutableArray *results = [NSMutableArray array];
-
-            for (NSNumber *timeNum in sortedTimes) {
-                double t = [timeNum doubleValue];
-                SpliceKit_handlePlaybackSeek(@{@"seconds": @(t)});
-                [NSThread sleepForTimeInterval:0.03];
-                NSDictionary *bladeResult = SpliceKit_handleTimelineAction(@{@"action": @"blade"});
-
-                BOOL ok = bladeResult && !bladeResult[@"error"];
-                if (ok) {
-                    applied++;
-                    [results addObject:@{@"time": @(t), @"success": @YES}];
-                } else {
-                    [results addObject:@{@"time": @(t), @"success": @NO,
-                        @"error": bladeResult[@"error"] ?: @"blade failed"}];
+            __block NSUInteger undoSteps = 0;
+            NSMutableArray *results = [NSMutableArray arrayWithCapacity:sortedTimes.count];
+            __block BOOL editOpen = NO, changed = NO;
+            __block CMTime lastDirectTime = kCMTimeInvalid;
+            __block NSString *commitFailure = nil;
+            void (^closeEdit)(void) = ^{
+                if (!editOpen) return;
+                editOpen = NO;
+                NSError *commitError = nil;
+                BOOL saved = NO;
+                @try {
+                    if (changed && [sequence respondsToSelector:@selector(forceUpdate)]) {
+                        ((void (*)(id, SEL))objc_msgSend)(sequence, @selector(forceUpdate));
+                    }
+                } @finally {
+                    @try {
+                        saved = ((BOOL (*)(id, SEL, BOOL, NSError **))objc_msgSend)(
+                            sequence, endSel, changed, &commitError);
+                        if (saved && changed) [undo setActionName:@"Blade at Times"];
+                    } @finally {
+                        [undo endUndoGrouping];
+                    }
                 }
+                if (changed && !saved) {
+                    commitFailure = commitError.localizedDescription ?: @"Failed to commit cuts";
+                    return;
+                }
+                if (changed) {
+                    undoSteps++;
+                    if ([timeline respondsToSelector:@selector(reloadTimelineView:)]) {
+                        ((void (*)(id, SEL, id))objc_msgSend)(timeline, @selector(reloadTimelineView:), nil);
+                    }
+                }
+                changed = NO;
+                SpliceKit_setEditPlayhead(timeline, lastDirectTime);
+            };
+
+            @try {
+                for (NSNumber *number in sortedTimes) {
+                    double ticks = number.doubleValue * scale;
+                    CMTime target = ticks >= -0x1p63 && ticks < 0x1p63
+                        ? CMTimeMake((int64_t)ticks, scale) : kCMTimeInvalid;
+                    NSString *error = nil;
+                    BOOL ok = NO;
+                    if (!CMTIME_IS_NUMERIC(target) || !CMTIME_IS_NUMERIC(end) ||
+                        CMTimeCompare(target, bounds.start) <= 0 || CMTimeCompare(target, end) >= 0) {
+                        error = @"Time is outside the sequence or at a sequence boundary";
+                    } else {
+                        id item = canSplitDirectly ? SpliceKit_directBladeItem(timeline, root, target) : nil;
+                        if (!item) {
+                            // Don't pump the UI run loop inside a native edit.
+                            closeEdit();
+                            if (commitFailure) break;
+                            ok = SpliceKit_bladeThroughTimeline(timeline, root, target, frame, &error);
+                            if (ok) undoSteps++;
+                            canSplitDirectly = supportsDirectBlade && SpliceKit_canDirectBlade(timeline);
+                        } else {
+                            lastDirectTime = target;
+                            NSArray *items = @[item];
+                            if (((BOOL (*)(id, SEL, id, CMTime, id))objc_msgSend)(
+                                    sequence, canSplitSel, items, target, root)) {
+                                if (!editOpen) {
+                                    [undo beginUndoGrouping];
+                                    @try {
+                                        ((void (*)(id, SEL))objc_msgSend)(sequence, beginSel);
+                                        editOpen = YES;
+                                    } @finally {
+                                        if (!editOpen) [undo endUndoGrouping];
+                                    }
+                                }
+                                NSUInteger before = [((id (*)(id, SEL))objc_msgSend)(root, @selector(containedItems)) count];
+                                NSError *splitError = nil;
+                                BOOL split = ((BOOL (*)(id, SEL, id, CMTime, id, NSError **))objc_msgSend)(
+                                    sequence, splitSel, items, target, root, &splitError);
+                                ok = split && [((id (*)(id, SEL))objc_msgSend)(root, @selector(containedItems)) count] > before;
+                                changed = changed || ok;
+                                error = splitError.localizedDescription;
+                            } else if (!editOpen) {
+                                SpliceKit_setEditPlayhead(timeline, target);
+                            }
+                        }
+                    }
+                    if (ok) {
+                        applied++;
+                        [results addObject:@{@"time": number, @"success": @YES}];
+                    } else {
+                        [results addObject:@{@"time": number, @"success": @NO,
+                            @"error": error ?: @"No new edit point at cut time"}];
+                    }
+                }
+            } @finally {
+                closeEdit();
+            }
+            if (commitFailure) {
+                result = @{@"error": commitFailure};
+                return;
             }
 
             result = @{
@@ -5105,6 +5608,7 @@ static NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
                 @"count": @(sortedTimes.count),
                 @"applied": @(applied),
                 @"cuts": results,
+                @"undoSteps": @(undoSteps),
             };
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
@@ -5944,67 +6448,191 @@ static NSDictionary *SpliceKit_handleTrimClipsToBeats(NSDictionary *params) {
 // Batch timeline/playback actions executed server-side (no per-action round-trip)
 static NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
     NSArray *actions = params[@"actions"];
-    if (!actions || ![actions isKindOfClass:[NSArray class]] || actions.count == 0) {
+    if (![actions isKindOfClass:[NSArray class]] || actions.count == 0) {
         return @{@"error": @"actions array required"};
     }
 
-    __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
+    BOOL onMain = [NSThread isMainThread];
+    NSMutableArray *results = [NSMutableArray arrayWithCapacity:actions.count];
+    NSMutableArray *errors = [NSMutableArray array];
+    NSUInteger executed = 0;
+
+    for (id entry in actions) {
+        NSString *summary = @"invalid action";
+        NSString *type = @"";
+        NSString *actionName = @"";
+        NSString *failure = nil;
+        NSString *timeout = nil;
+        NSInteger completedRepeats = 0;
         @try {
-            NSMutableArray *results = [NSMutableArray array];
-            NSUInteger executed = 0;
-
-            for (NSDictionary *act in actions) {
-                NSString *type = act[@"type"] ?: @"timeline";
-                NSString *actionName = act[@"action"] ?: @"";
-                NSInteger repeat = [act[@"repeat"] integerValue];
-                if (repeat < 1) repeat = 1;
-
+            if (![entry isKindOfClass:[NSDictionary class]]) {
+                failure = @"Action must be an object";
+            } else {
+                NSDictionary *act = entry;
+                type = [act[@"type"] isKindOfClass:[NSString class]] ? act[@"type"] : (act[@"type"] ? @"" : @"timeline");
+                actionName = [act[@"action"] isKindOfClass:[NSString class]] ? act[@"action"] : @"";
+                BOOL playback = [type isEqualToString:@"playback"];
                 if ([type isEqualToString:@"wait"]) {
                     double secs = [act[@"seconds"] doubleValue];
                     if (secs <= 0) secs = 0.5;
-                    [NSThread sleepForTimeInterval:secs];
-                    [results addObject:[NSString stringWithFormat:@"wait %.2fs", secs]];
-                } else if ([type isEqualToString:@"playback"]) {
-                    for (NSInteger i = 0; i < repeat; i++) {
-                        SpliceKit_handlePlayback(@{@"action": actionName});
+                    summary = [NSString stringWithFormat:@"wait %.2fs", secs];
+                    if (!isfinite(secs)) {
+                        failure = @"Wait duration must be finite";
+                    } else if (onMain) {
+                        SpliceKit_spinUntil(secs, ^BOOL{ return NO; });
+                    } else {
+                        [NSThread sleepForTimeInterval:secs];
                     }
-                    [results addObject:[NSString stringWithFormat:@"playback.%@%@",
-                        actionName, repeat > 1 ? [NSString stringWithFormat:@" x%ld", (long)repeat] : @""]];
-                } else if ([type isEqualToString:@"timeline"]) {
-                    for (NSInteger i = 0; i < repeat; i++) {
-                        SpliceKit_handleTimelineAction(@{@"action": actionName});
+                } else if (playback || [type isEqualToString:@"timeline"]) {
+                    NSInteger repeat = [act[@"repeat"] integerValue];
+                    repeat = MAX(1, repeat);
+                    summary = [NSString stringWithFormat:@"%@.%@%@", type, actionName,
+                               repeat > 1 ? [NSString stringWithFormat:@" x%ld", (long)repeat] : @""];
+                    if (actionName.length == 0) {
+                        failure = @"Action name required";
+                    } else {
+                        NSDictionary *actionParams = @{@"action": actionName};
+                        while (completedRepeats < repeat) {
+                            NSInteger remaining = repeat - completedRepeats;
+                            __block NSInteger finished = 0;
+                            __block NSString *chunkFailure = nil;
+                            SpliceKit_executeOnMainThread(^{
+                                if (playback && SpliceKit_tryStepFrames(actionName, remaining)) {
+                                    finished = remaining;
+                                    return;
+                                }
+                                NSProcessInfo *clock = [NSProcessInfo processInfo];
+                                NSTimeInterval deadline = clock.systemUptime + 0.25;
+                                do {
+                                    @autoreleasepool {
+                                        @try {
+                                            NSDictionary *response = playback ? SpliceKit_handlePlayback(actionParams)
+                                                                             : SpliceKit_handleTimelineAction(actionParams);
+                                            if (!response || response[@"error"]) {
+                                                chunkFailure = response[@"error"] ?: @"Action did not return a result";
+                                                return;
+                                            }
+                                            finished++;
+                                        } @catch (NSException *e) {
+                                            chunkFailure = [NSString stringWithFormat:@"Exception: %@", e.reason];
+                                            return;
+                                        }
+                                    }
+                                } while (finished < remaining && clock.systemUptime < deadline);
+                            });
+                            // Only a returned dispatch can publish completed repeats.
+                            completedRepeats += finished;
+                            if (chunkFailure) {
+                                failure = chunkFailure;
+                                break;
+                            }
+                        }
                     }
-                    [results addObject:[NSString stringWithFormat:@"timeline.%@%@",
-                        actionName, repeat > 1 ? [NSString stringWithFormat:@" x%ld", (long)repeat] : @""]];
                 } else if ([type isEqualToString:@"seek"]) {
                     double secs = [act[@"seconds"] doubleValue];
-                    SpliceKit_handlePlaybackSeek(@{@"seconds": @(secs)});
-                    [results addObject:[NSString stringWithFormat:@"seek %.2fs", secs]];
+                    summary = [NSString stringWithFormat:@"seek %.2fs", secs];
+                    // The seek handler dispatches to the main thread once.
+                    NSDictionary *response = SpliceKit_handlePlaybackSeek(@{@"seconds": @(secs)});
+                    failure = response ? response[@"error"] : @"Seek did not return a result";
                 } else {
-                    [results addObject:[NSString stringWithFormat:@"unknown type: %@", type]];
-                    continue;
+                    summary = [NSString stringWithFormat:@"unknown type: %@", type];
+                    failure = summary;
                 }
-                executed++;
             }
-
-            result = @{
-                @"status": @"ok",
-                @"executed": @(executed),
-                @"results": results,
-            };
         } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
+            SpliceKitRPCWaitStatus state = SpliceKit_getRPCWaitStatus();
+            if (state == SpliceKitRPCWaitNotStarted || state == SpliceKitRPCWaitStillRunning) {
+                // The timed-out block may still be editing; don't read its
+                // outputs or schedule another block.
+                timeout = e.reason;
+                failure = timeout;
+            } else {
+                failure = [NSString stringWithFormat:@"Exception: %@", e.reason];
+            }
         }
+        NSUInteger index = results.count;
+        [results addObject:summary];
+        if (failure) {
+            [errors addObject:@{@"index": @(index), @"type": type,
+                                @"action": actionName, @"error": failure,
+                                @"completedRepeats": @(completedRepeats)}];
+        } else {
+            executed++;
+        }
+        if (timeout) {
+            return @{@"error": @{@"code": @(-32001), @"message": timeout, @"data": @{
+                @"executed": @(executed), @"failed": @(errors.count), @"errors": errors,
+                @"results": results, @"stoppedAt": @(index),
+            }}};
+        }
+    }
+
+    return @{
+        @"status": @"ok",
+        @"executed": @(executed),
+        @"failed": @(errors.count),
+        @"errors": errors,
+        @"results": results,
+    };
+}
+
+// Flexo's I/O actions both call _selectRange:extendRange:selectedItem:.
+// For an unselected, non-skimming spine clip, a single explicit range is
+// equivalent. Leave FCP to resolve selected/connected clips and mixed ranges.
+static BOOL SpliceKit_trySetTimelineRange(id timeline, CMTime start, CMTime end) {
+    SEL selectSel = @selector(_selectRange:extendRange:selectedItem:);
+    SEL collectSel = @selector(_collectSelectionRangeForPlayback);
+    if (!CMTIME_IS_NUMERIC(start) || !CMTIME_IS_NUMERIC(end) || CMTimeCompare(start, end) > 0 ||
+        ![timeline respondsToSelector:selectSel] || ![timeline respondsToSelector:collectSel] ||
+        ![timeline respondsToSelector:@selector(rootItem)] || !SpliceKit_editTimelineIsPaused(timeline) ||
+        ![timeline respondsToSelector:@selector(isToolSkimming)] ||
+        ![timeline respondsToSelector:@selector(selectedItems)] ||
+        ![timeline respondsToSelector:@selector(selectedRangesOfMedia)] ||
+        ((BOOL (*)(id, SEL))objc_msgSend)(timeline, @selector(isToolSkimming))) return NO;
+
+    if ([((id (*)(id, SEL))objc_msgSend)(timeline, @selector(selectedItems)) count] > 0 ||
+        [((id (*)(id, SEL))objc_msgSend)(timeline, @selector(selectedRangesOfMedia)) count] > 0) return NO;
+    CMTime current = SpliceKit_readEditTime(timeline, @selector(playheadTime));
+    CMTime skim = SpliceKit_readEditTime(timeline, @selector(skimmingTime));
+    if (CMTIME_IS_NUMERIC(skim) && (!CMTIME_IS_NUMERIC(current) || CMTimeCompare(skim, current) != 0)) return NO;
+
+    id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
+    id root = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(rootItem));
+    CMTime frame = SpliceKit_readEditTime(sequence, @selector(frameDuration));
+    if (!CMTIME_IS_NUMERIC(frame) || frame.value <= 0) return NO;
+    CMTime alignedStart = CMTimeConvertScale(start, frame.timescale, kCMTimeRoundingMethod_Default);
+    CMTime alignedEnd = CMTimeConvertScale(end, frame.timescale, kCMTimeRoundingMethod_Default);
+    if (CMTimeCompare(alignedStart, start) != 0 || CMTimeCompare(alignedEnd, end) != 0 ||
+        alignedStart.value % frame.value != 0 || alignedEnd.value % frame.value != 0) return NO;
+
+    NSSet *first = SpliceKit_itemsAtTime(root, start, 0);
+    NSSet *last = SpliceKit_itemsAtTime(root, end, 0);
+    Class clipClass = objc_getClass("FFAnchoredClip");
+    id item = first.anyObject;
+    if (!clipClass || first.count != 1 || last.count != 1 || item != last.anyObject ||
+        ![item isKindOfClass:clipClass] || ![item respondsToSelector:@selector(container)] ||
+        ((id (*)(id, SEL))objc_msgSend)(item, @selector(container)) != root) return NO;
+
+    // An I/O out point on a frame boundary includes that frame.
+    CMTime exclusiveEnd = CMTimeAdd(end, frame);
+    CMTimeRange range = CMTimeRangeFromTimeToTime(start, exclusiveEnd);
+    ((void (*)(id, SEL, CMTimeRange, BOOL, id))objc_msgSend)(timeline, selectSel, range, NO, nil);
+    if (!SpliceKit_setEditPlayhead(timeline, end)) return NO;
+    return SpliceKit_spinUntil(0.05, ^BOOL{
+        CMTime playhead = SpliceKit_readEditTime(timeline, @selector(playheadTime));
+        if (!CMTIME_IS_NUMERIC(playhead) || CMTimeCompare(playhead, end) != 0) return NO;
+        CMTimeRange actual = ((CMTimeRange (*)(id, SEL))STRET_MSG)(timeline, collectSel);
+        return CMTimeRangeEqual(actual, range);
     });
-    return result ?: @{@"error": @"Failed to execute batch actions"};
 }
 
 static NSDictionary *SpliceKit_handleSetRange(NSDictionary *params) {
     NSNumber *startSec = params[@"startSeconds"];
     NSNumber *endSec = params[@"endSeconds"];
-    if (!startSec || !endSec) {
-        return @{@"error": @"startSeconds and endSeconds parameters required"};
+    if (![startSec respondsToSelector:@selector(doubleValue)] ||
+        ![endSec respondsToSelector:@selector(doubleValue)] ||
+        !isfinite(startSec.doubleValue) || !isfinite(endSec.doubleValue)) {
+        return @{@"error": @"Finite startSeconds and endSeconds parameters required"};
     }
 
     __block NSDictionary *result = nil;
@@ -6023,10 +6651,14 @@ static NSDictionary *SpliceKit_handleSetRange(NSDictionary *params) {
             SpliceKit_CMTime startTime = SpliceKit_buildCMTime(startVal, timeline);
             SpliceKit_CMTime endTime = SpliceKit_buildCMTime(endVal, timeline);
 
-            // Seek to start, mark in
-            BOOL inOk = SpliceKit_seekAndMark(timeline, startTime, @"setRangeStart:");
-            // Seek to end, mark out
-            BOOL outOk = SpliceKit_seekAndMark(timeline, endTime, @"setRangeEnd:");
+            CMTime start = {startTime.value, startTime.timescale, startTime.flags, startTime.epoch};
+            CMTime end = {endTime.value, endTime.timescale, endTime.flags, endTime.epoch};
+            BOOL inOk = SpliceKit_trySetTimelineRange(timeline, start, end);
+            BOOL outOk = inOk;
+            if (!inOk) {
+                inOk = SpliceKit_seekAndMark(timeline, startTime, @"setRangeStart:");
+                outOk = SpliceKit_seekAndMark(timeline, endTime, @"setRangeEnd:");
+            }
 
             result = @{
                 @"status": @"ok",
@@ -7220,8 +7852,7 @@ static NSDictionary *SpliceKit_handleCaptionsCleanup(NSDictionary *params) {
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
         @try {
-            id activeLibs = ((id (*)(id, SEL))objc_msgSend)(
-                objc_getClass("FFLibraryDocument"), NSSelectorFromString(@"copyActiveLibraries"));
+            id activeLibs = SpliceKit_activeLibraries();
             if (!activeLibs || [(NSArray *)activeLibs count] == 0) {
                 result = @{@"error": @"No active library"};
                 return;
@@ -7615,46 +8246,28 @@ NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
                 id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
                 if (!sequence) return;
 
-                // Get frame duration for marker length
-                SpliceKit_CMTime frameDur = {1, 30, 1, 0};
-                SEL fdSel = NSSelectorFromString(@"frameDuration");
-                if ([sequence respondsToSelector:fdSel]) {
-                    frameDur = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(sequence, fdSel);
-                }
-
-                // Get the primary object and find the target clip (longest one)
-                id primaryObj = ((id (*)(id, SEL))objc_msgSend)(sequence, NSSelectorFromString(@"primaryObject"));
-                if (!primaryObj) return;
-                id containedItems = ((id (*)(id, SEL))objc_msgSend)(primaryObj, @selector(containedItems));
-                if (![containedItems isKindOfClass:[NSArray class]]) return;
-
-                id targetClip = nil;
-                double bestDur = 0;
-                for (id item in (NSArray *)containedItems) {
-                    if ([item respondsToSelector:@selector(duration)]) {
-                        SpliceKit_CMTime d = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, @selector(duration));
-                        double dur = (d.timescale > 0) ? (double)d.value / d.timescale : 0;
-                        if (dur > bestDur) { bestDur = dur; targetClip = item; }
-                    }
-                }
-                if (!targetClip) return;
-
                 if ([action isEqualToString:@"markers"]) {
-                    // Add markers programmatically via actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:
-                    SEL addSel = NSSelectorFromString(@"actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:");
+                    id root = [timeline respondsToSelector:@selector(rootItem)]
+                        ? ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(rootItem)) : nil;
+                    if (!root) return;
+                    CMTime timelineStart = SpliceKit_markerTimelineStart(root);
+                    CMTime frameDur = SpliceKit_readEditTime(sequence, @selector(frameDuration));
+                    if (!CMTIME_IS_NUMERIC(frameDur) || frameDur.value <= 0) frameDur = CMTimeMake(1, 24);
+                    SEL addSel = @selector(actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:);
                     if (![sequence respondsToSelector:addSel]) {
                         SpliceKit_log(@"Scene detection: sequence does not respond to actionAddMarkerToAnchoredObject:");
                         return;
                     }
 
-                    typedef BOOL (*AddMarkerFn)(id, SEL, id, BOOL, BOOL, SpliceKit_CMTimeRange, NSError **);
+                    typedef BOOL (*AddMarkerFn)(id, SEL, id, BOOL, BOOL, CMTimeRange, NSError **);
                     AddMarkerFn addMarker = (AddMarkerFn)objc_msgSend;
 
                     for (NSDictionary *sc in sceneChanges) {
                         double t = [sc[@"time"] doubleValue];
-                        int32_t ts = 600;
-                        SpliceKit_CMTime markerTime = {(int64_t)round(t * ts), ts, 1, 0};
-                        SpliceKit_CMTimeRange range = {markerTime, frameDur};
+                        CMTime time = CMTimeAdd(timelineStart, CMTimeMakeWithSeconds(t, frameDur.timescale));
+                        id targetClip = nil;
+                        CMTimeRange range = SpliceKit_projectMarkerRange(root, time, frameDur, &targetClip);
+                        if (!CMTIMERANGE_IS_VALID(range)) continue;
                         NSError *err = nil;
                         BOOL ok = addMarker(sequence, addSel, targetClip, NO, NO, range, &err);
                         if (ok) applied++;
@@ -7706,21 +8319,32 @@ NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
 // through FCP's pasteboard + drag infrastructure.
 //
 
+static NSString *SpliceKit_normalizeEffectListFilter(NSString *lowercase) {
+    NSMutableString *normalized = [NSMutableString stringWithCapacity:lowercase.length];
+    for (NSUInteger i = 0; i < lowercase.length; i++) {
+        unichar c = [lowercase characterAtIndex:i];
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) [normalized appendFormat:@"%C", c];
+    }
+    return normalized;
+}
+
 // Generalized handler that lists effects filtered by type(s)
 NSDictionary *SpliceKit_handleEffectsListAvailable(NSDictionary *params) {
     NSString *filter = params[@"filter"];
     NSString *typeFilter = params[@"type"]; // "filter", "transition", "generator", "title", "audio", or nil for all
+    if (filter && ![filter isKindOfClass:[NSString class]]) return @{@"error": @"filter must be a string"};
+    if (typeFilter && ![typeFilter isKindOfClass:[NSString class]]) return @{@"error": @"type must be a string"};
+    NSString *lowerFilter = filter.lowercaseString;
+    NSString *normalizedFilter = lowerFilter.length > 0 ? SpliceKit_normalizeEffectListFilter(lowerFilter) : nil;
 
-    // Map friendly type names to internal type strings
-    NSDictionary *typeMap = @{
+    // Map friendly type names to internal type strings only for a typed query.
+    NSString *internalType = typeFilter ? @{
         @"filter":     @"effect.video.filter",
         @"transition": @"effect.video.transition",
         @"generator":  @"effect.video.generator",
         @"title":      @"effect.video.title",
         @"audio":      @"effect.audio.effect",
-    };
-
-    NSString *internalType = typeFilter ? typeMap[[typeFilter lowercaseString]] : nil;
+    }[typeFilter.lowercaseString] : nil;
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
@@ -7755,35 +8379,21 @@ NSDictionary *SpliceKit_handleEffectsListAvailable(NSDictionary *params) {
                     NSString *displayName = [name isKindOfClass:[NSString class]] ? (NSString *)name : @"Unknown";
                     NSString *catName = [category isKindOfClass:[NSString class]] ? (NSString *)category : @"";
 
-                    // Derive friendly type name
+                    if (lowerFilter.length > 0) {
+                        NSString *lowerName = displayName.lowercaseString;
+                        if (![lowerName containsString:lowerFilter]) {
+                            NSString *lowerCategory = catName.lowercaseString;
+                            if (![lowerCategory containsString:lowerFilter] &&
+                                ![SpliceKit_normalizeEffectListFilter(lowerName) containsString:normalizedFilter] &&
+                                ![SpliceKit_normalizeEffectListFilter(lowerCategory) containsString:normalizedFilter]) continue;
+                        }
+                    }
+
                     NSString *friendlyType = @"filter";
                     if ([typeStr isEqualToString:@"effect.video.generator"]) friendlyType = @"generator";
                     else if ([typeStr isEqualToString:@"effect.video.title"]) friendlyType = @"title";
                     else if ([typeStr isEqualToString:@"effect.audio.effect"]) friendlyType = @"audio";
                     else if ([typeStr isEqualToString:@"effect.video.transition"]) friendlyType = @"transition";
-
-                    // Apply name filter (with normalization for underscores, &, etc.)
-                    if (filter.length > 0) {
-                        NSString *lowerFilter = [filter lowercaseString];
-                        BOOL matches = [[displayName lowercaseString] containsString:lowerFilter] ||
-                                       [[catName lowercaseString] containsString:lowerFilter];
-                        if (!matches) {
-                            // Normalize: strip non-alphanumeric for fuzzy match
-                            NSString *(^norm)(NSString *) = ^NSString *(NSString *s) {
-                                NSMutableString *out = [NSMutableString stringWithCapacity:s.length];
-                                NSString *lower = [s lowercaseString];
-                                for (NSUInteger i = 0; i < lower.length; i++) {
-                                    unichar c = [lower characterAtIndex:i];
-                                    if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
-                                        [out appendFormat:@"%C", c];
-                                }
-                                return out;
-                            };
-                            matches = [norm(displayName) containsString:norm(filter)] ||
-                                      [norm(catName) containsString:norm(filter)];
-                        }
-                        if (!matches) continue;
-                    }
 
                     [effects addObject:@{
                         @"name": displayName,
@@ -7794,15 +8404,14 @@ NSDictionary *SpliceKit_handleEffectsListAvailable(NSDictionary *params) {
                 }
             }
 
-            [effects sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-                return [a[@"name"] compare:b[@"name"]];
-            }];
-
             result = @{@"effects": effects, @"count": @(effects.count)};
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
         }
     });
+    [result[@"effects"] sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"name"] compare:b[@"name"]];
+    }];
     return result ?: @{@"error": @"Failed to list effects"};
 }
 
@@ -8175,9 +8784,8 @@ NSDictionary *SpliceKit_handleTitleInsert(NSDictionary *params) {
                 return;
             }
 
-            // Create pasteboard and write effect ID
-            id pb = ((id (*)(id, SEL))objc_msgSend)((id)ffPasteboard, @selector(alloc));
-            pb = ((id (*)(id, SEL, id))objc_msgSend)(pb,
+            // initWithName: consumes the allocated pasteboard and returns at +1.
+            id pb = ((SpliceKitInitSend1)objc_msgSend)([ffPasteboard alloc],
                 NSSelectorFromString(@"initWithName:"),
                 @"com.apple.nle.custompasteboard");
 
@@ -11150,48 +11758,6 @@ void SpliceKit_installTransitionFreezeExtendSwizzle(void) {
             (IMP)SpliceKit_swizzled_operationAddTransitionsAskedRetry);
         SpliceKit_log(@"[FreezeExtend] Swizzled operationAddTransitionsToObjectsOnSpineObject...askedRetry...");
     }
-
-    // Temporarily log all trim operations to understand what FCP does when
-    // the user manually drags a clip edge after applying a hold frame.
-    // operationTrimEdit:endEdits:edgeType:byDelta:trimCommand:trimFlags:temporalResolutionMode:animationHint:error:
-    SEL trimSel = NSSelectorFromString(
-        @"operationTrimEdit:endEdits:edgeType:byDelta:trimCommand:trimFlags:temporalResolutionMode:animationHint:error:");
-    Method trimMethod = class_getInstanceMethod(seqClass, trimSel);
-    if (trimMethod) {
-        static IMP sOrigTrimEdit = NULL;
-        sOrigTrimEdit = method_getImplementation(trimMethod);
-        IMP newImp = imp_implementationWithBlock(^BOOL(id self, id startEdits, id endEdits,
-            int edgeType, SpliceKit_CMTime delta, int trimCommand, int trimFlags,
-            int temporalResMode, id animHint, id *error) {
-            double deltaSeconds = (delta.timescale > 0) ? (double)delta.value / (double)delta.timescale : 0;
-            SpliceKit_log(@"[TrimLog] operationTrimEdit edgeType=%d delta=%.4fs trimCommand=%d trimFlags=%d temporalRes=%d startEdits=%@ endEdits=%@",
-                edgeType, deltaSeconds, trimCommand, trimFlags, temporalResMode,
-                startEdits ? [startEdits description] : @"nil",
-                endEdits ? [endEdits description] : @"nil");
-            return ((BOOL (*)(id, SEL, id, id, int, SpliceKit_CMTime, int, int, int, id, id *))
-                sOrigTrimEdit)(self, trimSel, startEdits, endEdits, edgeType, delta,
-                    trimCommand, trimFlags, temporalResMode, animHint, error);
-        });
-        method_setImplementation(trimMethod, newImp);
-        SpliceKit_log(@"[FreezeExtend] Swizzled operationTrimEdit for logging");
-    }
-
-    // Also log setClippedRange: calls
-    SEL setCRSel = NSSelectorFromString(@"setClippedRange:");
-    Method setCRMethod = class_getInstanceMethod(objc_getClass("FFAnchoredObject"), setCRSel);
-    if (setCRMethod) {
-        static IMP sOrigSetCR = NULL;
-        sOrigSetCR = method_getImplementation(setCRMethod);
-        IMP newImp = imp_implementationWithBlock(^void(id self, SpliceKit_CMTimeRange range) {
-            double start = (range.start.timescale > 0) ? (double)range.start.value / (double)range.start.timescale : 0;
-            double dur = (range.duration.timescale > 0) ? (double)range.duration.value / (double)range.duration.timescale : 0;
-            SpliceKit_log(@"[TrimLog] setClippedRange: start=%.4f dur=%.4f on %@ %p",
-                start, dur, NSStringFromClass([self class]), self);
-            ((void (*)(id, SEL, SpliceKit_CMTimeRange))sOrigSetCR)(self, setCRSel, range);
-        });
-        method_setImplementation(setCRMethod, newImp);
-        SpliceKit_log(@"[FreezeExtend] Swizzled setClippedRange: for logging");
-    }
 }
 
 #pragma mark - Effect Drag as Adjustment Clip
@@ -11776,8 +12342,7 @@ BOOL SpliceKit_convertFCPXMLToNativeClipboard(void) {
 
     // --- Already have native data? Nothing to do. ---
     if (ffpbClass) {
-        id ffpb = ((id (*)(id, SEL, id))objc_msgSend)(
-            ((id (*)(id, SEL))objc_msgSend)((id)ffpbClass, @selector(alloc)),
+        id ffpb = ((SpliceKitInitSend1)objc_msgSend)([ffpbClass alloc],
             NSSelectorFromString(@"initWithName:"), NSPasteboardNameGeneral);
         if (((BOOL (*)(id, SEL, BOOL))objc_msgSend)(ffpb, NSSelectorFromString(@"hasEdits:"), NO))
             return YES; // native data already present
@@ -11801,8 +12366,7 @@ BOOL SpliceKit_convertFCPXMLToNativeClipboard(void) {
     if (sFCPXMLNativeCache) {
         // Get current library UUID for cache key
         NSString *libUUID = @"";
-        id activeLibs = ((id (*)(id, SEL))objc_msgSend)(
-            objc_getClass("FFLibraryDocument"), NSSelectorFromString(@"copyActiveLibraries"));
+        id activeLibs = SpliceKit_activeLibraries();
         if (activeLibs && [(NSArray *)activeLibs count] > 0) {
             id lib = [(NSArray *)activeLibs objectAtIndex:0];
             SEL pidSel = NSSelectorFromString(@"persistentID");
@@ -11889,8 +12453,7 @@ BOOL SpliceKit_convertFCPXMLToNativeClipboard(void) {
         for (int attempt = 0; attempt < 30 && !tempSeq; attempt++) {
             [[NSRunLoop currentRunLoop] runUntilDate:
                 [NSDate dateWithTimeIntervalSinceNow:0.2]];
-            id libs = ((id (*)(id, SEL))objc_msgSend)(
-                objc_getClass("FFLibraryDocument"), NSSelectorFromString(@"copyActiveLibraries"));
+            id libs = SpliceKit_activeLibraries();
             if (!libs || ![(NSArray *)libs count]) continue;
             id lib = [(NSArray *)libs objectAtIndex:0];
             id seqs = ((id (*)(id, SEL))objc_msgSend)(lib,
@@ -12024,8 +12587,7 @@ static void SpliceKit_handleFCPXMLPaste(id self, SEL _cmd, id sender, IMP origin
     // Check if FCPXML needs conversion
     Class ffpbClass = objc_getClass("FFPasteboard");
     if (ffpbClass) {
-        id ffpb = ((id (*)(id, SEL, id))objc_msgSend)(
-            ((id (*)(id, SEL))objc_msgSend)((id)ffpbClass, @selector(alloc)),
+        id ffpb = ((SpliceKitInitSend1)objc_msgSend)([ffpbClass alloc],
             NSSelectorFromString(@"initWithName:"), NSPasteboardNameGeneral);
         if (!((BOOL (*)(id, SEL, BOOL))objc_msgSend)(ffpb, NSSelectorFromString(@"hasEdits:"), NO)) {
             // No native data — try FCPXML conversion
@@ -12826,6 +13388,8 @@ void SpliceKit_installDefaultSpatialConformType(void) {
 
 NSDictionary *SpliceKit_handleTransitionsList(NSDictionary *params) {
     NSString *filter = params[@"filter"];
+    if (filter && ![filter isKindOfClass:[NSString class]]) return @{@"error": @"filter must be a string"};
+    NSString *lowerFilter = filter.lowercaseString;
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
@@ -12856,13 +13420,8 @@ NSDictionary *SpliceKit_handleTransitionsList(NSDictionary *params) {
                     NSString *displayName = [name isKindOfClass:[NSString class]] ? (NSString *)name : @"Unknown";
                     NSString *catName = [category isKindOfClass:[NSString class]] ? (NSString *)category : @"";
 
-                    // Apply name filter if provided
-                    if (filter.length > 0) {
-                        NSString *lowerFilter = [filter lowercaseString];
-                        BOOL matches = [[displayName lowercaseString] containsString:lowerFilter] ||
-                                       [[catName lowercaseString] containsString:lowerFilter];
-                        if (!matches) continue;
-                    }
+                    if (lowerFilter.length > 0 && ![displayName.lowercaseString containsString:lowerFilter] &&
+                        ![catName.lowercaseString containsString:lowerFilter]) continue;
 
                     [transitions addObject:@{
                         @"name": displayName,
@@ -12871,11 +13430,6 @@ NSDictionary *SpliceKit_handleTransitionsList(NSDictionary *params) {
                     }];
                 }
             }
-
-            // Sort by name
-            [transitions sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-                return [a[@"name"] compare:b[@"name"]];
-            }];
 
             // Get the current default
             id defaultID = ((id (*)(id, SEL))objc_msgSend)((id)ffEffect,
@@ -12898,6 +13452,9 @@ NSDictionary *SpliceKit_handleTransitionsList(NSDictionary *params) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
         }
     });
+    [result[@"transitions"] sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"name"] compare:b[@"name"]];
+    }];
     return result ?: @{@"error": @"Failed to list transitions"};
 }
 
@@ -13344,14 +13901,23 @@ static NSDictionary *SpliceKit_handleCommandAIAppleAgentic(NSDictionary *params)
 
 // List clips available in the event browser
 static NSDictionary *SpliceKit_handleBrowserListClips(NSDictionary *params) {
-    NSString *eventFilter = [params[@"event"] isKindOfClass:[NSString class]] ? params[@"event"] : nil;
+    SpliceKit_QueryPage page;
+    NSString *error = SpliceKit_parseQueryPage(params,
+        QueryIndex | QueryEvent | QueryClass | QueryName | QueryDuration | QueryHandle, NO, NSUIntegerMax, &page);
+    if (error) return @{@"error": error};
+
+    NSString *nameFilter = params[@"name"];
+    if (nameFilter && ![nameFilter isKindOfClass:[NSString class]]) return @{@"error": @"name must be a string"};
+    nameFilter = nameFilter.lowercaseString;
+    NSString *eventFilter = [params[@"event"] isKindOfClass:[NSString class]] ? [params[@"event"] lowercaseString] : nil;
+    BOOL needsClipName = nameFilter.length > 0 || (page.fields & QueryName);
+    BOOL needsEventName = eventFilter.length > 0 || (page.fields & QueryEvent);
     __block NSDictionary *result = nil;
 
     SpliceKit_executeOnMainThread(^{
         @try {
             // Get active library -> events -> clips
-            id libs = ((id (*)(id, SEL))objc_msgSend)(
-                objc_getClass("FFLibraryDocument"), @selector(copyActiveLibraries));
+            id libs = SpliceKit_activeLibraries();
             if (![libs isKindOfClass:[NSArray class]] || [(NSArray *)libs count] == 0) {
                 result = @{@"error": @"No active library"};
                 return;
@@ -13372,76 +13938,81 @@ static NSDictionary *SpliceKit_handleBrowserListClips(NSDictionary *params) {
             }
 
             NSMutableArray *allClips = [NSMutableArray array];
-            NSInteger clipIndex = 0;
-
+            NSUInteger clipIndex = 0;
+            NSUInteger skip = page.offset;
             for (id event in (NSArray *)events) {
-                NSString *eventName = @"";
-                if ([event respondsToSelector:@selector(displayName)])
-                    eventName = ((id (*)(id, SEL))objc_msgSend)(event, @selector(displayName)) ?: @"";
-                if (eventFilter.length > 0 &&
-                    ![[eventName lowercaseString] containsString:[eventFilter lowercaseString]]) {
-                    continue;
-                }
-
-                // Events are FFFolder objects. Get their child items which are event clips.
-                // Try multiple approaches: childItems, items, ownedClips, containedItems
-                id clips = nil;
-                SEL childItemsSel = NSSelectorFromString(@"childItems");
-                SEL ownedClipsSel = NSSelectorFromString(@"ownedClips");
-                SEL itemsSel = NSSelectorFromString(@"items");
-
-                // Try displayOwnedClips first (browser-visible clips), then ownedClips
-                SEL displayClipsSel = NSSelectorFromString(@"displayOwnedClips");
-                if ([event respondsToSelector:displayClipsSel]) {
-                    clips = ((id (*)(id, SEL))objc_msgSend)(event, displayClipsSel);
-                } else if ([event respondsToSelector:ownedClipsSel]) {
-                    clips = ((id (*)(id, SEL))objc_msgSend)(event, ownedClipsSel);
-                } else if ([event respondsToSelector:childItemsSel]) {
-                    clips = ((id (*)(id, SEL))objc_msgSend)(event, childItemsSel);
-                } else if ([event respondsToSelector:itemsSel]) {
-                    clips = ((id (*)(id, SEL))objc_msgSend)(event, itemsSel);
-                }
-
-                // Convert NSSet to NSArray if needed
-                if (clips && [clips isKindOfClass:[NSSet class]]) {
-                    clips = [(NSSet *)clips allObjects];
-                }
-
-                NSUInteger clipCount = [clips isKindOfClass:[NSArray class]] ? [(NSArray *)clips count] : 0;
-                SpliceKit_log(@"[Browser] Event '%@' class=%@ clips=%@ count=%lu",
-                    eventName, NSStringFromClass([event class]),
-                    clips ? NSStringFromClass([clips class]) : @"nil",
-                    (unsigned long)clipCount);
-
-                if (![clips isKindOfClass:[NSArray class]]) continue;
-
-                for (id clip in (NSArray *)clips) {
-                    NSMutableDictionary *info = [NSMutableDictionary dictionary];
-                    info[@"index"] = @(clipIndex++);
-                    info[@"event"] = eventName;
-                    info[@"class"] = NSStringFromClass([clip class]);
-
-                    if ([clip respondsToSelector:@selector(displayName)]) {
-                        id name = ((id (*)(id, SEL))objc_msgSend)(clip, @selector(displayName));
-                        info[@"name"] = name ?: @"";
+                @autoreleasepool {
+                    NSString *eventName = @"";
+                    if (needsEventName && [event respondsToSelector:@selector(displayName)]) {
+                        eventName = ((id (*)(id, SEL))objc_msgSend)(event, @selector(displayName)) ?: @"";
                     }
-                    if ([clip respondsToSelector:@selector(duration)]) {
-                        SpliceKit_CMTime d = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(clip, @selector(duration));
-                        info[@"duration"] = SpliceKit_serializeCMTime(d);
-                    } else if ([clip respondsToSelector:NSSelectorFromString(@"clippedRange")]) {
-                        SpliceKit_CMTimeRange r = ((SpliceKit_CMTimeRange (*)(id, SEL))STRET_MSG)(
-                            clip, NSSelectorFromString(@"clippedRange"));
-                        info[@"duration"] = SpliceKit_serializeCMTime(r.duration);
-                    } else if ([clip respondsToSelector:NSSelectorFromString(@"unclippedRange")]) {
-                        SpliceKit_CMTimeRange r = ((SpliceKit_CMTimeRange (*)(id, SEL))STRET_MSG)(
-                            clip, NSSelectorFromString(@"unclippedRange"));
-                        info[@"duration"] = SpliceKit_serializeCMTime(r.duration);
+                    if (eventFilter.length > 0 && ![[eventName lowercaseString] containsString:eventFilter]) continue;
+
+                    // Keep the browser-visible set: Flexo excludes hidden owned clips here.
+                    id clips = nil;
+                    if ([event respondsToSelector:@selector(displayOwnedClips)]) {
+                        clips = ((id (*)(id, SEL))objc_msgSend)(event, @selector(displayOwnedClips));
+                    } else if ([event respondsToSelector:@selector(ownedClips)]) {
+                        clips = ((id (*)(id, SEL))objc_msgSend)(event, @selector(ownedClips));
+                    } else if ([event respondsToSelector:@selector(childItems)]) {
+                        clips = ((id (*)(id, SEL))objc_msgSend)(event, @selector(childItems));
+                    } else if ([event respondsToSelector:@selector(items)]) {
+                        clips = ((id (*)(id, SEL))objc_msgSend)(event, @selector(items));
                     }
 
-                    NSString *handle = SpliceKit_storeHandle(clip);
-                    info[@"handle"] = handle;
-                    [allClips addObject:info];
+                    BOOL isSet = [clips isKindOfClass:[NSSet class]];
+                    if (!isSet && ![clips isKindOfClass:[NSArray class]]) continue;
+                    NSUInteger clipCount = [clips count];
+                    if (nameFilter.length == 0 && skip >= clipCount) {
+                        skip -= clipCount;
+                        clipIndex += clipCount;
+                        continue;
+                    }
+                    // Preserve the ordering used by the unpaginated handler.
+                    NSArray *clipArray = isSet ? [(NSSet *)clips allObjects] : clips;
+                    NSUInteger first = 0;
+                    if (nameFilter.length == 0) {
+                        first = skip;
+                        clipIndex += skip;
+                        skip = 0;
+                    }
+                    for (NSUInteger i = first; i < clipCount && allClips.count < page.limit; i++) {
+                        @autoreleasepool {
+                            id clip = clipArray[i];
+                            NSUInteger index = clipIndex++;
+                            id name = nil;
+                            if (needsClipName && [clip respondsToSelector:@selector(displayName)]) {
+                                name = ((id (*)(id, SEL))objc_msgSend)(clip, @selector(displayName)) ?: @"";
+                            }
+                            if (nameFilter.length > 0 && (![name isKindOfClass:[NSString class]] ||
+                                ![[name lowercaseString] containsString:nameFilter])) continue;
+                            if (skip > 0) { skip--; continue; }
+
+                            NSMutableDictionary *info = [NSMutableDictionary dictionary];
+                            if (page.fields & QueryIndex) info[@"index"] = @(index);
+                            if (page.fields & QueryEvent) info[@"event"] = eventName;
+                            if (page.fields & QueryClass) info[@"class"] = NSStringFromClass([clip class]);
+                            if ((page.fields & QueryName) && name) info[@"name"] = name;
+                            if (page.fields & QueryDuration) {
+                                if ([clip respondsToSelector:@selector(duration)]) {
+                                    SpliceKit_CMTime d = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(clip, @selector(duration));
+                                    info[@"duration"] = SpliceKit_serializeCMTime(d);
+                                } else {
+                                    SEL rangeSel = @selector(clippedRange);
+                                    if (![clip respondsToSelector:rangeSel]) rangeSel = @selector(unclippedRange);
+                                    if ([clip respondsToSelector:rangeSel]) {
+                                        SpliceKit_CMTimeRange r =
+                                            ((SpliceKit_CMTimeRange (*)(id, SEL))STRET_MSG)(clip, rangeSel);
+                                        info[@"duration"] = SpliceKit_serializeCMTime(r.duration);
+                                    }
+                                }
+                            }
+                            if (page.fields & QueryHandle) info[@"handle"] = SpliceKit_storeHandle(clip);
+                            [allClips addObject:info];
+                        }
+                    }
                 }
+                if (allClips.count == page.limit) break;
             }
 
             result = @{@"clips": allClips, @"count": @(allClips.count)};
@@ -13746,41 +14317,29 @@ static NSDictionary *SpliceKit_browserAppendExplicitClipToTimelineEnd(id timelin
     NSDictionary *seekImmediate = SpliceKit_browserPlacementSnapshot(timelineModule, clip);
     debugInfo[@"seekImmediate"] = seekImmediate;
 
-    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
-    NSDictionary *seekNextRunloop = SpliceKit_browserPlacementSnapshot(timelineModule, clip);
-    debugInfo[@"seekNextRunloop"] = seekNextRunloop;
+    __block double currentSequenceSeconds = 0.0;
+    __block double playheadSeconds = 0.0;
+    __block double committedSeconds = 0.0;
+    __block NSInteger seekVerificationPollCount = 0;
+    SEL committedSel = @selector(committedPlayheadTime);
 
-    NSDictionary *seekDeferred = nil;
-    double currentSequenceSeconds = 0.0;
-    double playheadSeconds = 0.0;
-    double committedSeconds = 0.0;
-    BOOL currentMatches = NO;
-    BOOL playheadMatches = NO;
-    BOOL committedMatches = NO;
-    NSInteger seekVerificationPollCount = 0;
-
-    NSDate *seekDeadline = [NSDate dateWithTimeIntervalSinceNow:0.75];
-    do {
-        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    BOOL seekVerified = SpliceKit_spinUntil(0.75, ^BOOL{
         seekVerificationPollCount++;
-        seekDeferred = SpliceKit_browserPlacementSnapshot(timelineModule, clip);
-        debugInfo[@"seekDeferred"] = seekDeferred;
+        currentSequenceSeconds = CMTimeGetSeconds(SpliceKit_readEditTime(timelineModule, @selector(currentSequenceTime)));
+        playheadSeconds = CMTimeGetSeconds(SpliceKit_readEditTime(timelineModule, @selector(playheadTime)));
+        committedSeconds = CMTimeGetSeconds(SpliceKit_readEditTime(timelineModule, committedSel));
+        return fabs(currentSequenceSeconds - targetSeconds) <= tolerance &&
+            fabs(playheadSeconds - targetSeconds) <= tolerance &&
+            (![timelineModule respondsToSelector:committedSel] || fabs(committedSeconds - targetSeconds) <= tolerance);
+    });
 
-        currentSequenceSeconds = [seekDeferred[@"currentSequenceTime"][@"seconds"] doubleValue];
-        playheadSeconds = [seekDeferred[@"playheadTime"][@"seconds"] doubleValue];
-        committedSeconds = [seekDeferred[@"committedPlayheadTime"][@"seconds"] doubleValue];
-
-        currentMatches = fabs(currentSequenceSeconds - targetSeconds) <= tolerance;
-        playheadMatches = fabs(playheadSeconds - targetSeconds) <= tolerance;
-        committedMatches = (seekDeferred[@"committedPlayheadTime"] == nil) ||
-            fabs(committedSeconds - targetSeconds) <= tolerance;
-    } while (!(currentMatches && playheadMatches && committedMatches) &&
-             [seekDeadline timeIntervalSinceNow] > 0.0);
-
+    NSDictionary *seekSettled = SpliceKit_browserPlacementSnapshot(timelineModule, clip);
+    debugInfo[@"seekNextRunloop"] = seekSettled;
+    debugInfo[@"seekDeferred"] = seekSettled;
     debugInfo[@"seekVerificationPollCount"] = @(seekVerificationPollCount);
-    debugInfo[@"seekVerified"] = @(currentMatches && playheadMatches && committedMatches);
+    debugInfo[@"seekVerified"] = @(seekVerified);
 
-    if (!(currentMatches && playheadMatches && committedMatches)) {
+    if (!seekVerified) {
         NSString *reason = [NSString stringWithFormat:
             @"Append verification failed before paste. target=%.6f current=%.6f playhead=%.6f committed=%.6f",
             targetSeconds, currentSequenceSeconds, playheadSeconds, committedSeconds];
@@ -13795,28 +14354,22 @@ static NSDictionary *SpliceKit_browserAppendExplicitClipToTimelineEnd(id timelin
     }
 
     ((void (*)(id, SEL, id))objc_msgSend)(timelineModule, pasteSel, nil);
-    NSDictionary *after = nil;
-    NSDictionary *match = nil;
-    double afterTailSeconds = targetSeconds;
-    BOOL tailAdvanced = NO;
-    NSInteger verificationPollCount = 0;
+    __block NSDictionary *match = nil;
+    __block double afterTailSeconds = targetSeconds;
+    __block NSInteger verificationPollCount = 0;
 
-    NSDate *verificationDeadline = [NSDate dateWithTimeIntervalSinceNow:0.75];
-    do {
-        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    SpliceKit_spinUntil(0.75, ^BOOL{
         verificationPollCount++;
-
-        after = SpliceKit_browserPlacementSnapshot(timelineModule, clip);
-        NSDictionary *afterContainerEnd = after[@"containerEndTime"];
-        NSDictionary *afterDuration = after[@"sequenceDuration"];
-        afterTailSeconds = [afterContainerEnd[@"seconds"] doubleValue];
-        if (afterTailSeconds <= 0.0) afterTailSeconds = [afterDuration[@"seconds"] doubleValue];
-        tailAdvanced = afterTailSeconds > (targetSeconds + (frameSeconds * 0.5));
-
         id sequence = SpliceKit_browserSequenceForTimeline(timelineModule);
         id container = SpliceKit_browserPrimaryContainerForSequence(sequence);
+        afterTailSeconds = CMTimeGetSeconds(SpliceKit_readEditTime(container, @selector(endTimeOfLastContainedItem)));
+        if (!(afterTailSeconds > 0.0)) {
+            afterTailSeconds = CMTimeGetSeconds(SpliceKit_readEditTime(sequence, @selector(duration)));
+            if (!isfinite(afterTailSeconds)) afterTailSeconds = 0.0;
+        }
+        if (!(afterTailSeconds > targetSeconds + frameSeconds * 0.5)) return NO;
+
         NSArray *items = SpliceKit_browserContainedItems(sequence, container);
-        match = nil;
 
         for (id item in items) {
             NSString *itemName = SpliceKit_browserClipName(item);
@@ -13829,10 +14382,10 @@ static NSDictionary *SpliceKit_browserAppendExplicitClipToTimelineEnd(id timelin
                 break;
             }
         }
-    } while ((match == nil || !tailAdvanced) &&
-             [verificationDeadline timeIntervalSinceNow] > 0.0);
+        return match != nil;
+    });
 
-    debugInfo[@"after"] = after;
+    debugInfo[@"after"] = SpliceKit_browserPlacementSnapshot(timelineModule, clip);
     if (match) debugInfo[@"matchedInsertedItem"] = match;
 
     double beforeTailSeconds = [containerEndInfo[@"seconds"] doubleValue];
@@ -13931,8 +14484,7 @@ static NSDictionary *SpliceKit_handleBrowserPlaceClip(NSDictionary *params,
 
             if (!clip && (indexNum || name)) {
                 // Get all clips and find by index or name
-                id libs = ((id (*)(id, SEL))objc_msgSend)(
-                    objc_getClass("FFLibraryDocument"), @selector(copyActiveLibraries));
+                id libs = SpliceKit_activeLibraries();
                 if ([libs isKindOfClass:[NSArray class]] && [(NSArray *)libs count] > 0) {
                     id library = [(NSArray *)libs firstObject];
                     SEL eventsSel = NSSelectorFromString(@"events");
@@ -13973,7 +14525,17 @@ static NSDictionary *SpliceKit_handleBrowserPlaceClip(NSDictionary *params,
             id timelineModule = SpliceKit_getActiveTimelineModule();
             if (timelineModule) {
                 SpliceKit_sendTimelineSimpleAction(timelineModule, @"deselectAll:");
-                [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+                SEL rangesSel = @selector(selectedRangesOfMedia);
+                if ([timelineModule respondsToSelector:@selector(selectedItems)] &&
+                    [timelineModule respondsToSelector:rangesSel]) {
+                    SpliceKit_spinUntil(0.05, ^BOOL{
+                        id items = ((id (*)(id, SEL))objc_msgSend)(timelineModule, @selector(selectedItems));
+                        id ranges = ((id (*)(id, SEL))objc_msgSend)(timelineModule, rangesSel);
+                        return [items count] == 0 && [ranges count] == 0;
+                    });
+                } else {
+                    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+                }
             }
 
             id app = ((id (*)(id, SEL))objc_msgSend)(
@@ -14048,8 +14610,6 @@ static NSDictionary *SpliceKit_handleBrowserPlaceClip(NSDictionary *params,
                 return;
             }
 
-            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-
             NSString *clipName = @"";
             if ([clip respondsToSelector:@selector(displayName)])
                 clipName = ((id (*)(id, SEL))objc_msgSend)(clip, @selector(displayName)) ?: @"";
@@ -14085,8 +14645,7 @@ static NSDictionary *SpliceKit_handleBrowserInsertClip(NSDictionary *params) {
 // picks the first event of the first library. Returns nil if nothing matches.
 // Optional library name filters the library too.
 static id SpliceKit_resolveMediaImportEvent(NSString *libraryName, NSString *eventName) {
-    id libs = ((id (*)(id, SEL))objc_msgSend)(
-        objc_getClass("FFLibraryDocument"), @selector(copyActiveLibraries));
+    id libs = SpliceKit_activeLibraries();
     if (![libs isKindOfClass:[NSArray class]] || [(NSArray *)libs count] == 0) {
         return nil;
     }
@@ -15867,8 +16426,7 @@ static NSString *SpliceKit_readClipRole(id clip) {
         id roleUID = ((id (*)(id, SEL))objc_msgSend)(clip, ariSel);
         if (!roleUID || ![roleUID isKindOfClass:[NSString class]]) return nil;
 
-        id libs = ((id (*)(Class, SEL))objc_msgSend)(
-            objc_getClass("FFLibraryDocument"), NSSelectorFromString(@"copyActiveLibraries"));
+        id libs = SpliceKit_activeLibraries();
         if (!libs || ![libs isKindOfClass:[NSArray class]] || [(NSArray *)libs count] == 0) return nil;
 
         for (id library in (NSArray *)libs) {
@@ -17869,7 +18427,7 @@ NSDictionary *SpliceKit_handleMixerGetState(NSDictionary *params) {
             NSMutableDictionary *debugPayload = [@{
                 @"buildStamp": [NSString stringWithFormat:@"%s %s", __DATE__, __TIME__],
                 @"maxFaders": @(maxFaders),
-                @"handleCount": @(sHandleMap.count),
+                @"handleCount": @(SpliceKit_handleCount()),
                 @"resolvedClipCount": @(allClips.count),
                 @"resolvedClipPreview": resolvedClipPreview,
                 @"toolSkimming": @(toolSkimming),
@@ -19078,10 +19636,38 @@ static NSDictionary *SpliceKit_handleLibraryCreate(NSDictionary *params) {
 
 #pragma mark - Open Project by Name
 
+static NSString *SpliceKit_projectDisplayName(id object) {
+    return [object respondsToSelector:@selector(displayName)]
+        ? ((id (*)(id, SEL))objc_msgSend)(object, @selector(displayName)) ?: @"" : @"";
+}
+
+static NSString *SpliceKit_projectEventName(id sequence) {
+    id event = [sequence respondsToSelector:@selector(event)]
+        ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(event)) : nil;
+    return SpliceKit_projectDisplayName(event);
+}
+
+static NSString *SpliceKit_projectRecordEventName(id record) {
+    Class eventClass = objc_getClass("FFEventRecord");
+    for (id item = record; eventClass && [item respondsToSelector:@selector(parentItem)]; ) {
+        item = ((id (*)(id, SEL))objc_msgSend)(item, @selector(parentItem));
+        if ([item isKindOfClass:eventClass]) return SpliceKit_projectDisplayName(item);
+    }
+    return @"";
+}
+
+static BOOL SpliceKit_projectIsInTrash(id object) {
+    return [object respondsToSelector:@selector(isInTrash)] &&
+        ((BOOL (*)(id, SEL))objc_msgSend)(object, @selector(isInTrash));
+}
+
 NSDictionary *SpliceKit_handleProjectOpen(NSDictionary *params) {
     NSString *nameFilter = params[@"name"];
     NSString *eventFilter = params[@"event"];
-    if (!nameFilter) return @{@"error": @"name parameter required"};
+    if (![nameFilter isKindOfClass:[NSString class]] || nameFilter.length == 0) {
+        return @{@"error": @"name parameter required"};
+    }
+    if (eventFilter && ![eventFilter isKindOfClass:[NSString class]]) return @{@"error": @"event must be a string"};
 
     __block NSDictionary *result = nil;
 
@@ -19100,91 +19686,116 @@ NSDictionary *SpliceKit_handleProjectOpen(NSDictionary *params) {
                 return;
             }
 
-            id libs = ((id (*)(id, SEL))objc_msgSend)((id)libDocClass, copyLibsSel);
+            id libs = SpliceKit_activeLibraries();
             if (!libs || ![libs isKindOfClass:[NSArray class]] || [(NSArray *)libs count] == 0) {
                 result = @{@"error": @"No active libraries found"};
                 return;
             }
 
-            // Step 2: Search across all libraries for matching sequence
             id foundSequence = nil;
             NSString *foundName = nil;
             NSString *foundEvent = nil;
             NSString *foundLibrary = nil;
-            NSMutableArray *allSequences = [NSMutableArray array];
+            NSInteger bestRank = 0;
+            BOOL filterEvent = eventFilter.length > 0;
 
+            // Flexo's allSequenceRecords walks library metadata without loading
+            // project data. Resolve only an exact, non-trash match from that index.
             for (id lib in (NSArray *)libs) {
-                NSString *libName = @"";
-                if ([lib respondsToSelector:@selector(displayName)]) {
-                    libName = ((id (*)(id, SEL))objc_msgSend)(lib, @selector(displayName)) ?: @"";
+                if (![lib respondsToSelector:@selector(allSequenceRecords)]) continue;
+                NSArray *records = ((id (*)(id, SEL))objc_msgSend)(lib, @selector(allSequenceRecords));
+                for (id record in records) {
+                    if (![SpliceKit_projectDisplayName(record) isEqualToString:nameFilter] ||
+                        SpliceKit_projectIsInTrash(record) || ![record respondsToSelector:@selector(sequence)]) continue;
+                    NSString *recordEvent = filterEvent ? SpliceKit_projectRecordEventName(record) : nil;
+                    if (filterEvent && recordEvent.length > 0 &&
+                        ![recordEvent localizedCaseInsensitiveContainsString:eventFilter]) continue;
+
+                    id sequence = ((id (*)(id, SEL))objc_msgSend)(record, @selector(sequence));
+                    NSString *seqName = SpliceKit_projectDisplayName(sequence);
+                    if (![seqName isEqualToString:nameFilter] || SpliceKit_projectIsInTrash(sequence)) continue;
+                    NSString *seqEvent = SpliceKit_projectEventName(sequence);
+                    NSString *matchEvent = seqEvent.length > 0 ? seqEvent : recordEvent;
+                    if (filterEvent && ![matchEvent localizedCaseInsensitiveContainsString:eventFilter]) continue;
+                    foundSequence = sequence;
+                    foundName = seqName;
+                    foundEvent = seqEvent;
+                    foundLibrary = SpliceKit_projectDisplayName(lib);
+                    bestRank = 6;
+                    break;
                 }
-
-                // Get deep loaded sequences
-                SEL deepSeqSel = NSSelectorFromString(@"_deepLoadedSequences");
-                if (![lib respondsToSelector:deepSeqSel]) continue;
-
-                id seqSet = ((id (*)(id, SEL))objc_msgSend)(lib, deepSeqSel);
-                if (!seqSet) continue;
-
-                id seqArray = nil;
-                if ([seqSet respondsToSelector:@selector(allObjects)]) {
-                    seqArray = ((id (*)(id, SEL))objc_msgSend)(seqSet, @selector(allObjects));
-                } else if ([seqSet isKindOfClass:[NSArray class]]) {
-                    seqArray = seqSet;
-                }
-                if (!seqArray || ![seqArray isKindOfClass:[NSArray class]]) continue;
-
-                for (id seq in (NSArray *)seqArray) {
-                    NSString *seqName = @"";
-                    if ([seq respondsToSelector:@selector(displayName)]) {
-                        seqName = ((id (*)(id, SEL))objc_msgSend)(seq, @selector(displayName)) ?: @"";
-                    }
-
-                    // Get event name for this sequence
-                    NSString *seqEvent = @"";
-                    SEL eventSel = NSSelectorFromString(@"event");
-                    if ([seq respondsToSelector:eventSel]) {
-                        id event = ((id (*)(id, SEL))objc_msgSend)(seq, eventSel);
-                        if (event && [event respondsToSelector:@selector(displayName)]) {
-                            seqEvent = ((id (*)(id, SEL))objc_msgSend)(event, @selector(displayName)) ?: @"";
-                        }
-                    }
-
-                    // Check if sequence has content
-                    BOOL hasContent = NO;
-                    SEL hasItemsSel = NSSelectorFromString(@"hasContainedItems");
-                    if ([seq respondsToSelector:hasItemsSel]) {
-                        hasContent = ((BOOL (*)(id, SEL))objc_msgSend)(seq, hasItemsSel);
-                    }
-
-                    [allSequences addObject:@{
-                        @"name": seqName,
-                        @"event": seqEvent,
-                        @"library": libName,
-                        @"hasContent": @(hasContent),
-                    }];
-
-                    // Match by name (case-insensitive contains)
-                    BOOL nameMatch = [seqName localizedCaseInsensitiveContainsString:nameFilter];
-                    BOOL eventMatch = !eventFilter || eventFilter.length == 0 ||
-                        [seqEvent localizedCaseInsensitiveContainsString:eventFilter];
-
-                    if (nameMatch && eventMatch && !foundSequence) {
-                        foundSequence = seq;
-                        foundName = seqName;
-                        foundEvent = seqEvent;
-                        foundLibrary = libName;
-                    }
-                }
+                if (foundSequence) break;
             }
 
             if (!foundSequence) {
-                result = @{@"error": [NSString stringWithFormat:
-                    @"No project matching name='%@'%@ found. Available: %@",
-                    nameFilter,
-                    eventFilter ? [NSString stringWithFormat:@" event='%@'", eventFilter] : @"",
-                    allSequences]};
-                return;
+                // The legacy path also sees sequences inside event clips that are
+                // absent from the project index. Keep it for misses and partial names.
+                NSMutableDictionary<NSString *, NSMutableArray *> *available = [NSMutableDictionary dictionary];
+                for (id lib in (NSArray *)libs) {
+                    if (![lib respondsToSelector:@selector(_deepLoadedSequences)]) continue;
+                    id sequences = ((id (*)(id, SEL))objc_msgSend)(lib, @selector(_deepLoadedSequences));
+                    if (![sequences isKindOfClass:[NSArray class]] && ![sequences isKindOfClass:[NSSet class]]) continue;
+                    NSString *libName = SpliceKit_projectDisplayName(lib);
+
+                    for (id seq in sequences) {
+                        NSString *seqName = SpliceKit_projectDisplayName(seq);
+                        NSInteger rank = [seqName isEqualToString:nameFilter] ? 6
+                            : [seqName localizedCaseInsensitiveCompare:nameFilter] == NSOrderedSame ? 5
+                            : [seqName localizedCaseInsensitiveContainsString:nameFilter] ? 2 : 0;
+                        if (rank > bestRank) {
+                            id record = [seq respondsToSelector:@selector(targetSequenceRecord)]
+                                ? ((id (*)(id, SEL))objc_msgSend)(seq, @selector(targetSequenceRecord)) : nil;
+                            // Exact matches still outrank partial ones. Within an exact
+                            // match, prefer a live project even if its letter case differs.
+                            if (SpliceKit_projectIsInTrash(seq) || SpliceKit_projectIsInTrash(record)) {
+                                rank = rank == 2 ? 1 : rank - 2;
+                            }
+                            if (rank > bestRank) {
+                                NSString *seqEvent = SpliceKit_projectEventName(seq);
+                                NSString *matchEvent = filterEvent && seqEvent.length == 0
+                                    ? SpliceKit_projectRecordEventName(record) : seqEvent;
+                                if (!filterEvent || [matchEvent localizedCaseInsensitiveContainsString:eventFilter]) {
+                                    bestRank = rank;
+                                    foundSequence = seq;
+                                    foundName = seqName;
+                                    foundEvent = seqEvent;
+                                    foundLibrary = libName;
+                                    if (rank == 6) break;
+                                }
+                            }
+                        }
+                    }
+                    if (bestRank == 6) break;
+                    if (!foundSequence) {
+                        NSMutableArray *librarySequences = available[libName];
+                        if (!librarySequences) available[libName] = librarySequences = [NSMutableArray array];
+                        [librarySequences addObject:sequences];
+                    }
+                }
+
+                if (!foundSequence) {
+                    NSMutableArray *allSequences = [NSMutableArray array];
+                    for (NSString *libName in available) {
+                        for (id sequences in available[libName]) {
+                            for (id seq in sequences) {
+                                BOOL hasContent = [seq respondsToSelector:@selector(hasContainedItems)] &&
+                                    ((BOOL (*)(id, SEL))objc_msgSend)(seq, @selector(hasContainedItems));
+                                [allSequences addObject:@{
+                                    @"name": SpliceKit_projectDisplayName(seq),
+                                    @"event": SpliceKit_projectEventName(seq),
+                                    @"library": libName,
+                                    @"hasContent": @(hasContent),
+                                }];
+                            }
+                        }
+                    }
+                    result = @{@"error": [NSString stringWithFormat:
+                        @"No project matching name='%@'%@ found. Available: %@",
+                        nameFilter,
+                        eventFilter ? [NSString stringWithFormat:@" event='%@'", eventFilter] : @"",
+                        allSequences]};
+                    return;
+                }
             }
 
             // Step 3: Load the sequence into the editor
@@ -19463,10 +20074,8 @@ static NSView *SpliceKit_findPlayerViewForCapture(NSWindow *mainWindow,
     NSView *largestPlayerView = nil;
     CGFloat largestArea = 0;
     NSMutableArray *queue = [NSMutableArray arrayWithObject:mainWindow.contentView];
-    while (queue.count > 0) {
-        NSView *view = queue.firstObject;
-        [queue removeObjectAtIndex:0];
-        if (!view) continue;
+    for (NSUInteger i = 0; i < queue.count; i++) {
+        NSView *view = queue[i];
         if ([view isKindOfClass:playerViewClass]) {
             CGFloat area = view.bounds.size.width * view.bounds.size.height;
             if (area > largestArea) {
@@ -19481,417 +20090,209 @@ static NSView *SpliceKit_findPlayerViewForCapture(NSWindow *mainWindow,
     return largestPlayerView;
 }
 
-static NSDictionary *SpliceKit_handleCaptureViewer(NSDictionary *params) {
-    NSString *outputPath = params[@"path"] ?: @"/tmp/splicekit_viewer.png";
-    NSString *requestedViewer = params[@"viewer"] ?: params[@"which"];
+static NSView *SpliceKit_findTimelineViewForCapture(NSWindow *window) {
+    Class timelineClass = Nil;
+    id module = SpliceKit_getActiveTimelineModule();
+    if ([module respondsToSelector:@selector(timelineView)]) {
+        id view = ((id (*)(id, SEL))objc_msgSend)(module, @selector(timelineView));
+        timelineClass = [view class];
+    }
+    if (!timelineClass) timelineClass = objc_getClass("TLKTimelineView");
+    if (!timelineClass || !window.contentView) return nil;
 
-    __block NSDictionary *result = nil;
-
-    SpliceKit_executeOnMainThread(^{
-        @try {
-            // Find the main FCP window
-            NSWindow *mainWindow = [NSApp mainWindow];
-            if (!mainWindow) {
-                for (NSWindow *w in [NSApp windows]) {
-                    if ([w isVisible] && (!mainWindow || w.frame.size.width > mainWindow.frame.size.width)) {
-                        mainWindow = w;
-                    }
-                }
+    NSView *largest = nil;
+    CGFloat largestArea = 0;
+    NSMutableArray<NSView *> *queue = [NSMutableArray arrayWithObject:window.contentView];
+    for (NSUInteger i = 0; i < queue.count; i++) {
+        NSView *view = queue[i];
+        if ([view isKindOfClass:timelineClass]) {
+            CGFloat area = view.bounds.size.width * view.bounds.size.height;
+            if (area > largestArea) {
+                largestArea = area;
+                largest = view;
             }
-            if (!mainWindow) {
-                result = @{@"error": @"No visible FCP window found"};
-                return;
-            }
-
-            CGWindowID windowID = (CGWindowID)[mainWindow windowNumber];
-
-            // Capture the full window using CGWindowListCreateImage (captures GPU/Metal content)
-            // CGRectNull = capture the entire window bounds
-            CGImageRef fullImage = CGWindowListCreateImage(
-                CGRectNull,
-                kCGWindowListOptionIncludingWindow,
-                windowID,
-                kCGWindowImageBoundsIgnoreFraming | kCGWindowImageNominalResolution
-            );
-
-            if (!fullImage) {
-                result = @{@"error": @"CGWindowListCreateImage returned nil — screen recording permission may be needed"};
-                return;
-            }
-
-            NSMutableDictionary *captureDebug = [NSMutableDictionary dictionary];
-            NSView *targetPlayerView = SpliceKit_findPlayerViewForCapture(mainWindow, requestedViewer, captureDebug);
-            if (requestedViewer && !targetPlayerView) {
-                CGImageRelease(fullImage);
-                result = @{@"error": [NSString stringWithFormat:@"No %@ viewer FFPlayerView found", requestedViewer],
-                           @"capture": captureDebug};
-                return;
-            }
-
-            NSData *pngData = nil;
-            int outWidth = (int)CGImageGetWidth(fullImage);
-            int outHeight = (int)CGImageGetHeight(fullImage);
-            BOOL cropped = NO;
-
-            if (targetPlayerView) {
-                // Convert view frame to window coordinates (flipped for image)
-                NSRect viewFrameInWindow = [targetPlayerView convertRect:[targetPlayerView bounds] toView:nil];
-                CGFloat imgScaleX = (CGFloat)CGImageGetWidth(fullImage) / mainWindow.frame.size.width;
-                CGFloat imgScaleY = (CGFloat)CGImageGetHeight(fullImage) / mainWindow.frame.size.height;
-                CGFloat windowHeight = mainWindow.frame.size.height;
-
-                CGRect cropRect = CGRectMake(
-                    viewFrameInWindow.origin.x * imgScaleX,
-                    (windowHeight - viewFrameInWindow.origin.y - viewFrameInWindow.size.height) * imgScaleY,
-                    viewFrameInWindow.size.width * imgScaleX,
-                    viewFrameInWindow.size.height * imgScaleY
-                );
-
-                CGImageRef croppedImage = CGImageCreateWithImageInRect(fullImage, cropRect);
-                if (croppedImage) {
-                    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:croppedImage];
-                    pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-                    outWidth = (int)CGImageGetWidth(croppedImage);
-                    outHeight = (int)CGImageGetHeight(croppedImage);
-                    CGImageRelease(croppedImage);
-                    cropped = YES;
-                }
-            }
-
-            // Fallback: full window
-            if (!pngData) {
-                NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:fullImage];
-                pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-            }
-
-            CGImageRelease(fullImage);
-
-            if (!pngData) {
-                result = @{@"error": @"Failed to generate PNG data"};
-                return;
-            }
-
-            BOOL written = [pngData writeToFile:outputPath atomically:YES];
-            if (!written) {
-                result = @{@"error": [NSString stringWithFormat:@"Failed to write to %@", outputPath]};
-                return;
-            }
-
-            result = @{
-                @"status": @"ok",
-                @"path": outputPath,
-                @"width": @(outWidth),
-                @"height": @(outHeight),
-                @"bytes": @(pngData.length),
-                @"cropped": @(cropped),
-                @"capture": captureDebug,
-            };
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
         }
-    });
-
-    return result;
+        [queue addObjectsFromArray:view.subviews];
+    }
+    return largest;
 }
 
-#pragma mark - Capture Timeline Screenshot
+static NSView *SpliceKit_findInspectorViewForCapture(NSWindow *window, id requestedClass,
+                                                    NSString **matchedClassName) {
+    if (!window.contentView) return nil;
+    NSMutableArray<Class> *classes = [NSMutableArray array];
+    if ([requestedClass isKindOfClass:[NSString class]] && [requestedClass length] > 0) {
+        Class cls = objc_getClass([requestedClass UTF8String]);
+        if (cls) [classes addObject:cls];
+    }
+    for (NSString *name in @[@"_FFInspectorContainerView", @"_FFInspectorContainerStackView",
+          @"PEInspectorContainerBackgroundView", @"LKFlippedInspectorView", @"FFInspectorRootStackView",
+          @"FFInspectorRootOutlineView", @"FFInspectorOutlineView", @"FFInspectorControllerView"]) {
+        Class cls = objc_getClass(name.UTF8String);
+        if (cls) [classes addObject:cls];
+    }
+    if (classes.count == 0) return nil;
+
+    // Choose the highest-priority class with a qualifying view; within that
+    // class use the tallest view, preserving breadth-first order for ties.
+    CGFloat rightThresholdX = window.frame.size.width * 0.55;
+    CGFloat bestHeight = 0;
+    NSUInteger bestClass = classes.count;
+    NSView *bestView = nil;
+    NSMutableArray<NSView *> *queue = [NSMutableArray arrayWithObject:window.contentView];
+    for (NSUInteger i = 0; i < queue.count; i++) {
+        NSView *view = queue[i];
+        if (view.bounds.size.width >= 200 && view.bounds.size.height >= 150 && !view.isHidden) {
+            for (NSUInteger candidate = 0; candidate <= bestClass && candidate < classes.count; candidate++) {
+                if (![view isKindOfClass:classes[candidate]]) continue;
+                NSRect frame = [view convertRect:view.bounds toView:nil];
+                if (frame.origin.x >= rightThresholdX &&
+                    (candidate < bestClass || frame.size.height > bestHeight)) {
+                    bestView = view;
+                    bestHeight = frame.size.height;
+                    bestClass = candidate;
+                }
+                break;
+            }
+        }
+        [queue addObjectsFromArray:view.subviews];
+    }
+    if (bestView) *matchedClassName = NSStringFromClass(classes[bestClass]);
+    return bestView;
+}
+
+typedef NS_ENUM(NSUInteger, SpliceKit_CaptureKind) {
+    SpliceKit_CaptureViewer,
+    SpliceKit_CaptureTimeline,
+    SpliceKit_CaptureInspector,
+};
+
+static NSDictionary *SpliceKit_captureWindowRegion(NSDictionary *params, NSString *defaultPath,
+                                                   SpliceKit_CaptureKind kind) {
+    NSString *outputPath = params[@"path"] ?: defaultPath;
+    __block CGImageRef image = NULL;
+    __block CGRect cropRect = CGRectNull;
+    __block NSString *matchedClass = nil;
+    __block NSMutableDictionary *captureDebug = nil;
+    __block NSDictionary *error = nil;
+
+    @try {
+        SpliceKit_executeOnMainThread(^{
+            @try {
+                NSWindow *window = NSApp.mainWindow;
+                if (!window) {
+                    for (NSWindow *candidate in NSApp.windows) {
+                        if (candidate.isVisible && (!window || candidate.frame.size.width > window.frame.size.width)) {
+                            window = candidate;
+                        }
+                    }
+                }
+                if (!window) {
+                    error = @{@"error": @"No visible FCP window found"};
+                    return;
+                }
+
+                NSView *target = nil;
+                switch (kind) {
+                    case SpliceKit_CaptureViewer: {
+                        NSString *requestedViewer = params[@"viewer"] ?: params[@"which"];
+                        captureDebug = [NSMutableDictionary dictionary];
+                        target = SpliceKit_findPlayerViewForCapture(window, requestedViewer, captureDebug);
+                        if (requestedViewer && !target) {
+                            error = @{@"error": [NSString stringWithFormat:@"No %@ viewer FFPlayerView found", requestedViewer],
+                                      @"capture": captureDebug};
+                            return;
+                        }
+                        break;
+                    }
+                    case SpliceKit_CaptureTimeline:
+                        target = SpliceKit_findTimelineViewForCapture(window);
+                        break;
+                    case SpliceKit_CaptureInspector: {
+                        NSString *name = nil;
+                        target = SpliceKit_findInspectorViewForCapture(window, params[@"class_name"], &name);
+                        matchedClass = name;
+                        break;
+                    }
+                }
+
+                // Capture the same full window surface to preserve GPU/Metal pixels and
+                // the existing fallback when there is no matching subview.
+                image = CGWindowListCreateImage(CGRectNull, kCGWindowListOptionIncludingWindow,
+                    (CGWindowID)window.windowNumber, kCGWindowImageBoundsIgnoreFraming | kCGWindowImageNominalResolution);
+                if (!image) {
+                    error = @{@"error": @"CGWindowListCreateImage returned nil — screen recording permission may be needed"};
+                    return;
+                }
+                if (target) {
+                    NSRect frame = [target convertRect:target.bounds toView:nil];
+                    NSSize windowSize = window.frame.size;
+                    CGFloat sx = (CGFloat)CGImageGetWidth(image) / windowSize.width;
+                    CGFloat sy = (CGFloat)CGImageGetHeight(image) / windowSize.height;
+                    cropRect = CGRectMake(frame.origin.x * sx, (windowSize.height - NSMaxY(frame)) * sy,
+                                          frame.size.width * sx, frame.size.height * sy);
+                }
+            } @catch (NSException *e) {
+                error = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
+            }
+        });
+        if (error) return error;
+
+        // For RPC callers, crop, encode and write on the client thread, not
+        // while holding FCP's main thread.
+        CGImageRef croppedImage = CGRectIsNull(cropRect) ? NULL : CGImageCreateWithImageInRect(image, cropRect);
+        int width = (int)CGImageGetWidth(croppedImage ?: image);
+        int height = (int)CGImageGetHeight(croppedImage ?: image);
+        BOOL cropped = croppedImage != NULL;
+        NSData *pngData = nil;
+        @try {
+            if (croppedImage) {
+                NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:croppedImage];
+                pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            }
+        } @finally {
+            if (croppedImage) CGImageRelease(croppedImage);
+        }
+        if (!pngData) {
+            NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:image];
+            pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        }
+        if (!pngData) return @{@"error": @"Failed to generate PNG data"};
+        if (![pngData writeToFile:outputPath atomically:YES]) {
+            return @{@"error": [NSString stringWithFormat:@"Failed to write to %@", outputPath]};
+        }
+
+        NSMutableDictionary *result = [@{
+            @"status": @"ok", @"path": outputPath, @"width": @(width), @"height": @(height),
+            @"bytes": @(pngData.length), @"cropped": @(cropped)
+        } mutableCopy];
+        if (captureDebug) result[@"capture"] = captureDebug;
+        if (matchedClass) result[@"matchedClass"] = matchedClass;
+        return result;
+    } @catch (NSException *e) {
+        return @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
+    } @finally {
+        if (image) CGImageRelease(image);
+    }
+}
+
+static NSDictionary *SpliceKit_handleCaptureViewer(NSDictionary *params) {
+    return SpliceKit_captureWindowRegion(params, @"/tmp/splicekit_viewer.png", SpliceKit_CaptureViewer);
+}
 
 static NSDictionary *SpliceKit_handleCaptureTimeline(NSDictionary *params) {
-    NSString *outputPath = params[@"path"] ?: @"/tmp/splicekit_timeline.png";
-
-    __block NSDictionary *result = nil;
-
-    SpliceKit_executeOnMainThread(^{
-        @try {
-            // Find the main FCP window
-            NSWindow *mainWindow = [NSApp mainWindow];
-            if (!mainWindow) {
-                for (NSWindow *w in [NSApp windows]) {
-                    if ([w isVisible] && (!mainWindow || w.frame.size.width > mainWindow.frame.size.width)) {
-                        mainWindow = w;
-                    }
-                }
-            }
-            if (!mainWindow) {
-                result = @{@"error": @"No visible FCP window found"};
-                return;
-            }
-
-            CGWindowID windowID = (CGWindowID)[mainWindow windowNumber];
-
-            // Capture the full window using CGWindowListCreateImage (captures GPU/Metal content)
-            CGImageRef fullImage = CGWindowListCreateImage(
-                CGRectNull,
-                kCGWindowListOptionIncludingWindow,
-                windowID,
-                kCGWindowImageBoundsIgnoreFraming | kCGWindowImageNominalResolution
-            );
-
-            if (!fullImage) {
-                result = @{@"error": @"CGWindowListCreateImage returned nil — screen recording permission may be needed"};
-                return;
-            }
-
-            // Find the TLKTimelineView in the window hierarchy
-            // First try getting it from the active timeline module
-            Class tlkClass = NULL;
-            id activeModule = SpliceKit_getActiveTimelineModule();
-            if (activeModule) {
-                SEL tvSel = NSSelectorFromString(@"timelineView");
-                if ([activeModule respondsToSelector:tvSel]) {
-                    id tv = ((id (*)(id, SEL))objc_msgSend)(activeModule, tvSel);
-                    if (tv) tlkClass = [tv class];
-                }
-            }
-            if (!tlkClass) tlkClass = objc_getClass("TLKTimelineView");
-
-            NSView *largestTimelineView = nil;
-            CGFloat largestArea = 0;
-
-            if (tlkClass) {
-                NSMutableArray *queue = [NSMutableArray arrayWithObject:[mainWindow contentView]];
-                while (queue.count > 0) {
-                    NSView *view = queue.firstObject;
-                    [queue removeObjectAtIndex:0];
-                    if (!view) continue;
-                    if ([view isKindOfClass:tlkClass]) {
-                        CGFloat area = view.bounds.size.width * view.bounds.size.height;
-                        if (area > largestArea) {
-                            largestArea = area;
-                            largestTimelineView = view;
-                        }
-                    }
-                    NSArray *subs = [view subviews];
-                    if (subs) [queue addObjectsFromArray:subs];
-                }
-            }
-
-            NSData *pngData = nil;
-            int outWidth = (int)CGImageGetWidth(fullImage);
-            int outHeight = (int)CGImageGetHeight(fullImage);
-            BOOL cropped = NO;
-
-            if (largestTimelineView) {
-                // Convert view frame to window coordinates (flipped for CG image)
-                NSRect viewFrameInWindow = [largestTimelineView convertRect:[largestTimelineView bounds] toView:nil];
-                CGFloat imgScaleX = (CGFloat)CGImageGetWidth(fullImage) / mainWindow.frame.size.width;
-                CGFloat imgScaleY = (CGFloat)CGImageGetHeight(fullImage) / mainWindow.frame.size.height;
-                CGFloat windowHeight = mainWindow.frame.size.height;
-
-                CGRect cropRect = CGRectMake(
-                    viewFrameInWindow.origin.x * imgScaleX,
-                    (windowHeight - viewFrameInWindow.origin.y - viewFrameInWindow.size.height) * imgScaleY,
-                    viewFrameInWindow.size.width * imgScaleX,
-                    viewFrameInWindow.size.height * imgScaleY
-                );
-
-                CGImageRef croppedImage = CGImageCreateWithImageInRect(fullImage, cropRect);
-                if (croppedImage) {
-                    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:croppedImage];
-                    pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-                    outWidth = (int)CGImageGetWidth(croppedImage);
-                    outHeight = (int)CGImageGetHeight(croppedImage);
-                    CGImageRelease(croppedImage);
-                    cropped = YES;
-                }
-            }
-
-            // Fallback: full window
-            if (!pngData) {
-                NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:fullImage];
-                pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-            }
-
-            CGImageRelease(fullImage);
-
-            if (!pngData) {
-                result = @{@"error": @"Failed to generate PNG data"};
-                return;
-            }
-
-            BOOL written = [pngData writeToFile:outputPath atomically:YES];
-            if (!written) {
-                result = @{@"error": [NSString stringWithFormat:@"Failed to write to %@", outputPath]};
-                return;
-            }
-
-            result = @{
-                @"status": @"ok",
-                @"path": outputPath,
-                @"width": @(outWidth),
-                @"height": @(outHeight),
-                @"bytes": @(pngData.length),
-                @"cropped": @(cropped),
-            };
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
-        }
-    });
-
-    return result;
+    return SpliceKit_captureWindowRegion(params, @"/tmp/splicekit_timeline.png", SpliceKit_CaptureTimeline);
 }
 
-#pragma mark - Capture Inspector Screenshot
-
 static NSDictionary *SpliceKit_handleCaptureInspector(NSDictionary *params) {
-    NSString *outputPath = params[@"path"] ?: @"/tmp/splicekit_inspector.png";
-
-    __block NSDictionary *result = nil;
-
-    SpliceKit_executeOnMainThread(^{
-        @try {
-            // Find the main FCP window
-            NSWindow *mainWindow = [NSApp mainWindow];
-            if (!mainWindow) {
-                for (NSWindow *w in [NSApp windows]) {
-                    if ([w isVisible] && (!mainWindow || w.frame.size.width > mainWindow.frame.size.width)) {
-                        mainWindow = w;
-                    }
-                }
-            }
-            if (!mainWindow) {
-                result = @{@"error": @"No visible FCP window found"};
-                return;
-            }
-
-            CGWindowID windowID = (CGWindowID)[mainWindow windowNumber];
-
-            CGImageRef fullImage = CGWindowListCreateImage(
-                CGRectNull,
-                kCGWindowListOptionIncludingWindow,
-                windowID,
-                kCGWindowImageBoundsIgnoreFraming | kCGWindowImageNominalResolution
-            );
-
-            if (!fullImage) {
-                result = @{@"error": @"CGWindowListCreateImage returned nil — screen recording permission may be needed"};
-                return;
-            }
-
-            // Walk view hierarchy and find the largest view matching one of FCP's inspector
-            // root view classes. Priority: caller-supplied class_name first, then known roots.
-            NSMutableArray<NSString *> *candidateClassNames = [NSMutableArray array];
-            NSString *requestedClass = params[@"class_name"];
-            if ([requestedClass isKindOfClass:[NSString class]] && requestedClass.length > 0) {
-                [candidateClassNames addObject:requestedClass];
-            }
-            // Verified via runtime introspection: actual inspector container NSViews are
-            // private (leading-underscore) classes. Walk in priority order.
-            [candidateClassNames addObjectsFromArray:@[
-                @"_FFInspectorContainerView",
-                @"_FFInspectorContainerStackView",
-                @"PEInspectorContainerBackgroundView",
-                @"LKFlippedInspectorView",
-                @"FFInspectorRootStackView",
-                @"FFInspectorRootOutlineView",
-                @"FFInspectorOutlineView",
-                @"FFInspectorControllerView",
-            ]];
-
-            // FCP has multiple panes sharing container view classes (Effects Browser,
-            // parameter Inspector, etc.). The parameter Inspector is anchored to the RIGHT
-            // 1/3 of the window AND is the tallest such matching view. Pick the candidate
-            // match satisfying: (origin.x > 0.65 * window.width) AND maximum height.
-            CGFloat winWidth = mainWindow.frame.size.width;
-            CGFloat rightThresholdX = winWidth * 0.55;
-
-            NSView *largestInspectorView = nil;
-            CGFloat bestHeight = 0;
-            NSString *matchedClassName = nil;
-
-            for (NSString *className in candidateClassNames) {
-                Class candidateClass = objc_getClass([className UTF8String]);
-                if (!candidateClass) continue;
-
-                NSMutableArray *queue = [NSMutableArray arrayWithObject:[mainWindow contentView]];
-                while (queue.count > 0) {
-                    NSView *view = queue.firstObject;
-                    [queue removeObjectAtIndex:0];
-                    if (!view) continue;
-                    if ([view isKindOfClass:candidateClass]) {
-                        if (view.bounds.size.width >= 200 && view.bounds.size.height >= 150 && !view.isHidden) {
-                            NSRect frameInWindow = [view convertRect:[view bounds] toView:nil];
-                            if (frameInWindow.origin.x >= rightThresholdX
-                                && frameInWindow.size.height > bestHeight) {
-                                bestHeight = frameInWindow.size.height;
-                                largestInspectorView = view;
-                                matchedClassName = className;
-                            }
-                        }
-                    }
-                    NSArray *subs = [view subviews];
-                    if (subs) [queue addObjectsFromArray:subs];
-                }
-                if (largestInspectorView) break;  // Stop at the first matching class
-            }
-
-            NSData *pngData = nil;
-            int outWidth = (int)CGImageGetWidth(fullImage);
-            int outHeight = (int)CGImageGetHeight(fullImage);
-            BOOL cropped = NO;
-
-            if (largestInspectorView) {
-                NSRect viewFrameInWindow = [largestInspectorView convertRect:[largestInspectorView bounds] toView:nil];
-                CGFloat imgScaleX = (CGFloat)CGImageGetWidth(fullImage) / mainWindow.frame.size.width;
-                CGFloat imgScaleY = (CGFloat)CGImageGetHeight(fullImage) / mainWindow.frame.size.height;
-                CGFloat windowHeight = mainWindow.frame.size.height;
-
-                CGRect cropRect = CGRectMake(
-                    viewFrameInWindow.origin.x * imgScaleX,
-                    (windowHeight - viewFrameInWindow.origin.y - viewFrameInWindow.size.height) * imgScaleY,
-                    viewFrameInWindow.size.width * imgScaleX,
-                    viewFrameInWindow.size.height * imgScaleY
-                );
-
-                CGImageRef croppedImage = CGImageCreateWithImageInRect(fullImage, cropRect);
-                if (croppedImage) {
-                    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:croppedImage];
-                    pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-                    outWidth = (int)CGImageGetWidth(croppedImage);
-                    outHeight = (int)CGImageGetHeight(croppedImage);
-                    CGImageRelease(croppedImage);
-                    cropped = YES;
-                }
-            }
-
-            // Fallback: full window if no inspector view found
-            if (!pngData) {
-                NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:fullImage];
-                pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-            }
-
-            CGImageRelease(fullImage);
-
-            if (!pngData) {
-                result = @{@"error": @"Failed to generate PNG data"};
-                return;
-            }
-
-            BOOL written = [pngData writeToFile:outputPath atomically:YES];
-            if (!written) {
-                result = @{@"error": [NSString stringWithFormat:@"Failed to write to %@", outputPath]};
-                return;
-            }
-
-            NSMutableDictionary *r = [@{
-                @"status": @"ok",
-                @"path": outputPath,
-                @"width": @(outWidth),
-                @"height": @(outHeight),
-                @"bytes": @(pngData.length),
-                @"cropped": @(cropped),
-            } mutableCopy];
-            if (matchedClassName) r[@"matchedClass"] = matchedClassName;
-            result = r;
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
-        }
-    });
-
-    return result;
+    return SpliceKit_captureWindowRegion(params, @"/tmp/splicekit_inspector.png", SpliceKit_CaptureInspector);
 }
 
 #pragma mark - Export FCPXML Programmatically
+
+@protocol SpliceKit_XMLDefaultsOptions
+- (instancetype)initWithUserDefaults;
+@end
 
 NSDictionary *SpliceKit_handleFCPXMLExport(NSDictionary *params) {
     NSString *outputPath = params[@"path"] ?: @"/tmp/splicekit_export.fcpxml";
@@ -19968,12 +20369,11 @@ NSDictionary *SpliceKit_handleFCPXMLExport(NSDictionary *params) {
             Class optionsClass = objc_getClass("FFXMLExportOptions");
             id options = nil;
             if (optionsClass) {
-                SEL initDefSel = NSSelectorFromString(@"initWithUserDefaults");
-                id optObj = [[optionsClass alloc] init];
-                if ([optObj respondsToSelector:initDefSel]) {
-                    options = ((id (*)(id, SEL))objc_msgSend)(optObj, initDefSel);
+                if ([optionsClass instancesRespondToSelector:@selector(initWithUserDefaults)]) {
+                    id<SpliceKit_XMLDefaultsOptions> allocatedOptions = [optionsClass alloc];
+                    options = [allocatedOptions initWithUserDefaults];
                 } else {
-                    options = optObj;
+                    options = [[optionsClass alloc] init];
                 }
             }
 
@@ -20021,7 +20421,7 @@ NSDictionary *SpliceKit_handleFCPXMLExport(NSDictionary *params) {
 #pragma mark - Auto-Dismiss Known Dialogs
 
 // Check for and auto-dismiss known blocking dialogs (e.g. "video properties not recognized").
-// Called at the start of every request to clear stale dialogs that block interaction.
+// Called before UI requests to clear stale dialogs that block interaction.
 static void SpliceKit_autoDismissBlockingDialogs(void) {
     SpliceKit_executeOnMainThread(^{
         @try {
@@ -20034,12 +20434,11 @@ static void SpliceKit_autoDismissBlockingDialogs(void) {
                 NSMutableArray *labels = [NSMutableArray array];
                 NSMutableArray *buttons = [NSMutableArray array];
 
-                // Recursive BFS to find text fields and buttons
-                NSMutableArray *queue = [NSMutableArray arrayWithObject:[sheet contentView]];
-                while (queue.count > 0) {
-                    NSView *view = queue.firstObject;
-                    [queue removeObjectAtIndex:0];
-                    if (!view) continue;
+                NSView *contentView = sheet.contentView;
+                if (!contentView) continue;
+                NSMutableArray *queue = [NSMutableArray arrayWithObject:contentView];
+                for (NSUInteger idx = 0; idx < queue.count; idx++) {
+                    NSView *view = queue[idx];
 
                     if ([view isKindOfClass:[NSTextField class]] && ![(NSTextField *)view isEditable]) {
                         NSString *val = [(NSTextField *)view stringValue];
@@ -20079,13 +20478,12 @@ static void SpliceKit_autoDismissBlockingDialogs(void) {
 
             // Also check modal windows
             NSWindow *modalWindow = [NSApp modalWindow];
-            if (modalWindow) {
+            NSView *modalContentView = modalWindow.contentView;
+            if (modalContentView) {
                 NSMutableArray *labels = [NSMutableArray array];
-                NSMutableArray *queue = [NSMutableArray arrayWithObject:[modalWindow contentView]];
-                while (queue.count > 0) {
-                    NSView *view = queue.firstObject;
-                    [queue removeObjectAtIndex:0];
-                    if (!view) continue;
+                NSMutableArray *queue = [NSMutableArray arrayWithObject:modalContentView];
+                for (NSUInteger idx = 0; idx < queue.count; idx++) {
+                    NSView *view = queue[idx];
                     if ([view isKindOfClass:[NSTextField class]] && ![(NSTextField *)view isEditable]) {
                         NSString *val = [(NSTextField *)view stringValue];
                         if (val.length > 0) [labels addObject:val];
@@ -21299,8 +21697,9 @@ static NSString *SpliceKit_getMediaURLForClip(id clip) {
         dispatch_semaphore_signal(sem);
     });
 
-    // Wait max 2 seconds — if it deadlocks, we just skip this clip's URL
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    // A timeout is not a completed lookup: the background block can still
+    // be updating its result. Read it only after the semaphore signals.
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0) return nil;
     return result;
 }
 
@@ -21594,8 +21993,7 @@ static SpliceKit_CMTimeRange SpliceKit_clipRangeForItem(id item) {
 }
 
 static id SpliceKit_findBrowserClipMatchingMediaURL(NSString *mediaURL, NSString *fallbackName) {
-    id libs = ((id (*)(id, SEL))objc_msgSend)(
-        objc_getClass("FFLibraryDocument"), @selector(copyActiveLibraries));
+    id libs = SpliceKit_activeLibraries();
     if (![libs isKindOfClass:[NSArray class]]) return nil;
 
     BOOL requireURLMatch = (mediaURL.length > 0);
@@ -21842,33 +22240,41 @@ static NSDictionary *SpliceKit_prepareBrowserClipSourceForInsertion(id sourceBro
         }
     }
 
-    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.15]];
+    __block NSUInteger selectedRangeCount = 0;
+    __block NSUInteger viewedClipCount = 0;
+    SEL rangesSel = [organizer respondsToSelector:@selector(selectedRangesOfMediaForTimelineEditing)]
+        ? @selector(selectedRangesOfMediaForTimelineEditing) : @selector(selectedRangesOfMedia);
+    SEL viewedSel = @selector(viewedClips);
+    SEL clipsSel = @selector(clips);
+    CMTimeRange expected = {
+        {clipRange.start.value, clipRange.start.timescale, clipRange.start.flags, clipRange.start.epoch},
+        {clipRange.duration.value, clipRange.duration.timescale, clipRange.duration.flags, clipRange.duration.epoch},
+    };
+    SpliceKit_spinUntil(0.15, ^BOOL{
+        id ranges = [organizer respondsToSelector:rangesSel]
+            ? ((id (*)(id, SEL))objc_msgSend)(organizer, rangesSel) : nil;
+        selectedRangeCount = [ranges respondsToSelector:@selector(count)] ? [ranges count] : 0;
+        id viewed = [selectionManager respondsToSelector:viewedSel]
+            ? ((id (*)(id, SEL))objc_msgSend)(selectionManager, viewedSel) : nil;
+        id clips = [viewed respondsToSelector:clipsSel]
+            ? ((id (*)(id, SEL))objc_msgSend)(viewed, clipsSel) : nil;
+        viewedClipCount = [clips respondsToSelector:@selector(count)] ? [clips count] : 0;
 
-    NSUInteger selectedRangeCount = 0;
-    if ([organizer respondsToSelector:NSSelectorFromString(@"selectedRangesOfMediaForTimelineEditing")]) {
-        id selectedRanges = ((id (*)(id, SEL))objc_msgSend)(
-            organizer, NSSelectorFromString(@"selectedRangesOfMediaForTimelineEditing"));
-        if ([selectedRanges respondsToSelector:@selector(count)]) {
-            selectedRangeCount = [selectedRanges count];
-        }
-    } else if ([organizer respondsToSelector:NSSelectorFromString(@"selectedRangesOfMedia")]) {
-        id selectedRanges = ((id (*)(id, SEL))objc_msgSend)(
-            organizer, NSSelectorFromString(@"selectedRangesOfMedia"));
-        if ([selectedRanges respondsToSelector:@selector(count)]) {
-            selectedRangeCount = [selectedRanges count];
-        }
-    }
-
-    NSUInteger viewedClipCount = 0;
-    if (selectionManager && [selectionManager respondsToSelector:NSSelectorFromString(@"viewedClips")]) {
-        id viewedClips = ((id (*)(id, SEL))objc_msgSend)(selectionManager, NSSelectorFromString(@"viewedClips"));
-        if (viewedClips && [viewedClips respondsToSelector:NSSelectorFromString(@"clips")]) {
-            id clips = ((id (*)(id, SEL))objc_msgSend)(viewedClips, NSSelectorFromString(@"clips"));
-            if ([clips respondsToSelector:@selector(count)]) {
-                viewedClipCount = [clips count];
+        // A nonempty view may still show the previous source. Require the
+        // requested source and its actual range before cutting the wait short.
+        if (![clips respondsToSelector:@selector(containsObject:)] ||
+            ![clips containsObject:insertionSource] ||
+            ![ranges conformsToProtocol:@protocol(NSFastEnumeration)]) return NO;
+        for (id range in ranges) {
+            if (range == mediaRange) return YES;
+            if ([range respondsToSelector:@selector(object)] && [range respondsToSelector:@selector(range)] &&
+                ((id (*)(id, SEL))objc_msgSend)(range, @selector(object)) == insertionSource) {
+                CMTimeRange actual = ((CMTimeRange (*)(id, SEL))STRET_MSG)(range, @selector(range));
+                if (CMTimeRangeEqual(actual, expected)) return YES;
             }
         }
-    }
+        return NO;
+    });
 
     diag[@"selectedRangeCount"] = @(selectedRangeCount);
     diag[@"viewedClipCount"] = @(viewedClipCount);
@@ -21893,8 +22299,7 @@ static BOOL SpliceKit_sendGlobalAction(NSString *selectorName) {
 static id SpliceKit_findSequenceNamedInActiveLibraries(NSString *projectName) {
     if (projectName.length == 0) return nil;
 
-    id libs = ((id (*)(id, SEL))objc_msgSend)(
-        objc_getClass("FFLibraryDocument"), NSSelectorFromString(@"copyActiveLibraries"));
+    id libs = SpliceKit_activeLibraries();
     if (![libs isKindOfClass:[NSArray class]]) return nil;
 
     for (id library in (NSArray *)libs) {
@@ -22035,11 +22440,15 @@ static NSDictionary *SpliceKit_createNativeProjectSequence(NSString *projectName
         return diag;
     }
 
-    id sequence = nil;
-    for (int attempt = 0; attempt < 40 && !sequence; attempt++) {
-        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+    __block id sequence = nil;
+    __block NSTimeInterval nextLookup = 0;
+    SpliceKit_spinUntil(4.0, ^BOOL{
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        if (now < nextLookup) return NO;
+        nextLookup = now + 0.05; // A lookup can scan all open libraries.
         sequence = SpliceKit_findSequenceNamedInActiveLibraries(projectName);
-    }
+        return sequence != nil;
+    });
     if (!sequence) {
         diag[@"error"] = @"Created the native project clip, but could not resolve the backing sequence";
         diag[@"createdObjectClass"] = NSStringFromClass([createdProjectClip class]) ?: @"";
@@ -22425,8 +22834,7 @@ static NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *pa
                 return;
             }
 
-            id libs = ((id (*)(id, SEL))objc_msgSend)(
-                objc_getClass("FFLibraryDocument"), @selector(copyActiveLibraries));
+            id libs = SpliceKit_activeLibraries();
             if (![libs isKindOfClass:[NSArray class]] || [(NSArray *)libs count] == 0) {
                 result = @{@"error": @"No active library"};
                 return;
@@ -22894,7 +23302,7 @@ static NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *pa
             [nativeProjectResult removeObjectForKey:@"sequence"];
             id importedSequence = nativeProject[@"sequence"];
             BOOL loadedSequence = [nativeProject[@"loaded"] boolValue];
-            id buildTimeline = targetCurrentTimeline ? timeline : nil;
+            __block id buildTimeline = targetCurrentTimeline ? timeline : nil;
 
             if (targetCurrentTimeline) {
                 if (activeVisibleEntries.count > 0) {
@@ -22902,22 +23310,21 @@ static NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *pa
                     return;
                 }
             } else if (loadedSequence) {
-                for (int attempt = 0; attempt < 40; attempt++) {
-                    [[NSRunLoop currentRunLoop] runUntilDate:
-                        [NSDate dateWithTimeIntervalSinceNow:0.1]];
-                    buildTimeline = SpliceKit_getActiveTimelineModule();
-                    if (!buildTimeline) continue;
-                    id activeSequence = [buildTimeline respondsToSelector:@selector(sequence)]
-                        ? ((id (*)(id, SEL))objc_msgSend)(buildTimeline, @selector(sequence))
+                SpliceKit_spinUntil(4.0, ^BOOL{
+                    id candidate = SpliceKit_getActiveTimelineModule();
+                    id activeSequence = [candidate respondsToSelector:@selector(sequence)]
+                        ? ((id (*)(id, SEL))objc_msgSend)(candidate, @selector(sequence))
                         : nil;
                     NSString *activeName = [activeSequence respondsToSelector:@selector(displayName)]
                         ? ((id (*)(id, SEL))objc_msgSend)(activeSequence, @selector(displayName))
                         : nil;
-                    if (activeName.length > 0 && [activeName isEqualToString:destinationProjectName]) {
-                        break;
+                    if (activeSequence && (activeSequence == importedSequence ||
+                                           [activeName isEqualToString:destinationProjectName])) {
+                        buildTimeline = candidate;
+                        return YES;
                     }
-                    buildTimeline = nil;
-                }
+                    return NO;
+                });
             }
 
             NSUInteger omittedSegments = 0;
@@ -23981,8 +24388,7 @@ NSDictionary *SpliceKit_handleMontageAnalyze(NSDictionary *params) {
     SpliceKit_executeOnMainThread(^{
         @try {
             // Get clips from library events
-            id libs = ((id (*)(id, SEL))objc_msgSend)(
-                objc_getClass("FFLibraryDocument"), @selector(copyActiveLibraries));
+            id libs = SpliceKit_activeLibraries();
             if (![libs isKindOfClass:[NSArray class]] || [(NSArray *)libs count] == 0) {
                 result = @{@"error": @"No active library"};
                 return;
@@ -24459,8 +24865,7 @@ static NSDictionary *SpliceKit_handleMontageAuto(NSDictionary *params) {
     SpliceKit_executeOnMainThread(^{
         @try {
             // Step 1: Analyze clips from library
-            id libs = ((id (*)(id, SEL))objc_msgSend)(
-                objc_getClass("FFLibraryDocument"), @selector(copyActiveLibraries));
+            id libs = SpliceKit_activeLibraries();
             if (![libs isKindOfClass:[NSArray class]] || [(NSArray *)libs count] == 0) {
                 result = @{@"error": @"No active library"};
                 return;
@@ -26436,36 +26841,10 @@ static void SpliceKit_exceptionHandler(NSException *exception) {
     SpliceKit_broadcastEvent(@{@"type": @"crash", @"data": info});
 }
 
-static void SpliceKit_signalHandler(int signal) {
-    const char *signalName = "UNKNOWN";
-    switch (signal) {
-        case SIGABRT: signalName = "SIGABRT"; break;
-        case SIGSEGV: signalName = "SIGSEGV"; break;
-        case SIGBUS:  signalName = "SIGBUS"; break;
-        case SIGFPE:  signalName = "SIGFPE"; break;
-        case SIGILL:  signalName = "SIGILL"; break;
-        case SIGTRAP: signalName = "SIGTRAP"; break;
-    }
-
-    // Can't use ObjC safely in signal handler, but we can write to the log file
-    NSArray *stack = [NSThread callStackSymbols];
-    NSDictionary *info = @{
-        @"type": @"signal",
-        @"signal": [NSString stringWithUTF8String:signalName],
-        @"signalNumber": @(signal),
-        @"callStack": stack ?: @[],
-        @"timestamp": @([[NSDate date] timeIntervalSince1970])
-    };
-    if (sCrashLog) [sCrashLog addObject:info];
-    SpliceKit_log(@"[CRASH] Signal %s (%d) received", signalName, signal);
-
-    // Re-raise to let the default handler run (or debugger catch it)
-    struct sigaction sa;
-    sa.sa_handler = SIG_DFL;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-    sigaction(signal, &sa, NULL);
-    raise(signal);
+static void SpliceKit_signalHandler(int sig) {
+    SpliceKit_flushLogOnFatalSignal(sig);
+    signal(sig, SIG_DFL);
+    raise(sig);
 }
 
 // debug.crashHandler
@@ -26863,6 +27242,7 @@ static NSDictionary *SpliceKit_handleDebugEval(NSDictionary *params) {
 //
 
 typedef NSDictionary *(^SpliceKitMethodHandler)(NSDictionary *params);
+static os_unfair_lock sPluginRegistryLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableDictionary<NSString *, SpliceKitMethodHandler> *sPluginHandlers = nil;
 static NSMutableDictionary<NSString *, NSDictionary *> *sPluginMethodMeta = nil;
 static NSMutableDictionary<NSString *, NSDictionary *> *sPluginManifests = nil;
@@ -26879,51 +27259,89 @@ static void SpliceKit_ensurePluginRegistryInit(void) {
 void SpliceKit_registerPluginMethod(NSString *fullMethod,
                                      SpliceKitMethodHandler handler,
                                      NSDictionary *metadata) {
+    if (!fullMethod) return;
     SpliceKit_ensurePluginRegistryInit();
-    sPluginHandlers[fullMethod] = [handler copy];
-    if (metadata) sPluginMethodMeta[fullMethod] = metadata;
+    SpliceKitMethodHandler copy = [handler copy];
+    NSDictionary *metadataCopy = [metadata copy];
+    os_unfair_lock_lock(&sPluginRegistryLock);
+    // Keep replaced values alive until after unlock; a block can own plugin objects.
+    __attribute__((objc_precise_lifetime)) SpliceKitMethodHandler oldHandler = sPluginHandlers[fullMethod];
+    __attribute__((objc_precise_lifetime)) NSDictionary *oldMetadata = metadataCopy ? sPluginMethodMeta[fullMethod] : nil;
+    sPluginHandlers[fullMethod] = copy;
+    if (metadataCopy) sPluginMethodMeta[fullMethod] = metadataCopy;
+    os_unfair_lock_unlock(&sPluginRegistryLock);
     SpliceKit_log(@"[Plugin] Registered method: %@", fullMethod);
 }
 
 void SpliceKit_unregisterPluginMethod(NSString *method) {
+    if (!method) return;
+    SpliceKit_ensurePluginRegistryInit();
+    os_unfair_lock_lock(&sPluginRegistryLock);
+    __attribute__((objc_precise_lifetime)) SpliceKitMethodHandler removedHandler = sPluginHandlers[method];
+    __attribute__((objc_precise_lifetime)) NSDictionary *removedMetadata = sPluginMethodMeta[method];
     [sPluginHandlers removeObjectForKey:method];
     [sPluginMethodMeta removeObjectForKey:method];
+    os_unfair_lock_unlock(&sPluginRegistryLock);
 }
 
 void SpliceKit_registerPluginManifest(NSString *pluginId, NSDictionary *manifest) {
+    if (!pluginId) return;
     SpliceKit_ensurePluginRegistryInit();
-    sPluginManifests[pluginId] = manifest;
+    NSDictionary *copy = [manifest copy];
+    os_unfair_lock_lock(&sPluginRegistryLock);
+    __attribute__((objc_precise_lifetime)) NSDictionary *oldManifest = sPluginManifests[pluginId];
+    sPluginManifests[pluginId] = copy;
+    os_unfair_lock_unlock(&sPluginRegistryLock);
+}
+
+static SpliceKitMethodHandler SpliceKit_pluginHandlerForMethod(NSString *method) {
+    SpliceKit_ensurePluginRegistryInit();
+    os_unfair_lock_lock(&sPluginRegistryLock);
+    SpliceKitMethodHandler handler = sPluginHandlers[method];
+    os_unfair_lock_unlock(&sPluginRegistryLock);
+    return handler;
 }
 
 // Exposed to SpliceKitBridgeMetadata.m so bridge.describe can merge plugin
 // metadata with the built-in catalog.
 NSDictionary *SpliceKit_getPluginMetadataSnapshot(void) {
     SpliceKit_ensurePluginRegistryInit();
-    return [sPluginMethodMeta copy] ?: @{};
+    os_unfair_lock_lock(&sPluginRegistryLock);
+    NSDictionary *snapshot = [sPluginMethodMeta copy];
+    os_unfair_lock_unlock(&sPluginRegistryLock);
+    return snapshot;
 }
 
 // plugin.listMethods — returns all registered plugin methods + metadata
 static NSDictionary *SpliceKit_handlePluginListMethods(NSDictionary *params) {
     SpliceKit_ensurePluginRegistryInit();
-    NSMutableArray *methods = [NSMutableArray array];
-    for (NSString *name in sPluginMethodMeta) {
-        NSMutableDictionary *entry = [sPluginMethodMeta[name] mutableCopy] ?: [NSMutableDictionary dictionary];
+    os_unfair_lock_lock(&sPluginRegistryLock);
+    NSArray<NSString *> *names = [sPluginHandlers allKeys];
+    NSDictionary *metadata = [sPluginMethodMeta copy];
+    os_unfair_lock_unlock(&sPluginRegistryLock);
+
+    NSMutableArray *methods = [NSMutableArray arrayWithCapacity:names.count];
+    for (NSString *name in metadata) {
+        NSMutableDictionary *entry = [metadata[name] mutableCopy];
         entry[@"name"] = name;
         [methods addObject:entry];
     }
     // Also include methods registered without metadata
-    for (NSString *name in sPluginHandlers) {
-        if (!sPluginMethodMeta[name]) {
+    for (NSString *name in names) {
+        if (!metadata[name]) {
             [methods addObject:@{@"name": name}];
         }
     }
-    return @{@"methods": methods, @"count": @(sPluginHandlers.count)};
+    return @{@"methods": methods, @"count": @(names.count)};
 }
 
 // plugin.list — returns all loaded plugin manifests
 static NSDictionary *SpliceKit_handlePluginList(NSDictionary *params) {
     SpliceKit_ensurePluginRegistryInit();
-    return @{@"plugins": sPluginManifests ?: @{}, @"count": @(sPluginManifests.count)};
+    os_unfair_lock_lock(&sPluginRegistryLock);
+    NSDictionary *manifests = [sPluginManifests copy];
+    os_unfair_lock_unlock(&sPluginRegistryLock);
+    return @{@"plugins": manifests, @"count": @(manifests.count)};
 }
 
 #pragma mark - Debug: Hot Plugin Loading
@@ -27614,42 +28032,286 @@ static NSDictionary *SpliceKit_handleDebugBreakpoint(NSDictionary *params) {
 // works fine. The string comparisons are fast enough — we're not doing thousands per second.
 //
 
-NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
-    NSString *method = request[@"method"];
-    id rawParams = request[@"params"];
-    // Clients sometimes send `"params": []` instead of `{}`. Without this guard,
-    // every later `params[@"key"]` crashes with "unrecognized selector sent to
-    // __NSArray0". See APPLE-MACOS-X. Coerce non-dict params to empty dict.
-    NSDictionary *params = [rawParams isKindOfClass:[NSDictionary class]] ? (NSDictionary *)rawParams : @{};
+static _Thread_local BOOL *sRPCDialogChecked;
 
-    if (![method isKindOfClass:[NSString class]]) {
-        return @{@"error": @{@"code": @(-32600), @"message": @"Invalid Request: method required"}};
+BOOL *SpliceKit_getRPCDialogCheck(void) {
+    return sRPCDialogChecked;
+}
+
+BOOL *SpliceKit_swapRPCDialogCheck(BOOL *checked) {
+    BOOL *previous = sRPCDialogChecked;
+    sRPCDialogChecked = checked;
+    return previous;
+}
+
+void SpliceKit_prepareRPCUI(void) {
+    BOOL *checked = sRPCDialogChecked;
+    if (checked) {
+        if (*checked) return;
+        *checked = YES;
+    }
+    @try {
+        SpliceKit_installEffectDragSwizzlesNow();
+        SpliceKit_autoDismissBlockingDialogs();
+    } @catch (NSException *exception) {
+        if (checked) *checked = NO;
+        @throw;
+    }
+}
+
+static NSDictionary *SpliceKit_rpcError(NSInteger code, NSString *message) {
+    return @{@"error": @{@"code": @(code), @"message": message}};
+}
+
+static NSDictionary *SpliceKit_rpcWaitError(void) {
+    SpliceKitRPCWaitStatus status = SpliceKit_getRPCWaitStatus();
+    if (status == SpliceKitRPCWaitNotStarted) {
+        return SpliceKit_rpcError(-32001, @"Main-thread dispatch timed out (20s): not started");
+    }
+    if (status == SpliceKitRPCWaitStillRunning) {
+        return SpliceKit_rpcError(-32001, @"Main-thread dispatch timed out (20s): still running");
+    }
+    return nil;
+}
+
+static NSDictionary *SpliceKit_rpcExceptionError(NSException *exception, NSString *method, id params) {
+    SpliceKit_log(@"Exception handling request: %@ - %@", exception.name, exception.reason);
+    SpliceKit_sentryCaptureException(exception, @"runtime.rpc.exception",
+                                    @{@"method": method ?: @"<unknown>", @"params": params ?: @{}});
+    return SpliceKit_rpcError(-32000, [NSString stringWithFormat:@"Internal error: %@", exception.reason]);
+}
+
+static BOOL SpliceKit_rpcMethodUsesUI(NSString *method) {
+    if ([method hasPrefix:@"bridge."] || [method hasPrefix:@"events."] || [method hasPrefix:@"async."]) {
+        return NO;
+    }
+    // A read-only safety tag is not enough: timeline/viewer reads can still
+    // require AppKit. Only skip the probe for known process-local operations.
+    static NSSet<NSString *> *nonUIMethods;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        nonUIMethods = [NSSet setWithArray:@[
+            @"system.version", @"system.getClasses", @"system.getMethods",
+            @"system.getProperties", @"system.getProtocols", @"system.getSuperchain",
+            @"system.getIvars", @"system.swizzle", @"object.get", @"object.release",
+            @"plugin.listMethods", @"plugin.list", @"debug.getConfig",
+            @"debug.listLoadedImages", @"debug.getImageSections", @"debug.getImageSymbols",
+            @"debug.getNotificationNames", @"debug.dumpRuntimeMetadata",
+            @"debug.threads", @"urlImport.status", @"otio.toFCPXML", @"beats.detect",
+        ]];
+    });
+    return ![nonUIMethods containsObject:method];
+}
+
+static BOOL SpliceKit_rpcMethodCanChangeUI(NSString *method) {
+    if ([SpliceKit_builtinMetadataForMethod(method)[@"safety"] isEqualToString:@"safe"]) return NO;
+
+    // These queries are not in the built-in safety catalog. Unclassified
+    // actions and plugins are conservatively treated as possible UI changes.
+    static NSSet<NSString *> *queryMethods;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queryMethods = [NSSet setWithArray:@[
+            @"nativeCaptions.verify", @"transitions.list", @"command.search",
+            @"liveCam.status", @"immersivePreview.status", @"immersivePreview.resolveSelectedPath",
+            @"dualTimeline.status", @"browser.listClips", @"mixer.getState", @"mixer.debug",
+            @"viewer.capture", @"timeline.capture", @"inspector.capture", @"fcpxml.export",
+            @"dialog.detect", @"viewer.getZoom", @"backgroundRender.status", @"options.get",
+            @"flexmusic.listSongs", @"flexmusic.getSong", @"flexmusic.getTiming",
+            @"montage.analyzeClips", @"montage.planEdit", @"sections.get", @"lua.getState",
+        ]];
+    });
+    return ![queryMethods containsObject:method];
+}
+
+static BOOL SpliceKit_rpcWantsAsync(NSDictionary *params) {
+    id flag = params[@"async"];
+    return [flag respondsToSelector:@selector(boolValue)] && [flag boolValue];
+}
+
+static NSUInteger SpliceKit_rpcDecimalIndex(NSString *text) {
+    if (text.length == 0) return NSNotFound;
+    NSUInteger value = 0;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar digit = [text characterAtIndex:i];
+        if (digit < '0' || digit > '9' || value > (NSUIntegerMax - (digit - '0')) / 10) {
+            return NSNotFound;
+        }
+        value = value * 10 + digit - '0';
+    }
+    return value;
+}
+
+// Rewrite only branches that contain references. Values read from previous
+// results are inserted as-is, including JSON null, numbers and containers.
+static id SpliceKit_resolveBatchValue(id value, NSArray<NSDictionary *> *results,
+                                      NSDictionary<NSString *, NSNumber *> *aliases,
+                                      NSString **missingReference) {
+    if ([value isKindOfClass:[NSString class]]) {
+        NSString *text = value;
+        if (![text hasPrefix:@"$"]) return value;
+        if ([text hasPrefix:@"$$"]) return [text substringFromIndex:1];
+        NSRange dot = [text rangeOfString:@"."];
+        if (dot.location == NSNotFound ||
+            [text rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].location != NSNotFound) {
+            return value;
+        }
+
+        NSString *root = [text substringWithRange:NSMakeRange(1, dot.location - 1)];
+        NSUInteger index = SpliceKit_rpcDecimalIndex(root);
+        if (index >= results.count && aliases[root]) index = aliases[root].unsignedIntegerValue;
+        id target = index < results.count ? results[index][@"result"] : nil;
+        if (target) {
+            NSString *path = [text substringFromIndex:NSMaxRange(dot)];
+            for (NSString *segment in [path componentsSeparatedByString:@"."]) {
+                if (segment.length == 0) {
+                    target = nil;
+                } else if ([target isKindOfClass:[NSDictionary class]]) {
+                    target = target[segment];
+                } else if ([target isKindOfClass:[NSArray class]]) {
+                    NSUInteger position = SpliceKit_rpcDecimalIndex(segment);
+                    target = position < [target count] ? target[position] : nil;
+                } else {
+                    target = nil;
+                }
+                if (!target) break;
+            }
+        }
+        if (!target) *missingReference = text;
+        return target;
     }
 
-    SpliceKit_sentrySetLastRPCMethod(method);
+    if ([value isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dictionary = value;
+        NSMutableDictionary *resolved = nil;
+        for (NSString *key in dictionary) {
+            id original = dictionary[key];
+            id replaced = SpliceKit_resolveBatchValue(original, results, aliases, missingReference);
+            if (!replaced) return nil;
+            if (replaced != original) {
+                if (!resolved) resolved = [dictionary mutableCopy];
+                resolved[key] = replaced;
+            }
+        }
+        return resolved ?: value;
+    }
 
-    SpliceKit_installEffectDragSwizzlesNow();
+    if ([value isKindOfClass:[NSArray class]]) {
+        NSArray *array = value;
+        NSMutableArray *resolved = nil;
+        for (NSUInteger index = 0; index < array.count; index++) {
+            id original = array[index];
+            id replaced = SpliceKit_resolveBatchValue(original, results, aliases, missingReference);
+            if (!replaced) return nil;
+            if (replaced != original) {
+                if (!resolved) resolved = [array mutableCopy];
+                resolved[index] = replaced;
+            }
+        }
+        return resolved ?: value;
+    }
 
-    // Auto-dismiss known blocking dialogs before processing any request
-    SpliceKit_autoDismissBlockingDialogs();
+    return value;
+}
 
-    // async=true in params: run this request on a worker queue, return a
-    // correlation_id immediately, broadcast `command.completed` when done.
-    // bridge.* / events.* / async.* / system.* are always synchronous — they're
-    // cheap and some are per-connection state.
-    BOOL wantsAsync = [params[@"async"] boolValue];
-    if (wantsAsync
-        && ![method hasPrefix:@"bridge."]
-        && ![method hasPrefix:@"events."]
-        && ![method hasPrefix:@"async."]
-        && ![method hasPrefix:@"system."]) {
+NSDictionary *SpliceKit_handleRequest(NSDictionary *request);
+
+static NSDictionary *SpliceKit_handleBatch(NSDictionary *params) {
+    id calls = params[@"calls"];
+    if (![calls isKindOfClass:[NSArray class]] || [calls count] > 1000) {
+        return SpliceKit_rpcError(-32602, @"rpc.batch calls must be an array of at most 1000 items");
+    }
+    id stopFlag = params[@"stopOnError"];
+    if (stopFlag && ![stopFlag isKindOfClass:[NSNumber class]]) {
+        return SpliceKit_rpcError(-32602, @"rpc.batch stopOnError must be a boolean");
+    }
+    // Synchronous handlers may wait for AppKit callbacks. TCP calls already
+    // execute on a worker; direct in-process callers must do the same.
+    if ([NSThread isMainThread]) {
+        return SpliceKit_rpcError(-32000, @"rpc.batch must run on a worker thread");
+    }
+
+    BOOL stopOnError = [stopFlag boolValue];
+    NSMutableArray<NSDictionary *> *results = [NSMutableArray arrayWithCapacity:[calls count]];
+    NSMutableDictionary<NSString *, NSNumber *> *aliases = nil;
+    NSUInteger failed = 0;
+    NSNumber *stoppedAt = nil;
+    for (id call in calls) {
+        @autoreleasepool {
+            NSDictionary *entry = nil;
+            NSString *method = nil;
+            id rawParams = nil;
+            NSString *name = nil;
+            NSUInteger index = results.count;
+            @try {
+                if ([call isKindOfClass:[NSDictionary class]]) {
+                    id rawMethod = call[@"method"];
+                    if ([rawMethod isKindOfClass:[NSString class]]) method = rawMethod;
+                    rawParams = call[@"params"];
+                    id rawName = call[@"as"];
+                    if ([rawName isKindOfClass:[NSString class]] && [rawName length] > 0) name = rawName;
+                    if (!method.length || (rawParams && ![rawParams isKindOfClass:[NSDictionary class]]) ||
+                        (rawName && !name)) {
+                        entry = SpliceKit_rpcError(-32602, @"rpc.batch item requires method and optional object params and string as");
+                    } else if ([method isEqualToString:@"rpc.batch"] || [method hasPrefix:@"events."] ||
+                               [method isEqualToString:@"debug.breakpoint"] || SpliceKit_rpcWantsAsync(rawParams)) {
+                        entry = SpliceKit_rpcError(-32602, @"rpc.batch does not support rpc.batch, events.*, debug.breakpoint or async items");
+                    } else {
+                        NSString *missingReference = nil;
+                        NSDictionary *resolved = SpliceKit_resolveBatchValue(rawParams ?: @{}, results, aliases, &missingReference);
+                        if (!resolved) {
+                            entry = SpliceKit_rpcError(-32602,
+                                [NSString stringWithFormat:@"Unresolved batch reference: %@", missingReference]);
+                        } else if (SpliceKit_rpcWantsAsync(resolved)) {
+                            entry = SpliceKit_rpcError(-32602, @"rpc.batch does not support async items");
+                        } else {
+                            entry = SpliceKit_handleRequest(@{@"method": method, @"params": resolved});
+                        }
+                    }
+                } else {
+                    entry = SpliceKit_rpcError(-32602, @"rpc.batch item must be an object");
+                }
+            } @catch (NSException *exception) {
+                entry = SpliceKit_rpcExceptionError(exception, method, rawParams);
+            }
+            [results addObject:entry];
+            if (name) {
+                if (!aliases) aliases = [NSMutableDictionary dictionary];
+                aliases[name] = @(index);
+            }
+            if (entry[@"error"]) {
+                failed++;
+                if (stopOnError) {
+                    stoppedAt = @(index);
+                    break;
+                }
+            }
+        }
+    }
+
+    NSMutableDictionary *summary = [@{@"results": results, @"completed": @(results.count), @"failed": @(failed)} mutableCopy];
+    if (stoppedAt) summary[@"stoppedAt"] = stoppedAt;
+    return @{@"result": summary};
+}
+
+static NSDictionary *SpliceKit_dispatchMethod(NSString *method, NSDictionary *params);
+static NSDictionary *SpliceKit_runRequest(NSDictionary *request, BOOL forwardException);
+
+static NSDictionary *SpliceKit_dispatchRequest(NSString *method, NSDictionary *params) {
+    if ([method isEqualToString:@"rpc.batch"]) return SpliceKit_handleBatch(params);
+
+    // Only the worker that actually executes an async request runs UI preflight.
+    // Connection-local and introspection namespaces remain synchronous.
+    if (SpliceKit_rpcWantsAsync(params) &&
+        ![method hasPrefix:@"bridge."] && ![method hasPrefix:@"events."] &&
+        ![method hasPrefix:@"async."] && ![method hasPrefix:@"system."]) {
         NSMutableDictionary *cleanParams = [params mutableCopy];
         [cleanParams removeObjectForKey:@"async"];
         NSDictionary *dispatched = SpliceKit_asyncDispatch(method, cleanParams,
             ^NSDictionary *(NSDictionary *innerParams) {
                 NSDictionary *innerReq = @{@"method": method, @"params": innerParams};
-                NSDictionary *innerResult = SpliceKit_handleRequest(innerReq);
-                // handleRequest wraps everything in {"result": ...} or {"error": ...};
+                NSDictionary *innerResult = SpliceKit_runRequest(innerReq, YES);
+                // RPC wraps everything in {"result": ...} or {"error": ...};
                 // unwrap for the event payload.
                 if (innerResult[@"result"]) return innerResult[@"result"];
                 return innerResult;
@@ -27657,6 +28319,19 @@ NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
         return @{@"result": dispatched};
     }
 
+    if (!SpliceKit_rpcMethodUsesUI(method)) return SpliceKit_dispatchMethod(method, params);
+
+    BOOL changesUI = SpliceKit_rpcMethodCanChangeUI(method);
+    @try {
+        SpliceKit_prepareRPCUI();
+        return SpliceKit_dispatchMethod(method, params);
+    } @finally {
+        // Even a failing edit can have opened a sheet before the error.
+        if (changesUI) *sRPCDialogChecked = NO;
+    }
+}
+
+static NSDictionary *SpliceKit_dispatchMethod(NSString *method, NSDictionary *params) {
     NSDictionary *result = nil;
 
     // system.* namespace
@@ -28204,8 +28879,7 @@ NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
     }
     // Fallthrough: check plugin handler registry before returning "method not found"
     else {
-        SpliceKit_ensurePluginRegistryInit();
-        SpliceKitMethodHandler pluginHandler = sPluginHandlers[method];
+        SpliceKitMethodHandler pluginHandler = SpliceKit_pluginHandlerForMethod(method);
         if (pluginHandler) {
             result = pluginHandler(params);
         } else {
@@ -28214,11 +28888,55 @@ NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
         }
     }
 
-    if (result[@"error"] && ![result[@"error"] isKindOfClass:[NSDictionary class]]) {
-        return @{@"error": @{@"code": @(-32000), @"message": result[@"error"]}};
+    if (!result) return SpliceKit_rpcWaitError() ?: SpliceKit_rpcError(-32000, @"Handler returned no result");
+    id error = result[@"error"];
+    if (error && ![error isKindOfClass:[NSDictionary class]]) {
+        return @{@"error": @{@"code": @(-32000), @"message": error}};
     }
+    if ([error[@"code"] isEqual:@(-32001)]) return @{@"error": error};
 
     return @{@"result": result};
+}
+
+static NSDictionary *SpliceKit_runRequest(NSDictionary *request, BOOL forwardException) {
+    if (![request isKindOfClass:[NSDictionary class]]) {
+        return SpliceKit_rpcError(-32600, @"Invalid Request: object required");
+    }
+    NSString *method = request[@"method"];
+    if (![method isKindOfClass:[NSString class]]) {
+        return SpliceKit_rpcError(-32600, @"Invalid Request: method required");
+    }
+    NSDictionary *waitError = SpliceKit_rpcWaitError();
+    if (waitError) return waitError;
+
+    id rawParams = request[@"params"];
+    // Preserve the historical coercion of non-object params for single calls.
+    NSDictionary *params = [rawParams isKindOfClass:[NSDictionary class]] ? rawParams : @{};
+    BOOL dialogChecked = NO;
+    BOOL *previousDialogChecked = sRPCDialogChecked;
+    if (!previousDialogChecked) sRPCDialogChecked = &dialogChecked;
+    SpliceKitRPCWaitStatus previousWaitStatus = SpliceKit_swapRPCWaitStatus(SpliceKitRPCWaitActive);
+    @try {
+        SpliceKit_sentrySetLastRPCMethod(method);
+        NSDictionary *response = SpliceKit_dispatchRequest(method, params);
+        NSDictionary *timeout = SpliceKit_rpcWaitError();
+        if (timeout && ![response[@"error"][@"code"] isEqual:@(-32001)]) return timeout;
+        return response;
+    } @catch (NSException *exception) {
+        NSDictionary *timeout = SpliceKit_rpcWaitError();
+        if (timeout) return timeout;
+        // The async worker has its own exception-to-event conversion. Other
+        // callers include C callbacks and queue blocks that must not unwind.
+        if (forwardException) @throw;
+        return SpliceKit_rpcExceptionError(exception, method, rawParams);
+    } @finally {
+        SpliceKit_swapRPCWaitStatus(previousWaitStatus);
+        sRPCDialogChecked = previousDialogChecked;
+    }
+}
+
+NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
+    return SpliceKit_runRequest(request, NO);
 }
 
 #pragma mark - Client Handler
@@ -28227,93 +28945,132 @@ NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
 // one JSON-RPC request per line, one JSON response per line. No framing,
 // no content-length headers — just newline-delimited JSON over TCP.
 //
-// The 64KB buffer is generous — most requests are well under 1KB.
-// The only large ones are FCPXML imports, and even those rarely hit 64KB.
+// Bound the assembled frame, not the socket read. Most requests fit in one
+// read and use a no-copy view. Only fragmented requests allocate a buffer,
+// and a large buffer does not become permanent per-connection storage.
 //
+enum { SpliceKitMaxRequestBytes = 64 * 1024 * 1024 };
+
+typedef struct {
+    uint8_t buffer[16 * 1024];
+    size_t offset;
+    size_t end;
+} SpliceKitLineReader;
+
+static NSData *SpliceKit_readJSONLine(int fd, SpliceKitLineReader *reader, BOOL *tooLong) {
+    NSMutableData *partial = nil;
+    for (;;) {
+        if (reader->offset == reader->end) {
+            ssize_t bytesRead;
+            do {
+                bytesRead = recv(fd, reader->buffer, sizeof(reader->buffer), 0);
+            } while (bytesRead < 0 && errno == EINTR);
+            if (bytesRead <= 0) return bytesRead == 0 ? partial : nil;
+            reader->offset = 0;
+            reader->end = (size_t)bytesRead;
+        }
+
+        uint8_t *start = reader->buffer + reader->offset;
+        size_t available = reader->end - reader->offset;
+        const uint8_t *newline = memchr(start, '\n', available);
+        size_t count = newline ? (size_t)(newline - start) : available;
+        if (count > SpliceKitMaxRequestBytes - partial.length) {
+            *tooLong = YES;
+            return nil;
+        }
+        reader->offset += count + (newline != NULL);
+        if (newline && !partial) {
+            return [NSData dataWithBytesNoCopy:start length:count freeWhenDone:NO];
+        }
+        if (!partial) partial = [[NSMutableData alloc] init];
+        [partial appendBytes:start length:count];
+        if (newline) return partial;
+    }
+}
+
+static NSData *SpliceKit_serializeRPCResponse(NSDictionary *response) {
+    @try {
+        NSData *json = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+        if (json) return json;
+    } @catch (NSException *exception) {
+        SpliceKit_log(@"Exception serializing RPC response: %@ - %@", exception.name, exception.reason);
+    }
+
+    // A handler can return an object JSONSerialization cannot encode. Keep
+    // the request id so a waiting client can match the replacement response.
+    NSDictionary *fallback = @{
+        @"jsonrpc": @"2.0",
+        @"id": response[@"id"] ?: [NSNull null],
+        @"error": SpliceKit_rpcError(-32603, @"Response serialization failed")[@"error"],
+    };
+    return [NSJSONSerialization dataWithJSONObject:fallback options:0 error:nil]
+        ?: [@"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Response serialization failed\"}}"
+            dataUsingEncoding:NSUTF8StringEncoding];
+}
 
 static void SpliceKit_handleClient(int clientFd) {
-    SpliceKit_addConnectedClientFd(clientFd);
+    dispatch_queue_t writeQueue = SpliceKit_addConnectedClientFd(clientFd);
 
-    // Publish the fd for this thread so handlers like events.subscribe can
-    // identify which connection they're running for. Cleared via asyncCleanupFd
-    // when the client disconnects.
+    // Publish the fd for connection-local handlers such as events.subscribe.
     SpliceKit_asyncSetCurrentFd(clientFd);
-
-    FILE *stream = fdopen(clientFd, "r+");
-    if (!stream) {
-        close(clientFd);
-        return;
-    }
 
     CFAbsoluteTime connectedAt = CFAbsoluteTimeGetCurrent();
     NSUInteger requestCount = 0;
     char firstMethod[128] = {0};
     char lastMethod[128] = {0};
 
-    char buffer[65536];
-    while (fgets(buffer, sizeof(buffer), stream)) {
+    SpliceKitLineReader reader = {0};
+    for (;;) {
         @autoreleasepool {
-            NSData *data = [NSData dataWithBytes:buffer length:strlen(buffer)];
-            NSError *jsonError = nil;
-            NSDictionary *request = [NSJSONSerialization JSONObjectWithData:data
-                                                                   options:0
-                                                                     error:&jsonError];
+            BOOL tooLong = NO;
+            NSData *data = SpliceKit_readJSONLine(clientFd, &reader, &tooLong);
+            if (!data && !tooLong) break;
 
-            NSMutableDictionary *response = [NSMutableDictionary dictionary];
-            response[@"jsonrpc"] = @"2.0";
-
-            if (request[@"id"]) {
-                response[@"id"] = request[@"id"];
-            }
-
-            if (jsonError || !request) {
-                response[@"error"] = @{@"code": @(-32700),
-                                       @"message": @"Parse error"};
+            NSMutableDictionary *response = [@{@"jsonrpc": @"2.0"} mutableCopy];
+            if (tooLong) {
+                response[@"error"] = SpliceKit_rpcError(-32700, @"Request line exceeds 64 MiB")[@"error"];
             } else {
-                NSString *method = [request[@"method"] isKindOfClass:[NSString class]]
-                    ? request[@"method"] : nil;
-                if (method.length > 0) {
-                    requestCount += 1;
-                    const char *methodName = [method UTF8String] ?: "<unknown>";
-                    if (firstMethod[0] == '\0') {
-                        strlcpy(firstMethod, methodName, sizeof(firstMethod));
-                    }
-                    strlcpy(lastMethod, methodName, sizeof(lastMethod));
+                id parsed = nil;
+                if (data.length > 0 && !memchr(data.bytes, '\0', data.length)) {
+                    parsed = [NSJSONSerialization JSONObjectWithData:data
+                                                              options:NSJSONReadingFragmentsAllowed
+                                                                error:nil];
                 }
-                @try {
-                    NSDictionary *result = SpliceKit_handleRequest(request);
-                    if (result[@"error"]) {
-                        response[@"error"] = result[@"error"];
-                    } else {
-                        response[@"result"] = result[@"result"];
+                if (!parsed) {
+                    response[@"error"] = SpliceKit_rpcError(-32700, @"Parse error")[@"error"];
+                } else if (![parsed isKindOfClass:[NSDictionary class]]) {
+                    response[@"error"] = SpliceKit_rpcError(-32600, @"Invalid Request: object required")[@"error"];
+                } else {
+                    NSDictionary *request = parsed;
+                    response[@"id"] = request[@"id"];
+                    NSString *method = [request[@"method"] isKindOfClass:[NSString class]]
+                        ? request[@"method"] : nil;
+                    if (method.length > 0) {
+                        requestCount += 1;
+                        const char *methodName = [method UTF8String] ?: "<unknown>";
+                        if (firstMethod[0] == '\0') {
+                            strlcpy(firstMethod, methodName, sizeof(firstMethod));
+                        }
+                        strlcpy(lastMethod, methodName, sizeof(lastMethod));
                     }
-                } @catch (NSException *exception) {
-                    SpliceKit_log(@"Exception handling request: %@ - %@",
-                                  exception.name, exception.reason);
-                    SpliceKit_sentryCaptureException(exception,
-                                                     @"runtime.rpc.exception",
-                                                     @{
-                                                         @"method": method ?: @"<unknown>",
-                                                         @"params": request[@"params"] ?: @{}
-                                                     });
-                    response[@"error"] = @{
-                        @"code": @(-32000),
-                        @"message": [NSString stringWithFormat:@"Internal error: %@", exception.reason]
-                    };
+                    @try {
+                        [response addEntriesFromDictionary:SpliceKit_handleRequest(request)];
+                    } @catch (NSException *exception) {
+                        [response addEntriesFromDictionary:
+                            SpliceKit_rpcExceptionError(exception, method, request[@"params"])];
+                    }
                 }
             }
 
-            NSData *responseJson = [NSJSONSerialization dataWithJSONObject:response
-                                                                  options:0
-                                                                    error:nil];
-            if (responseJson) {
-                // Route through the per-fd write lock so async event broadcasts
-                // can't slice into the middle of this reply. Matches the
-                // broadcast path — same raw write(), same lock.
-                NSMutableData *line = [responseJson mutableCopy];
-                [line appendBytes:"\n" length:1];
-                SpliceKit_writeLineToClientFd(clientFd, line);
-            }
+            NSData *responseJson = SpliceKit_serializeRPCResponse(response);
+            __block BOOL wroteResponse = NO;
+            dispatch_sync(writeQueue, ^{
+                wroteResponse = SpliceKit_writeJSONLine(clientFd, responseJson);
+                // Finish the write side after the error even if more of
+                // the oversized request is queued on the read side.
+                if (tooLong && wroteResponse) shutdown(clientFd, SHUT_WR);
+            });
+            if (!wroteResponse || tooLong) break;
         }
     }
 
@@ -28329,11 +29086,7 @@ static void SpliceKit_handleClient(int clientFd) {
                           lastMethod[0] ? lastMethod : "<unknown>", duration);
         }
     }
-    SpliceKit_removeConnectedClientFd(clientFd);
-    SpliceKit_asyncCleanupFd(clientFd);
-    SpliceKit_drainWriteQueueForClientFd(clientFd);
-    SpliceKit_releaseWriteQueueForClientFd(clientFd);
-    fclose(stream);
+    SpliceKit_removeConnectedClientFd(clientFd, writeQueue);
 }
 
 #pragma mark - Server
@@ -28349,9 +29102,6 @@ static void SpliceKit_handleClient(int clientFd) {
 
 void SpliceKit_startControlServer(void) {
     sClientQueue = dispatch_queue_create("com.splicekit.clients", DISPATCH_QUEUE_SERIAL);
-    dispatch_queue_set_specific(sClientQueue, &sClientQueueSpecificKey,
-                                &sClientQueueSpecificKey, NULL);
-    sConnectedClients = [NSMutableArray array];
     sClientWriteQueues = [NSMutableDictionary dictionary];
 
     int serverFd = socket(AF_INET, SOCK_STREAM, 0);
@@ -28399,8 +29149,9 @@ void SpliceKit_startControlServer(void) {
     dispatch_source_set_event_handler(acceptSource, ^{
         int clientFd = accept(serverFd, NULL, NULL);
         if (clientFd < 0) return;
-        int noSigPipe = 1;
-        setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe));
+        int enabled = 1;
+        setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+        setsockopt(clientFd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled));
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             SpliceKit_handleClient(clientFd);
         });

@@ -617,6 +617,7 @@ static SpliceKitCaptionAnimation SpliceKitCaption_animationFromName(NSString *na
 @property (nonatomic, copy) NSString *lastHeadlessRestoredSequenceKey;
 @property (nonatomic, copy) NSString *lastHealedSequenceKey;
 @property (nonatomic, strong) id automaticRestoreObserver;
+@property (nonatomic, strong) id automaticSequenceRestoreObserver;
 @property (nonatomic) NSUInteger automaticRestoreGeneration;
 - (double)captionFrameDurationSeconds;
 - (NSArray<SpliceKitTranscriptWord *> *)normalizedCaptionWordsFromWords:(NSArray<SpliceKitTranscriptWord *> *)words
@@ -1463,21 +1464,38 @@ static void SpliceKit_installDragSpy(void) {
 
     if (!self.automaticRestoreObserver) {
         __weak typeof(self) weakSelf = self;
-        // We fire restore whenever an FCP window becomes main — including on
-        // launch-time timeline restoration — because caption positions don't
-        // survive in the project XML and must be reapplied via ObjC.
-        self.automaticRestoreObserver =
-            [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidBecomeMainNotification
-                                                              object:nil
-                                                               queue:[NSOperationQueue mainQueue]
-                                                          usingBlock:^(__unused NSNotification *note) {
+        NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+        void (^schedule)(NSNotification *) = ^(__unused NSNotification *note) {
             [weakSelf scheduleAutomaticRestoreAttemptsWithInitialDelay:0.15];
-        }];
+        };
+        self.automaticRestoreObserver = [center addObserverForName:NSWindowDidBecomeMainNotification
+            object:nil queue:[NSOperationQueue mainQueue] usingBlock:schedule];
+        // A late project open can replace a sequence with no saved captions in
+        // the same window, after that sequence's retry burst has stopped.
+        self.automaticSequenceRestoreObserver = [center addObserverForName:@"FFTimelineEditorDidLoadSequenceNotification"
+            object:nil queue:[NSOperationQueue mainQueue] usingBlock:schedule];
     }
 
     // Always kick off a restore attempt on enable so captions repair even if
     // the current window became main before the observer was attached.
     [self scheduleAutomaticRestoreAttemptsWithInitialDelay:0.6];
+}
+
+- (void)scheduleAutomaticRestoreAttempt:(NSUInteger)attempt
+                               starting:(dispatch_time_t)start
+                             generation:(NSUInteger)generation {
+    static const NSTimeInterval offsets[] = {0.0, 0.35, 0.9, 1.8, 3.5, 6.0, 10.0};
+    if (attempt >= sizeof(offsets) / sizeof(offsets[0])) return;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(start, (int64_t)(offsets[attempt] * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self || self.automaticRestoreGeneration != generation) return;
+        if ([self repairPersistedCaptionsOnCurrentSequenceIfNeeded] &&
+            self.automaticRestoreGeneration == generation) {
+            [self scheduleAutomaticRestoreAttempt:attempt + 1 starting:start generation:generation];
+        }
+    });
 }
 
 - (void)scheduleAutomaticRestoreAttemptsWithInitialDelay:(NSTimeInterval)initialDelay {
@@ -1488,20 +1506,8 @@ static void SpliceKit_installDragSpy(void) {
         return;
     }
 
-    self.automaticRestoreGeneration += 1;
-    NSUInteger generation = self.automaticRestoreGeneration;
-    NSArray<NSNumber *> *offsets = @[ @0.0, @0.35, @0.9, @1.8, @3.5, @6.0, @10.0 ];
-    __weak typeof(self) weakSelf = self;
-
-    for (NSNumber *offset in offsets) {
-        NSTimeInterval delay = initialDelay + offset.doubleValue;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            if (!weakSelf) return;
-            if (weakSelf.automaticRestoreGeneration != generation) return;
-            [weakSelf repairPersistedCaptionsOnCurrentSequenceIfNeeded];
-        });
-    }
+    dispatch_time_t start = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(initialDelay * NSEC_PER_SEC));
+    [self scheduleAutomaticRestoreAttempt:0 starting:start generation:++self.automaticRestoreGeneration];
 }
 
 - (NSDictionary *)captionDraftGroupingDictionary {
@@ -3917,8 +3923,7 @@ static NSString *const kCaptionImportProjectPrefix = @"SpliceKit Caption Import"
 
 // Enumerate all sequences in the active library. Must be called on main thread.
 static NSArray *SpliceKitCaption_allSequences(void) {
-    id activeLibs = ((id (*)(id, SEL))objc_msgSend)(
-        objc_getClass("FFLibraryDocument"), NSSelectorFromString(@"copyActiveLibraries"));
+    id activeLibs = SpliceKit_activeLibraries();
     if (!activeLibs || [(NSArray *)activeLibs count] == 0) return @[];
     id library = [(NSArray *)activeLibs objectAtIndex:0];
     id seqSet = ((id (*)(id, SEL))objc_msgSend)(library,
@@ -5637,17 +5642,15 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     id sequence = SpliceKitCaption_currentSequence();
     if (!sequence) return;
 
+    NSString *sequenceKey = SpliceKit_sequenceIdentity(sequence)[@"cacheKey"];
+    if (sequenceKey.length > 0 &&
+        [self.lastRestoredSequenceKey isEqualToString:sequenceKey] &&
+        self.mutableWords.count > 0) return;
+
     NSDictionary *state = SpliceKit_loadSequenceState(sequence);
     NSDictionary *captions = [state[@"captions"] isKindOfClass:[NSDictionary class]] ? state[@"captions"] : nil;
     NSDictionary *transcript = [state[@"transcript"] isKindOfClass:[NSDictionary class]] ? state[@"transcript"] : nil;
-    NSString *sequenceKey = [state[@"sequenceIdentity"] isKindOfClass:[NSDictionary class]]
-        ? state[@"sequenceIdentity"][@"cacheKey"] : nil;
     if (!captions && !transcript) return;
-    if (sequenceKey.length > 0 &&
-        [self.lastRestoredSequenceKey isEqualToString:sequenceKey] &&
-        self.mutableWords.count > 0) {
-        return;
-    }
 
     self.suppressPersistenceWrites = YES;
 
@@ -5701,19 +5704,24 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     self.suppressPersistenceWrites = NO;
 }
 
-- (void)repairPersistedCaptionsOnCurrentSequenceIfNeeded {
+// Returns YES only when automatic restore should try again.
+- (BOOL)repairPersistedCaptionsOnCurrentSequenceIfNeeded {
     if (![NSThread isMainThread]) {
+        __block BOOL retry = NO;
         SpliceKit_executeOnMainThread(^{
-            [self repairPersistedCaptionsOnCurrentSequenceIfNeeded];
+            retry = [self repairPersistedCaptionsOnCurrentSequenceIfNeeded];
         });
-        return;
+        return retry;
     }
 
     id sequence = SpliceKitCaption_currentSequence();
-    if (!sequence) {
-        SpliceKit_log(@"[Captions] Persisted caption repair skipped: no active sequence");
-        return;
-    }
+    if (!sequence) return YES; // FCP may still be opening the project.
+
+    NSString *sequenceKey = SpliceKit_sequenceIdentity(sequence)[@"cacheKey"];
+    if (sequenceKey.length == 0) return YES;
+    BOOL panelVisible = self.panel.isVisible;
+    NSString *completedKey = panelVisible ? self.lastHealedSequenceKey : self.lastHeadlessRestoredSequenceKey;
+    if ([completedKey isEqualToString:sequenceKey]) return NO;
 
     NSDictionary *state = SpliceKit_loadSequenceState(sequence);
     NSDictionary *captions = [state[@"captions"] isKindOfClass:[NSDictionary class]] ? state[@"captions"] : nil;
@@ -5721,34 +5729,10 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
         ? captions[@"generatedRuntimeEntries"] : nil;
     NSDictionary *styleDict = [captions[@"generatedStyle"] isKindOfClass:[NSDictionary class]]
         ? captions[@"generatedStyle"] : nil;
-    NSString *sequenceKey = [state[@"sequenceIdentity"] isKindOfClass:[NSDictionary class]]
-        ? state[@"sequenceIdentity"][@"cacheKey"] : nil;
-    BOOL panelVisible = (self.panel && self.panel.isVisible);
-    SpliceKit_log(@"[Captions] Persisted caption repair begin: sequenceKey=%@ panelVisible=%@ runtimeEntries=%lu",
-                  sequenceKey ?: @"<nil>",
-                  panelVisible ? @"YES" : @"NO",
-                  (unsigned long)runtimeEntries.count);
-    // Do NOT gate on panel visibility here: the Motion generator's position/scale
-    // channel values don't persist into the FCP project XML, so on cold relaunch
-    // titles render at the template's default (center) until something re-applies
-    // them. We run the repair headlessly so captions snap back to their correct
-    // lower-third position without requiring the user to open the panel.
-    if (runtimeEntries.count == 0 || !styleDict) {
-        SpliceKit_log(@"[Captions] Persisted caption repair skipped: runtime entries or style missing");
-        return;
-    }
-    if (panelVisible) {
-        if (sequenceKey.length > 0 && [self.lastHealedSequenceKey isEqualToString:sequenceKey]) {
-            SpliceKit_log(@"[Captions] Persisted caption repair skipped: panel-visible restore already completed for %@", sequenceKey);
-            return;
-        }
-    } else {
-        if (sequenceKey.length > 0 && [self.lastHeadlessRestoredSequenceKey isEqualToString:sequenceKey]) {
-            SpliceKit_log(@"[Captions] Persisted caption repair skipped: headless restore already completed for %@", sequenceKey);
-            return;
-        }
-    }
+    if (runtimeEntries.count == 0 || !styleDict) return NO;
 
+    // Restore headlessly too: Motion position/scale channels do not survive
+    // relaunch in the project XML.
     SpliceKitCaptionStyle *generatedStyle = [SpliceKitCaptionStyle fromDictionary:styleDict];
     CGFloat yOffset = [self yOffsetForStyle:generatedStyle];
     BOOL needsPosition = (generatedStyle.position != SpliceKitCaptionPositionCenter || generatedStyle.customYOffset != 0);
@@ -5843,13 +5827,13 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
                       panelVisible ? @"YES" : @"NO");
     }
 
+    if (!fullyRestoredText || !fullyRestoredStyled || !fullyRestoredPosition) return YES;
     if (panelVisible) {
-        if (fullyRestoredText && fullyRestoredStyled && fullyRestoredPosition) {
-            self.lastHealedSequenceKey = sequenceKey;
-        }
-    } else if (fullyRestoredText && fullyRestoredStyled && fullyRestoredPosition) {
+        self.lastHealedSequenceKey = sequenceKey;
+    } else {
         self.lastHeadlessRestoredSequenceKey = sequenceKey;
     }
+    return NO;
 }
 
 #pragma mark - State

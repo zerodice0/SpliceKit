@@ -18,6 +18,7 @@ SpliceKitBRAWDecoderInProcess.mm
 SpliceKitMediaExtensionGuard.m
 SpliceKitVP9.mm
 SpliceKitMKV.m
+SpliceKitImportScan.m
 SpliceKitServer.m
 SpliceKitBridgeMetadata.m
 SpliceKitAsync.m

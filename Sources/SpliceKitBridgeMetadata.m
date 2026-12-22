@@ -37,6 +37,7 @@ static void SpliceKit_initBuiltinMetadata(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         sBuiltinMetadata = @{
+            @"rpc.batch": meta(@"destructive", @"Run up to 1000 RPC calls in order; calls can modify projects or libraries."),
             // system.*
             @"system.version": meta(@"safe", @"SpliceKit + FCP version info."),
             @"system.getClasses": meta(@"safe", @"Enumerate ObjC classes in the process."),

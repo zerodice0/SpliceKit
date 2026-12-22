@@ -309,10 +309,11 @@ static BOOL OV_collectionIsRenderable(id collection) {
             [NSColor colorWithSRGBRed:0.55 green:0.55 blue:0.58 alpha:1.0];
         NSColor *bgColor =
             [NSColor colorWithSRGBRed:0.08 green:0.08 blue:0.09 alpha:1.0];
-        id renderer = ((id (*)(id, SEL,
-                               double, double, double, double, double, double,
-                               double, double, double, BOOL,
-                               id, id))objc_msgSend)(
+        // The initializer consumes the allocated renderer and returns at +1.
+        typedef id (*RendererInit)(id NS_RELEASES_ARGUMENT target, SEL selector,
+                                   double, double, double, double, double, double,
+                                   double, double, double, BOOL, id, id) NS_RETURNS_RETAINED;
+        id renderer = ((RendererInit)objc_msgSend)(
             inst, fullInit,
             w, h,                 // width, imageHeight
             1.0, 0.0, 0.0, 0.0,   // top, left, right, bottom
@@ -350,7 +351,9 @@ static BOOL OV_collectionIsRenderable(id collection) {
         NSMutableArray *rectsAndColors = nil;
         OV_CMTime     invalidTime  = {0, 0, 0, 0};
         OV_CMTimeRange invalidRange = {{0,0,0,0}, {0,0,0,0}};
-        NSImage *img = ((NSImage *(*)(id, SEL, id, OV_CMTime, OV_CMTimeRange, id, id))objc_msgSend)(
+        // newImageFromCollection: is in the new family and returns its image at +1.
+        typedef NSImage *(*RenderImage)(id, SEL, id, OV_CMTime, OV_CMTimeRange, id, id) NS_RETURNS_RETAINED;
+        NSImage *img = ((RenderImage)objc_msgSend)(
             renderer, renderSel, collection, invalidTime, invalidRange, rectsAndColors, nil);
 
         static int sRenderCount = 0;

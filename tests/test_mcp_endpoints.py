@@ -146,6 +146,34 @@ def test_system():
     expect_error("swizzle (stub)", rpc("system.swizzle", {}))
 
 
+def test_rpc_batch():
+    print("\n[rpc.batch]")
+    calls = [
+        {"method": "system.version", "as": "version"},
+        {"method": "system.getClasses", "params": {"filter": "$version.splicekit_version"}},
+        {"method": "system.getClasses", "params": {"filter": "$version.no_such_field"}},
+        {"method": "system.version"},
+    ]
+    r = rpc("rpc.batch", {"calls": calls, "stopOnError": True})
+    ok("alias reference and early stop", r, lambda r: (
+        (result := _res(r)).get("completed") == 3
+        and result.get("failed") == 1
+        and result.get("stoppedAt") == 2
+        and len(rows := result.get("results", [])) == 3
+        and "classes" in rows[1].get("result", {})
+        and rows[2].get("error", {}).get("code") == -32602
+    ))
+
+    r = rpc("rpc.batch", {"calls": calls, "stopOnError": False})
+    ok("continued after failed reference", r, lambda r: (
+        (result := _res(r)).get("completed") == 4
+        and result.get("failed") == 1
+        and "stoppedAt" not in result
+        and len(rows := result.get("results", [])) == 4
+        and "splicekit_version" in rows[3].get("result", {})
+    ))
+
+
 def test_timeline():
     print("\n[timeline.*]")
     ok("action (toggleSnapping)", rpc("timeline.action", {"action": "toggleSnapping"}))
@@ -610,6 +638,7 @@ def test_new_actions():
 
 TEST_GROUPS = {
     "system": test_system,
+    "rpc_batch": test_rpc_batch,
     "timeline": test_timeline,
     "timeline_direct": test_timeline_direct,
     "playback": test_playback,

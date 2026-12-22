@@ -256,14 +256,60 @@ static id SpliceKitLua_toObjC(lua_State *L, int idx) {
 #pragma mark - Helper: Call Handler on Main Thread
 // ============================================================================
 
-// Call a SpliceKit handler on the main thread and return its result.
-// The Lua queue is a background queue, so this always crosses threads.
-static NSDictionary *SpliceKitLua_callHandler(NSDictionary *(^handler)(void)) {
-    __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
-        result = handler();
+// A synchronous queue hop may run inline or on another thread. Propagate
+// the RPC scope in either case; the caller cannot use it until this returns.
+static void SpliceKitLua_runRPCOnQueue(dispatch_block_t work) {
+    BOOL localDialogChecked = NO;
+    BOOL *dialogCheck = SpliceKit_getRPCDialogCheck() ?: &localDialogChecked;
+    SpliceKitRPCWaitStatus callerStatus = SpliceKit_getRPCWaitStatus();
+    __block SpliceKitRPCWaitStatus finishedStatus = callerStatus;
+    dispatch_sync(sLuaQueue, ^{
+        BOOL *previousDialogCheck = SpliceKit_swapRPCDialogCheck(dialogCheck);
+        SpliceKitRPCWaitStatus previousStatus = SpliceKit_swapRPCWaitStatus(callerStatus);
+        @try {
+            work();
+        } @finally {
+            finishedStatus = SpliceKit_swapRPCWaitStatus(previousStatus);
+            SpliceKit_swapRPCDialogCheck(previousDialogCheck);
+        }
     });
-    return result;
+    if (finishedStatus != callerStatus) SpliceKit_swapRPCWaitStatus(finishedStatus);
+}
+
+static NSDictionary *SpliceKitLua_bridgeError(NSException *exception) {
+    // Main-thread timeouts already carry "not started" or "still running".
+    return @{@"error": exception.reason ?: exception.name};
+}
+
+static NSDictionary *SpliceKitLua_callUIHandler(BOOL changesUI, NSDictionary *(^handler)(void)) {
+    __block NSDictionary *result = nil;
+    @try {
+        SpliceKit_prepareRPCUI();
+        SpliceKit_executeOnMainThread(^{
+            result = handler();
+        });
+        return result;
+    } @catch (NSException *exception) {
+        // Never unwind through lua_pcall or the dispatch_sync that owns it.
+        return SpliceKitLua_bridgeError(exception);
+    } @finally {
+        BOOL *dialogCheck = SpliceKit_getRPCDialogCheck();
+        if (changesUI && dialogCheck) *dialogCheck = NO;
+    }
+}
+
+static NSDictionary *SpliceKitLua_callHandler(NSDictionary *(^handler)(void)) {
+    return SpliceKitLua_callUIHandler(YES, handler);
+}
+
+// RPC handlers arrange their own main-thread hops. Keep the routing on the
+// Lua queue so nested requests share the script's preflight state.
+static NSDictionary *SpliceKitLua_request(NSDictionary *request) {
+    @try {
+        return SpliceKit_handleRequest(request);
+    } @catch (NSException *exception) {
+        return SpliceKitLua_bridgeError(exception);
+    }
 }
 
 // ============================================================================
@@ -346,28 +392,24 @@ static int sk_go_to_end(lua_State *L) {
     return 1;
 }
 
-static int sk_next_frame(lua_State *L) {
+static int sk_step_frames(lua_State *L, NSString *action) {
     int count = (int)luaL_optinteger(L, 1, 1);
-    __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
-        for (int i = 0; i < count; i++) {
-            result = SpliceKit_handlePlayback(@{@"action": @"nextFrame"});
-        }
+    NSDictionary *params = @{@"action": action};
+    NSDictionary *result = SpliceKitLua_callHandler(^{
+        NSDictionary *last = nil;
+        for (int i = 0; i < count; i++) last = SpliceKit_handlePlayback(params);
+        return last;
     });
     SpliceKitLua_pushValue(L, result);
     return 1;
 }
 
+static int sk_next_frame(lua_State *L) {
+    return sk_step_frames(L, @"nextFrame");
+}
+
 static int sk_prev_frame(lua_State *L) {
-    int count = (int)luaL_optinteger(L, 1, 1);
-    __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
-        for (int i = 0; i < count; i++) {
-            result = SpliceKit_handlePlayback(@{@"action": @"prevFrame"});
-        }
-    });
-    SpliceKitLua_pushValue(L, result);
-    return 1;
+    return sk_step_frames(L, @"prevFrame");
 }
 
 static int sk_seek(lua_State *L) {
@@ -413,7 +455,7 @@ static int sk_color_board(lua_State *L) {
 static int sk_clips(lua_State *L) {
     // Return the detailed state with full item list — this is what scripts need
     // to iterate over clips, get durations, positions, etc.
-    NSDictionary *result = SpliceKitLua_callHandler(^{
+    NSDictionary *result = SpliceKitLua_callUIHandler(NO, ^{
         return SpliceKit_handleTimelineGetDetailedState(@{});
     });
     SpliceKitLua_pushValue(L, result);
@@ -421,7 +463,7 @@ static int sk_clips(lua_State *L) {
 }
 
 static int sk_position(lua_State *L) {
-    NSDictionary *result = SpliceKitLua_callHandler(^{
+    NSDictionary *result = SpliceKitLua_callUIHandler(NO, ^{
         return SpliceKit_handlePlaybackGetPosition(@{});
     });
     SpliceKitLua_pushValue(L, result);
@@ -433,9 +475,7 @@ static int sk_selected(lua_State *L) {
         @"method": @"selection.getSelectedClips",
         @"params": @{}
     };
-    NSDictionary *result = SpliceKitLua_callHandler(^{
-        return SpliceKit_handleRequest(request);
-    });
+    NSDictionary *result = SpliceKitLua_request(request);
     id inner = result[@"result"];
     SpliceKitLua_pushValue(L, inner ?: result);
     return 1;
@@ -450,7 +490,7 @@ static int sk_import_url(lua_State *L) {
         NSDictionary *options = SpliceKitLua_toNSDictionary(L, 2);
         if (options) [params addEntriesFromDictionary:options];
     }
-    NSDictionary *response = SpliceKit_handleRequest(@{
+    NSDictionary *response = SpliceKitLua_request(@{
         @"method": @"urlImport.import",
         @"params": params
     });
@@ -466,7 +506,7 @@ static int sk_import_url_start(lua_State *L) {
         NSDictionary *options = SpliceKitLua_toNSDictionary(L, 2);
         if (options) [params addEntriesFromDictionary:options];
     }
-    NSDictionary *response = SpliceKit_handleRequest(@{
+    NSDictionary *response = SpliceKitLua_request(@{
         @"method": @"urlImport.start",
         @"params": params
     });
@@ -477,7 +517,7 @@ static int sk_import_url_start(lua_State *L) {
 
 static int sk_import_url_status(lua_State *L) {
     const char *jobID = luaL_checkstring(L, 1);
-    NSDictionary *response = SpliceKit_handleRequest(@{
+    NSDictionary *response = SpliceKitLua_request(@{
         @"method": @"urlImport.status",
         @"params": @{@"job_id": @(jobID)}
     });
@@ -488,7 +528,7 @@ static int sk_import_url_status(lua_State *L) {
 
 static int sk_import_url_cancel(lua_State *L) {
     const char *jobID = luaL_checkstring(L, 1);
-    NSDictionary *response = SpliceKit_handleRequest(@{
+    NSDictionary *response = SpliceKitLua_request(@{
         @"method": @"urlImport.cancel",
         @"params": @{@"job_id": @(jobID)}
     });
@@ -510,12 +550,7 @@ static int sk_rpc(lua_State *L) {
         @"method": @(method),
         @"params": params
     };
-    // Call handleRequest directly on the Lua queue — NOT on the main thread.
-    // Each RPC handler internally dispatches to main thread when needed.
-    // Forcing everything through the main thread here caused soft deadlocks:
-    // polling loops (e.g. transcript.getState) would starve the main thread
-    // runloop, preventing async operations (transcription) from progressing.
-    NSDictionary *response = SpliceKit_handleRequest(request);
+    NSDictionary *response = SpliceKitLua_request(request);
     id result = response[@"result"];
     SpliceKitLua_pushValue(L, result ?: response);
     return 1;
@@ -530,9 +565,7 @@ static int sk_eval(lua_State *L) {
         @"method": @"debug.eval",
         @"params": @{@"expression": @(expr)}
     };
-    NSDictionary *response = SpliceKitLua_callHandler(^{
-        return SpliceKit_handleRequest(request);
-    });
+    NSDictionary *response = SpliceKitLua_request(request);
     id result = response[@"result"];
     SpliceKitLua_pushValue(L, result ?: response);
     return 1;
@@ -570,9 +603,7 @@ static int sk_call(lua_State *L) {
         @"method": @"system.callMethodWithArgs",
         @"params": params
     };
-    NSDictionary *response = SpliceKitLua_callHandler(^{
-        return SpliceKit_handleRequest(request);
-    });
+    NSDictionary *response = SpliceKitLua_request(request);
     id result = response[@"result"];
     SpliceKitLua_pushValue(L, result ?: response);
     return 1;
@@ -585,10 +616,8 @@ static int sk_release(lua_State *L) {
         @"method": @"object.release",
         @"params": @{@"handle": @(handle)}
     };
-    NSDictionary *response = SpliceKitLua_callHandler(^{
-        return SpliceKit_handleRequest(request);
-    });
-    SpliceKitLua_pushValue(L, response[@"result"]);
+    NSDictionary *response = SpliceKitLua_request(request);
+    SpliceKitLua_pushValue(L, response[@"result"] ?: response);
     return 1;
 }
 
@@ -598,10 +627,8 @@ static int sk_release_all(lua_State *L) {
         @"method": @"object.releaseAll",
         @"params": @{}
     };
-    NSDictionary *response = SpliceKitLua_callHandler(^{
-        return SpliceKit_handleRequest(request);
-    });
-    SpliceKitLua_pushValue(L, response[@"result"]);
+    NSDictionary *response = SpliceKitLua_request(request);
+    SpliceKitLua_pushValue(L, response[@"result"] ?: response);
     return 1;
 }
 
@@ -1145,7 +1172,7 @@ static int sk_register_method(lua_State *L) {
     // Create a handler block that marshals NSDictionary → Lua table → NSDictionary
     SpliceKitMethodHandler handler = ^NSDictionary *(NSDictionary *params) {
         __block NSDictionary *result = nil;
-        dispatch_sync(sLuaQueue, ^{
+        SpliceKitLua_runRPCOnQueue(^{
             lua_State *Ls = sLuaState;
             if (!Ls) {
                 result = @{@"error": @"Lua VM not initialized"};
@@ -1552,7 +1579,7 @@ NSDictionary *SpliceKitLua_execute(NSString *code) {
     if (!sLuaState) return @{@"ok": @NO, @"error": @"Lua VM not initialized"};
 
     __block NSDictionary *result = nil;
-    dispatch_sync(sLuaQueue, ^{
+    SpliceKitLua_runRPCOnQueue(^{
         sPrintBuffer = [NSMutableString string];
         NSDate *startTime = [NSDate date];
         sExecutionStartTime = startTime;
@@ -1634,7 +1661,7 @@ NSDictionary *SpliceKitLua_executeFile(NSString *path) {
     }
 
     __block NSDictionary *result = nil;
-    dispatch_sync(sLuaQueue, ^{
+    SpliceKitLua_runRPCOnQueue(^{
         sPrintBuffer = [NSMutableString string];
         NSDate *startTime = [NSDate date];
         sExecutionStartTime = startTime;
