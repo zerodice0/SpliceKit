@@ -154,6 +154,13 @@ void SpliceKit_executeOnMainThreadAsync(dispatch_block_t block) {
     dispatch_async(dispatch_get_main_queue(), block);
 }
 
+void SpliceKit_scheduleRPCOnMain(dispatch_block_t block) {
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+        SpliceKit_runMainThreadBlock(block);
+    });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+
 #pragma mark - Sequence State Persistence
 
 static NSString *SpliceKit_persistenceString(id value) {

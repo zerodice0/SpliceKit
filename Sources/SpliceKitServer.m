@@ -13,6 +13,7 @@
 //
 
 #import "SpliceKit.h"
+#import "SpliceKitPluginRegistry.h"
 #import "SpliceKitSentry.h"
 #import "SpliceKitLogPanel.h"
 #import "SpliceKitTranscriptPanel.h"
@@ -23,10 +24,10 @@
 #import "SpliceKitURLImport.h"
 #import "SpliceKitBRAWExports.h"
 #import "SpliceKitImmersivePreviewPanel.h"
+#import "SpliceKitPluginV2.h"
 #import <sys/socket.h>
 #import <sys/un.h>
 #import <sys/stat.h>
-#import <sys/uio.h>
 #import <netinet/in.h>
 #import <netinet/tcp.h>
 #import <os/lock.h>
@@ -347,94 +348,10 @@ static id SpliceKit_serializeReturnValue(NSInvocation *invocation, BOOL returnHa
     return @{@"result": @"<unsupported return type>", @"returnType": @(retType)};
 }
 
-#pragma mark - Client Management
-//
-// We track every connected client's file descriptor so we can push
-// unsolicited events to all of them (e.g. playhead position changes).
-// Access is serialized through sClientQueue to avoid races.
-//
-
-static dispatch_queue_t sClientQueue = nil;
-// Registry access and event enqueueing are serialized by sClientQueue.
-// Socket I/O runs only on the client reader and its own serial write queue.
-static NSMutableDictionary<NSNumber *, dispatch_queue_t> *sClientWriteQueues = nil;
-
-static dispatch_queue_t SpliceKit_addConnectedClientFd(int fd) {
-    dispatch_queue_t queue = dispatch_queue_create("com.splicekit.client.write", DISPATCH_QUEUE_SERIAL);
-    dispatch_sync(sClientQueue, ^{
-        sClientWriteQueues[@(fd)] = queue;
-    });
-    return queue;
-}
-
-static void SpliceKit_removeConnectedClientFd(int fd, dispatch_queue_t writeQueue) {
-    dispatch_sync(sClientQueue, ^{
-        [sClientWriteQueues removeObjectForKey:@(fd)];
-    });
-    SpliceKit_asyncCleanupFd(fd);
-    // No new event writes can be queued after removal. Close only after
-    // queued frames have finished so none can hit a reused descriptor.
-    dispatch_sync(writeQueue, ^{
-        close(fd);
-    });
-}
-
-// Call only from the client's write queue. Keep the newline in the same
-// writev() as the JSON when possible, without copying the serialized frame.
-static BOOL SpliceKit_writeJSONLine(int fd, NSData *json) {
-    struct iovec vectors[] = {
-        { .iov_base = (void *)json.bytes, .iov_len = json.length },
-        { .iov_base = (void *)"\n", .iov_len = 1 },
-    };
-    int first = 0;
-    while (first < 2) {
-        ssize_t n = writev(fd, vectors + first, 2 - first);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            // A partial frame cannot be repaired; wake the reader and close.
-            shutdown(fd, SHUT_RDWR);
-            return NO;
-        }
-        size_t written = (size_t)n;
-        while (first < 2 && written >= vectors[first].iov_len) {
-            written -= vectors[first++].iov_len;
-        }
-        if (first < 2 && written > 0) {
-            vectors[first].iov_base = (uint8_t *)vectors[first].iov_base + written;
-            vectors[first].iov_len -= written;
-        }
-    }
-    return YES;
-}
+#pragma mark - Client Events
 
 void SpliceKit_broadcastEvent(NSDictionary *event) {
-    if (!sClientQueue) return;
-
-    NSDictionary *notification = @{
-        @"jsonrpc": @"2.0",
-        @"method": @"event",
-        @"params": event
-    };
-
-    NSData *json = [NSJSONSerialization dataWithJSONObject:notification options:0 error:nil];
-    if (!json) return;
-
-    // events.subscribe installs per-fd allowlists. Default is now
-    // deliver-nothing (see SpliceKit_asyncFdWantsEvent). Clients must
-    // explicitly subscribe to receive events.
-    NSString *eventType = [event[@"type"] isKindOfClass:[NSString class]]
-        ? event[@"type"] : nil;
-
-    dispatch_async(sClientQueue, ^{
-        [sClientWriteQueues enumerateKeysAndObjectsUsingBlock:
-            ^(NSNumber *fd, dispatch_queue_t queue, BOOL *stop) {
-                int cfd = fd.intValue;
-                if (!SpliceKit_asyncFdWantsEvent(cfd, eventType)) return;
-                dispatch_async(queue, ^{
-                    SpliceKit_writeJSONLine(cfd, json);
-                });
-            }];
-    });
+    SpliceKitV2Broadcast(event);
 }
 
 #pragma mark - Request Handlers: Runtime Introspection (system.*)
@@ -3439,6 +3356,24 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
 // they handle parameter marshaling and validation.
 //
 
+// Renames a marker through its sequence, which owns the undoable action.
+// Returns nil on success, otherwise the reason it failed.
+static NSString *SpliceKit_renameMarker(id sequence, id marker, NSString *name) {
+    SEL isMarkerSel = NSSelectorFromString(@"isTimeMarker");
+    if (![marker respondsToSelector:isMarkerSel] ||
+        !((BOOL (*)(id, SEL))objc_msgSend)(marker, isMarkerSel)) {
+        return @"Object is not a marker";
+    }
+    SEL renameSel = NSSelectorFromString(@"actionChangeMarkerDisplayName:marker:error:");
+    if (![sequence respondsToSelector:renameSel]) {
+        return @"Sequence does not support actionChangeMarkerDisplayName:";
+    }
+    NSError *error = nil;
+    BOOL ok = ((BOOL (*)(id, SEL, id, id, NSError **))objc_msgSend)(
+        sequence, renameSel, name, marker, &error);
+    return ok ? nil : (error.localizedDescription ?: @"Failed to rename marker");
+}
+
 NSDictionary *SpliceKit_handleDirectTimelineAction(NSDictionary *params) {
     NSString *action = params[@"action"];
     NSString *rawSelector = params[@"selector"];
@@ -3499,24 +3434,25 @@ NSDictionary *SpliceKit_handleDirectTimelineAction(NSDictionary *params) {
             }
 
             if ([action isEqualToString:@"changeMarkerName"]) {
-                // Rename a marker: requires marker handle and new name
+                // Without a handle, rename the marker FCP's own Edit Marker command
+                // would open: the active marker, or the one under the playhead.
                 NSString *name = params[@"name"];
                 NSString *markerHandle = params[@"marker"];
                 if (!name) { result = @{@"error": @"name parameter required"}; return; }
-                id marker = markerHandle ? SpliceKit_resolveHandle(markerHandle) : nil;
-                if (!marker) {
-                    // Try to use selected marker
-                    id selected = getSelectedItems();
-                    if ([selected respondsToSelector:@selector(firstObject)]) {
-                        marker = ((id (*)(id, SEL))objc_msgSend)(selected, @selector(firstObject));
+                id marker = nil;
+                if (markerHandle) {
+                    marker = SpliceKit_resolveHandle(markerHandle);
+                    if (!marker) { result = @{@"error": @"Marker handle not found"}; return; }
+                } else {
+                    SEL markerSel = NSSelectorFromString(@"_preferredMarkerForPlayhead");
+                    if ([timeline respondsToSelector:markerSel]) {
+                        marker = ((id (*)(id, SEL))objc_msgSend)(timeline, markerSel);
                     }
                 }
-                if (!marker) { result = @{@"error": @"No marker found. Select a marker or pass marker handle."}; return; }
-                NSError *error = nil;
-                SEL sel = NSSelectorFromString(@"actionChangeMarkerDisplayName:marker:error:");
-                ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(timeline, sel, name, marker, &error);
-                result = error ? @{@"error": error.localizedDescription}
-                               : @{@"action": action, @"name": name, @"status": @"ok"};
+                if (!marker) { result = @{@"error": @"No marker at the playhead. Move the playhead to a marker or pass marker handle."}; return; }
+                NSString *renameError = SpliceKit_renameMarker(sequence, marker, name);
+                result = renameError ? @{@"error": renameError}
+                                     : @{@"action": action, @"name": name, @"status": @"ok"};
                 return;
             }
 
@@ -5251,10 +5187,7 @@ static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
             NSString *defaultName = grouped ? ((id (*)(id, SEL))objc_msgSend)(sequence, defaultSel) : nil;
             grouped = grouped && defaultName != nil;
             NSString *editName = @"Add Markers";
-            SEL renameSel = @selector(actionChangeMarkerDisplayName:marker:error:);
             SEL markersSel = @selector(timeMarkersForItem:atTime:);
-            BOOL legacyRename = !grouped && [sequence respondsToSelector:renameSel] &&
-                [objectClass respondsToSelector:markersSel];
 
             int32_t ts = frameDur.timescale;
             NSUInteger applied = 0;
@@ -5268,7 +5201,8 @@ static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
                 NSString *name = [m[@"name"] isKindOfClass:[NSString class]] ? m[@"name"] : nil;
                 NSString *kind = [m[@"kind"] isKindOfClass:[NSString class]] ? m[@"kind"] : nil;
                 double t = [time isKindOfClass:[NSNumber class]] ? time.doubleValue : NAN;
-                double ticks = t * ts;
+                // Round so a frame time given in seconds does not fall into the frame before it.
+                double ticks = round(t * ts);
                 if (!(ticks >= -0x1p63 && ticks < 0x1p63)) {
                     [results addObject:@{@"time": [NSNull null], @"success": @NO, @"error": @"Invalid marker time"}];
                     continue;
@@ -5286,6 +5220,7 @@ static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
                     continue;
                 }
                 NSError *err = nil;
+                NSString *nameError = nil;
                 BOOL ok;
                 if (grouped) {
                     if (!editOpen) {
@@ -5304,18 +5239,21 @@ static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
                 } else {
                     ok = ((BOOL (*)(id, SEL, id, BOOL, BOOL, CMTimeRange, NSError **))objc_msgSend)(
                         sequence, addSel, targetClip, isToDo, isChapter, range, &err);
-                    if (ok && name.length > 0 && legacyRename) {
-                        NSSet *found = ((id (*)(id, SEL, id, CMTime))objc_msgSend)(objectClass, markersSel,
-                            targetClip, range.start);
-                        id marker = found.anyObject;
-                        if (marker) {
-                            ((BOOL (*)(id, SEL, id, id, NSError **))objc_msgSend)(sequence, renameSel, name, marker, NULL);
-                        }
+                    if (ok && name.length > 0) {
+                        NSSet *found = [objectClass respondsToSelector:markersSel]
+                            ? ((id (*)(id, SEL, id, CMTime))objc_msgSend)(objectClass, markersSel, targetClip, range.start)
+                            : nil;
+                        // With several markers at this time the new one is unknown.
+                        nameError = found.count == 1
+                            ? SpliceKit_renameMarker(sequence, found.anyObject, name) : @"Added marker not found on clip";
                     }
                 }
                 if (ok) {
                     applied++;
-                    [results addObject:@{@"time": @(t), @"success": @YES}];
+                    NSMutableDictionary *added = [@{@"time": @(t), @"success": @YES} mutableCopy];
+                    if (nameError) added[@"nameError"] = nameError;
+                    else if (name.length > 0) added[@"name"] = name;
+                    [results addObject:added];
                 } else {
                     [results addObject:@{@"time": @(t), @"success": @NO,
                         @"error": err.localizedDescription ?: @"Marker could not be added"}];
@@ -27135,203 +27073,11 @@ static NSDictionary *SpliceKit_handleDebugEval(NSDictionary *params) {
     return result;
 }
 
-#pragma mark - Plugin Method Registry
-//
-// Dynamic method registration for plugins. Both Lua and native plugins register
-// handler blocks into this dictionary. The dispatch fallthrough in
-// SpliceKit_handleRequest checks here before returning "method not found".
-//
 
-typedef NSDictionary *(^SpliceKitMethodHandler)(NSDictionary *params);
-static os_unfair_lock sPluginRegistryLock = OS_UNFAIR_LOCK_INIT;
-static NSMutableDictionary<NSString *, SpliceKitMethodHandler> *sPluginHandlers = nil;
-static NSMutableDictionary<NSString *, NSDictionary *> *sPluginMethodMeta = nil;
-static NSMutableDictionary<NSString *, NSDictionary *> *sPluginManifests = nil;
+#pragma mark - Debug: Shared SDK Loader
 
-static void SpliceKit_ensurePluginRegistryInit(void) {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        sPluginHandlers = [NSMutableDictionary dictionary];
-        sPluginMethodMeta = [NSMutableDictionary dictionary];
-        sPluginManifests = [NSMutableDictionary dictionary];
-    });
-}
-
-void SpliceKit_registerPluginMethod(NSString *fullMethod,
-                                     SpliceKitMethodHandler handler,
-                                     NSDictionary *metadata) {
-    if (!fullMethod) return;
-    SpliceKit_ensurePluginRegistryInit();
-    SpliceKitMethodHandler copy = [handler copy];
-    NSDictionary *metadataCopy = [metadata copy];
-    os_unfair_lock_lock(&sPluginRegistryLock);
-    // Keep replaced values alive until after unlock; a block can own plugin objects.
-    __attribute__((objc_precise_lifetime)) SpliceKitMethodHandler oldHandler = sPluginHandlers[fullMethod];
-    __attribute__((objc_precise_lifetime)) NSDictionary *oldMetadata = metadataCopy ? sPluginMethodMeta[fullMethod] : nil;
-    sPluginHandlers[fullMethod] = copy;
-    if (metadataCopy) sPluginMethodMeta[fullMethod] = metadataCopy;
-    os_unfair_lock_unlock(&sPluginRegistryLock);
-    SpliceKit_log(@"[Plugin] Registered method: %@", fullMethod);
-}
-
-void SpliceKit_unregisterPluginMethod(NSString *method) {
-    if (!method) return;
-    SpliceKit_ensurePluginRegistryInit();
-    os_unfair_lock_lock(&sPluginRegistryLock);
-    __attribute__((objc_precise_lifetime)) SpliceKitMethodHandler removedHandler = sPluginHandlers[method];
-    __attribute__((objc_precise_lifetime)) NSDictionary *removedMetadata = sPluginMethodMeta[method];
-    [sPluginHandlers removeObjectForKey:method];
-    [sPluginMethodMeta removeObjectForKey:method];
-    os_unfair_lock_unlock(&sPluginRegistryLock);
-}
-
-void SpliceKit_registerPluginManifest(NSString *pluginId, NSDictionary *manifest) {
-    if (!pluginId) return;
-    SpliceKit_ensurePluginRegistryInit();
-    NSDictionary *copy = [manifest copy];
-    os_unfair_lock_lock(&sPluginRegistryLock);
-    __attribute__((objc_precise_lifetime)) NSDictionary *oldManifest = sPluginManifests[pluginId];
-    sPluginManifests[pluginId] = copy;
-    os_unfair_lock_unlock(&sPluginRegistryLock);
-}
-
-static SpliceKitMethodHandler SpliceKit_pluginHandlerForMethod(NSString *method) {
-    SpliceKit_ensurePluginRegistryInit();
-    os_unfair_lock_lock(&sPluginRegistryLock);
-    SpliceKitMethodHandler handler = sPluginHandlers[method];
-    os_unfair_lock_unlock(&sPluginRegistryLock);
-    return handler;
-}
-
-// Exposed to SpliceKitBridgeMetadata.m so bridge.describe can merge plugin
-// metadata with the built-in catalog.
-NSDictionary *SpliceKit_getPluginMetadataSnapshot(void) {
-    SpliceKit_ensurePluginRegistryInit();
-    os_unfair_lock_lock(&sPluginRegistryLock);
-    NSDictionary *snapshot = [sPluginMethodMeta copy];
-    os_unfair_lock_unlock(&sPluginRegistryLock);
-    return snapshot;
-}
-
-// plugin.listMethods — returns all registered plugin methods + metadata
-static NSDictionary *SpliceKit_handlePluginListMethods(NSDictionary *params) {
-    SpliceKit_ensurePluginRegistryInit();
-    os_unfair_lock_lock(&sPluginRegistryLock);
-    NSArray<NSString *> *names = [sPluginHandlers allKeys];
-    NSDictionary *metadata = [sPluginMethodMeta copy];
-    os_unfair_lock_unlock(&sPluginRegistryLock);
-
-    NSMutableArray *methods = [NSMutableArray arrayWithCapacity:names.count];
-    for (NSString *name in metadata) {
-        NSMutableDictionary *entry = [metadata[name] mutableCopy];
-        entry[@"name"] = name;
-        [methods addObject:entry];
-    }
-    // Also include methods registered without metadata
-    for (NSString *name in names) {
-        if (!metadata[name]) {
-            [methods addObject:@{@"name": name}];
-        }
-    }
-    return @{@"methods": methods, @"count": @(names.count)};
-}
-
-// plugin.list — returns all loaded plugin manifests
-static NSDictionary *SpliceKit_handlePluginList(NSDictionary *params) {
-    SpliceKit_ensurePluginRegistryInit();
-    os_unfair_lock_lock(&sPluginRegistryLock);
-    NSDictionary *manifests = [sPluginManifests copy];
-    os_unfair_lock_unlock(&sPluginRegistryLock);
-    return @{@"plugins": manifests, @"count": @(manifests.count)};
-}
-
-#pragma mark - Debug: Hot Plugin Loading
-//
-// Inject compiled .dylib code into FCP at runtime without restarting.
-// Compile a patch, load it here, and it has full access to FCP's process space.
-//
-
-static NSMutableDictionary<NSString *, id> *sLoadedPlugins = nil;
-
-// debug.loadPlugin - Dynamically load a dylib or bundle into FCP's process
-// {"method":"debug.loadPlugin","params":{"action":"load","path":"/path/to/patch.dylib"}}
-// {"method":"debug.loadPlugin","params":{"action":"list"}}
-// {"method":"debug.loadPlugin","params":{"action":"unload","path":"/path/to/patch.dylib"}}
 static NSDictionary *SpliceKit_handleDebugLoadPlugin(NSDictionary *params) {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        sLoadedPlugins = [NSMutableDictionary dictionary];
-    });
-
-    NSString *act = params[@"action"] ?: @"load";
-
-    if ([act isEqualToString:@"list"]) {
-        return @{@"plugins": [sLoadedPlugins allKeys], @"count": @(sLoadedPlugins.count)};
-    }
-
-    NSString *path = params[@"path"];
-    if (!path) return @{@"error": @"path parameter required"};
-
-    if ([act isEqualToString:@"load"]) {
-        // Check if already loaded
-        if (sLoadedPlugins[path]) {
-            return @{@"status": @"ok", @"message": @"Already loaded", @"path": path};
-        }
-
-        // Try NSBundle first (for .bundle / .framework)
-        if ([path hasSuffix:@".bundle"] || [path hasSuffix:@".framework"]) {
-            NSBundle *bundle = [NSBundle bundleWithPath:path];
-            if (!bundle) return @{@"error": [NSString stringWithFormat:@"Could not create bundle: %@", path]};
-            NSError *error = nil;
-            if (![bundle loadAndReturnError:&error]) {
-                return @{@"error": [NSString stringWithFormat:@"Bundle load failed: %@", error.localizedDescription]};
-            }
-            sLoadedPlugins[path] = bundle;
-
-            // Try to find and call a setup function
-            Class principalClass = [bundle principalClass];
-            NSString *info = principalClass ? NSStringFromClass(principalClass) : @"no principal class";
-            SpliceKit_log(@"[Plugin] Loaded bundle: %@ (%@)", path, info);
-            return @{@"status": @"ok", @"path": path, @"type": @"bundle",
-                     @"principalClass": info};
-        }
-
-        // dylib via dlopen
-        void *handle = dlopen([path UTF8String], RTLD_NOW | RTLD_LOCAL);
-        if (!handle) {
-            const char *err = dlerror();
-            return @{@"error": [NSString stringWithFormat:@"dlopen failed: %s", err ?: "unknown"]};
-        }
-        sLoadedPlugins[path] = [NSValue valueWithPointer:handle];
-        SpliceKit_log(@"[Plugin] Loaded dylib: %@", path);
-        return @{@"status": @"ok", @"path": path, @"type": @"dylib"};
-    }
-
-    if ([act isEqualToString:@"unload"]) {
-        id loaded = sLoadedPlugins[path];
-        if (!loaded) return @{@"error": [NSString stringWithFormat:@"Not loaded: %@", path]};
-
-        if ([loaded isKindOfClass:[NSBundle class]]) {
-            // NSBundle can't reliably unload ObjC code
-            [sLoadedPlugins removeObjectForKey:path];
-            return @{@"status": @"ok", @"path": path,
-                     @"warning": @"Bundle unregistered but ObjC classes remain in runtime"};
-        }
-
-        if ([loaded isKindOfClass:[NSValue class]]) {
-            void *handle = [loaded pointerValue];
-            if (dlclose(handle) != 0) {
-                const char *err = dlerror();
-                return @{@"error": [NSString stringWithFormat:@"dlclose failed: %s", err ?: "unknown"]};
-            }
-            [sLoadedPlugins removeObjectForKey:path];
-            return @{@"status": @"ok", @"path": path, @"type": @"dylib"};
-        }
-
-        return @{@"error": @"Unknown plugin type"};
-    }
-
-    return @{@"error": [NSString stringWithFormat:@"Unknown action: %@", act]};
+    return SpliceKitV2DebugLoad(params);
 }
 
 #pragma mark - Debug: Notification Observation
@@ -28772,31 +28518,21 @@ static NSDictionary *SpliceKit_dispatchMethod(NSString *method, NSDictionary *pa
     } else if ([method isEqualToString:@"lua.watch"]) {
         result = SpliceKit_handleLuaWatch(params);
     }
-    // plugin.* namespace — plugin introspection
-    else if ([method isEqualToString:@"plugin.listMethods"]) {
-        result = SpliceKit_handlePluginListMethods(params);
-    } else if ([method isEqualToString:@"plugin.list"]) {
-        result = SpliceKit_handlePluginList(params);
-    }
-    // Fallthrough: check plugin handler registry before returning "method not found"
     else {
-        SpliceKitMethodHandler pluginHandler = SpliceKit_pluginHandlerForMethod(method);
-        if (pluginHandler) {
-            result = pluginHandler(params);
-        } else {
-            return @{@"error": @{@"code": @(-32601), @"message":
-                         [NSString stringWithFormat:@"Method not found: %@", method]}};
+        BOOL handled = NO;
+        NSDictionary *response = SpliceKit_dispatchPluginRequest(@{@"method": method, @"params": params}, &handled);
+        if (handled) return response;
+        // The transport calls v2 methods itself. Batches, Lua and other
+        // in-process callers have no connection identity to give them.
+        if (SpliceKitV2HasMethod(method)) {
+            return @{@"error": @{@"code": @(-32000), @"message": @"v2 requires a new SDK transport invocation",
+                @"data": @{@"domain": SpliceKitPluginErrorDomainV2, @"code": @(SpliceKitPluginInvalidContextV2)}}};
         }
+        return @{@"error": @{@"code": @(-32601), @"message":
+                     [NSString stringWithFormat:@"Method not found: %@", method]}};
     }
 
-    if (!result) return SpliceKit_rpcWaitError() ?: SpliceKit_rpcError(-32000, @"Handler returned no result");
-    id error = result[@"error"];
-    if (error && ![error isKindOfClass:[NSDictionary class]]) {
-        return @{@"error": @{@"code": @(-32000), @"message": error}};
-    }
-    if ([error[@"code"] isEqual:@(-32001)]) return @{@"error": error};
-
-    return @{@"result": result};
+    return SpliceKit_wrapRPCResult(result);
 }
 
 static NSDictionary *SpliceKit_runRequest(NSDictionary *request, BOOL forwardException) {
@@ -28846,148 +28582,12 @@ NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
 // one JSON-RPC request per line, one JSON response per line. No framing,
 // no content-length headers — just newline-delimited JSON over TCP.
 //
-// Bound the assembled frame, not the socket read. Most requests fit in one
-// read and use a no-copy view. Only fragmented requests allocate a buffer,
-// and a large buffer does not become permanent per-connection storage.
-//
-enum { SpliceKitMaxRequestBytes = 64 * 1024 * 1024 };
-
-typedef struct {
-    uint8_t buffer[16 * 1024];
-    size_t offset;
-    size_t end;
-} SpliceKitLineReader;
-
-static NSData *SpliceKit_readJSONLine(int fd, SpliceKitLineReader *reader, BOOL *tooLong) {
-    NSMutableData *partial = nil;
-    for (;;) {
-        if (reader->offset == reader->end) {
-            ssize_t bytesRead;
-            do {
-                bytesRead = recv(fd, reader->buffer, sizeof(reader->buffer), 0);
-            } while (bytesRead < 0 && errno == EINTR);
-            if (bytesRead <= 0) return bytesRead == 0 ? partial : nil;
-            reader->offset = 0;
-            reader->end = (size_t)bytesRead;
-        }
-
-        uint8_t *start = reader->buffer + reader->offset;
-        size_t available = reader->end - reader->offset;
-        const uint8_t *newline = memchr(start, '\n', available);
-        size_t count = newline ? (size_t)(newline - start) : available;
-        if (count > SpliceKitMaxRequestBytes - partial.length) {
-            *tooLong = YES;
-            return nil;
-        }
-        reader->offset += count + (newline != NULL);
-        if (newline && !partial) {
-            return [NSData dataWithBytesNoCopy:start length:count freeWhenDone:NO];
-        }
-        if (!partial) partial = [[NSMutableData alloc] init];
-        [partial appendBytes:start length:count];
-        if (newline) return partial;
-    }
-}
-
-static NSData *SpliceKit_serializeRPCResponse(NSDictionary *response) {
-    @try {
-        NSData *json = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
-        if (json) return json;
-    } @catch (NSException *exception) {
-        SpliceKit_log(@"Exception serializing RPC response: %@ - %@", exception.name, exception.reason);
-    }
-
-    // A handler can return an object JSONSerialization cannot encode. Keep
-    // the request id so a waiting client can match the replacement response.
-    NSDictionary *fallback = @{
-        @"jsonrpc": @"2.0",
-        @"id": response[@"id"] ?: [NSNull null],
-        @"error": SpliceKit_rpcError(-32603, @"Response serialization failed")[@"error"],
-    };
-    return [NSJSONSerialization dataWithJSONObject:fallback options:0 error:nil]
-        ?: [@"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Response serialization failed\"}}"
-            dataUsingEncoding:NSUTF8StringEncoding];
-}
+// Framing, replies and events belong to the transport in SpliceKitPluginV2.m.
 
 static void SpliceKit_handleClient(int clientFd) {
-    dispatch_queue_t writeQueue = SpliceKit_addConnectedClientFd(clientFd);
-
-    // Publish the fd for connection-local handlers such as events.subscribe.
-    SpliceKit_asyncSetCurrentFd(clientFd);
-
-    CFAbsoluteTime connectedAt = CFAbsoluteTimeGetCurrent();
-    NSUInteger requestCount = 0;
-    char firstMethod[128] = {0};
-    char lastMethod[128] = {0};
-
-    SpliceKitLineReader reader = {0};
-    for (;;) {
-        @autoreleasepool {
-            BOOL tooLong = NO;
-            NSData *data = SpliceKit_readJSONLine(clientFd, &reader, &tooLong);
-            if (!data && !tooLong) break;
-
-            NSMutableDictionary *response = [@{@"jsonrpc": @"2.0"} mutableCopy];
-            if (tooLong) {
-                response[@"error"] = SpliceKit_rpcError(-32700, @"Request line exceeds 64 MiB")[@"error"];
-            } else {
-                id parsed = nil;
-                if (data.length > 0 && !memchr(data.bytes, '\0', data.length)) {
-                    parsed = [NSJSONSerialization JSONObjectWithData:data
-                                                              options:NSJSONReadingFragmentsAllowed
-                                                                error:nil];
-                }
-                if (!parsed) {
-                    response[@"error"] = SpliceKit_rpcError(-32700, @"Parse error")[@"error"];
-                } else if (![parsed isKindOfClass:[NSDictionary class]]) {
-                    response[@"error"] = SpliceKit_rpcError(-32600, @"Invalid Request: object required")[@"error"];
-                } else {
-                    NSDictionary *request = parsed;
-                    response[@"id"] = request[@"id"];
-                    NSString *method = [request[@"method"] isKindOfClass:[NSString class]]
-                        ? request[@"method"] : nil;
-                    if (method.length > 0) {
-                        requestCount += 1;
-                        const char *methodName = [method UTF8String] ?: "<unknown>";
-                        if (firstMethod[0] == '\0') {
-                            strlcpy(firstMethod, methodName, sizeof(firstMethod));
-                        }
-                        strlcpy(lastMethod, methodName, sizeof(lastMethod));
-                    }
-                    @try {
-                        [response addEntriesFromDictionary:SpliceKit_handleRequest(request)];
-                    } @catch (NSException *exception) {
-                        [response addEntriesFromDictionary:
-                            SpliceKit_rpcExceptionError(exception, method, request[@"params"])];
-                    }
-                }
-            }
-
-            NSData *responseJson = SpliceKit_serializeRPCResponse(response);
-            __block BOOL wroteResponse = NO;
-            dispatch_sync(writeQueue, ^{
-                wroteResponse = SpliceKit_writeJSONLine(clientFd, responseJson);
-                // Finish the write side after the error even if more of
-                // the oversized request is queued on the read side.
-                if (tooLong && wroteResponse) shutdown(clientFd, SHUT_WR);
-            });
-            if (!wroteResponse || tooLong) break;
-        }
-    }
-
-    if (requestCount > 0) {
-        NSTimeInterval duration = CFAbsoluteTimeGetCurrent() - connectedAt;
-        if (requestCount == 1) {
-            SpliceKit_log(@"Client session ended (fd=%d requests=1 method=%s duration=%.2fs)",
-                          clientFd, firstMethod[0] ? firstMethod : "<unknown>", duration);
-        } else {
-            SpliceKit_log(@"Client session ended (fd=%d requests=%lu first=%s last=%s duration=%.2fs)",
-                          clientFd, (unsigned long)requestCount,
-                          firstMethod[0] ? firstMethod : "<unknown>",
-                          lastMethod[0] ? lastMethod : "<unknown>", duration);
-        }
-    }
-    SpliceKit_removeConnectedClientFd(clientFd, writeQueue);
+    SpliceKitV2ServeClientFd(clientFd, ^NSDictionary *(NSDictionary *request) {
+        return SpliceKit_handleRequest(request);
+    });
 }
 
 #pragma mark - Server
@@ -29002,9 +28602,6 @@ static void SpliceKit_handleClient(int clientFd) {
 //
 
 void SpliceKit_startControlServer(void) {
-    sClientQueue = dispatch_queue_create("com.splicekit.clients", DISPATCH_QUEUE_SERIAL);
-    sClientWriteQueues = [NSMutableDictionary dictionary];
-
     int serverFd = socket(AF_INET, SOCK_STREAM, 0);
     if (serverFd < 0) {
         SpliceKit_log(@"ERROR: Failed to create TCP socket: %s", strerror(errno));
@@ -29070,6 +28667,7 @@ void SpliceKit_startControlServer(void) {
     [[NSNotificationCenter defaultCenter]
         addObserverForName:NSApplicationWillTerminateNotification
         object:nil queue:nil usingBlock:^(NSNotification *note) {
+            SpliceKitV2CloseAllConnections();
             SpliceKit_log(@"App terminating — cancelling server");
             dispatch_source_cancel(acceptSource);
         }];

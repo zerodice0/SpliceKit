@@ -8,15 +8,13 @@
 //    bridge.safetyTags   — returns the set of safety classifications used
 //
 //  Built-in method metadata is a static table seeded below. Methods registered
-//  via SpliceKit_registerPluginMethod already carry their own metadata dict
-//  (see SpliceKitServer.m — sPluginMethodMeta) and are merged into the output.
+// via SpliceKit_registerPluginMethod carry metadata from the shared registry.
 //
 
 #import <Foundation/Foundation.h>
 #import <unistd.h>
 #import "SpliceKit.h"
 
-extern NSDictionary *SpliceKit_getPluginMetadataSnapshot(void);  // defined in SpliceKitServer.m
 
 // Safety classifications:
 //   safe              — read-only, no side effects on project/library/UI

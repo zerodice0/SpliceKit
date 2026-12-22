@@ -1,7 +1,9 @@
 #import "SpliceKitImmersivePreviewPanel.h"
 #import "SpliceKitBRAWExports.h"
 #import "SpliceKitVisionPro.h"
+extern "C" {
 #import "SpliceKit.h"
+}
 
 #import <objc/message.h>
 #import <objc/runtime.h>

@@ -587,7 +587,7 @@ def test_debug_plugin():
        lambda r: _res(r).get("count", -1) >= 0)
     expect_error("load nonexistent", rpc("debug.loadPlugin", {
         "action": "load", "path": "/tmp/nope_99999.dylib"
-    }), "dlopen")
+    }), "resolve image")
     expect_error("missing path", rpc("debug.loadPlugin", {"action": "load"}), "path")
 
 

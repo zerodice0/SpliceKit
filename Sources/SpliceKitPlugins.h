@@ -19,4 +19,8 @@ void SpliceKitPlugins_loadAll(void);
 // Reload a specific plugin by ID (re-execute its Lua init or re-dlopen native).
 NSDictionary *SpliceKitPlugins_reloadPlugin(NSString *pluginId);
 
+// SpliceKit_executeOnMainThread for the native plugin ABI: logs exceptions
+// and timeouts instead of unwinding through plugin code.
+void SpliceKitPlugins_executeOnMainThread(dispatch_block_t block);
+
 #endif /* SpliceKitPlugins_h */

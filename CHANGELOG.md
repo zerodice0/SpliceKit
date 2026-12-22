@@ -15,6 +15,11 @@ same page or via `appcast.xml`.
 - **Clip queries can return less data.** `get_timeline_clips` and
   `browser_list_clips` accept `fields`, `limit`, and `offset`; timeline queries
   also accept a time range and compact numeric times.
+- Pinned native plugin v2 with SDK-owned image admission, live connection/request
+  contexts, targeted bounded event queues, subscription ACK barriers and
+  disconnect invalidation. See [the v2 contract](docs/PLUGIN_V2.md).
+- Read-only pinned-v2 registry status receipts, with an explicit bounded Motion
+  fresh/existing-pair bootstrap contract and no fallback installation.
 
 ### Changed
 - **Cuts and markers added by one batch call are now one undo step.** Previously,
@@ -44,7 +49,10 @@ same page or via `appcast.xml`.
 - **The first title or generator no longer waits two minutes when an FxPlug
   crashes while loading.** The crashed plug-in remains unavailable.
 - **Marker names and positions from `timeline.addMarkers` are now correct,**
-  including on retimed clips and clips with a nonzero start.
+  including SRT import, retimed clips and clips with a nonzero start. A name that
+  could not be set is reported. `addTodoMarker` also uses the correct position.
+- `changeMarkerName` now works. Without a marker handle it renames the marker at
+  the playhead.
 - **Bridge requests larger than 64 KB now work,** and an edit that times out
   before it starts is cancelled instead of running later.
 - **Concurrent bridge clients no longer corrupt shared object handles.**
@@ -55,6 +63,21 @@ same page or via `appcast.xml`.
 - Word times and order stay correct after moving words in the transcript.
 - Deleting every transcript word also clears the old silences, so Delete Silences
   can no longer cut unrelated video.
+- Permanently protect an SDK provider already admitted through the legacy loader.
+- Return canonical top-level pinned-v2 load errors before legacy RPC wrapping.
+- Annotate public handler parameters and the v2 error domain for strict nullability consumers.
+- Share the production plugin registry and ordinary RPC dispatch with FCP-free
+  helpers, including general methods registered through the legacy table in initV2.
+- Roll back failed v2 init legacy mutations by thread-scoped record/reservation
+  identity without removing preexisting or concurrent foreign registrations.
+- Document the existing three-key `events.unsubscribe` ACK and strict same-connection
+  identity matching without changing SDK runtime wire format or execution budgets.
+- Bind immersive preview's shared declarations to the existing C providers in
+  Objective-C++.
+- Builds without the Blackmagic RAW SDK headers now link completely. They report
+  BRAW as unavailable; decoding BRAW still requires building with the SDK.
+- `make` now also fails on unresolved `SpliceKitBRAW*` and C++-mangled SpliceKit
+  symbols instead of producing a dylib that can crash when they are called.
 
 ## [3.3.9] — 2026-08-29
 

@@ -34,11 +34,6 @@ extern "C" void VTRegisterVideoDecoderBundleDirectory(CFURLRef directoryURL);
 #else
 #define SPLICEKIT_BRAW_EXTERN_C extern
 #endif
-
-#if SPLICEKIT_HAS_BRAW_SDK
-
-typedef IBlackmagicRawFactory *(*SpliceKitBRAWCreateFactoryFn)(void);
-typedef IBlackmagicRawFactory *(*SpliceKitBRAWCreateFactoryFromPathFn)(CFStringRef loadPath);
 typedef int64_t (*SpliceKitBRAWPCRegisterMediaExtensionFormatReadersFn)(void);
 typedef int64_t (*SpliceKitBRAWPCRegisterFormatReadersFromAppBundleFn)(bool);
 typedef int64_t (*SpliceKitBRAWPCRegisterFormatReadersFromDirectoryFn)(CFURLRef, bool);
@@ -46,10 +41,6 @@ typedef int64_t (*SpliceKitBRAWPCRegisterVideoCodecsFromAppBundleFn)(CFDictionar
 typedef int64_t (*SpliceKitBRAWPCRegisterVideoCodecsDirectoryFn)(CFURLRef, bool, CFDictionaryRef _Nullable *);
 typedef int64_t (*SpliceKitBRAWPCRegisterVideoCodecBundleInProcessFn)(CFBundleRef, CFDictionaryRef _Nullable *);
 typedef int64_t (*SpliceKitBRAWPCRegisterVideoCodecsFromPlugInsDirFn)(CFURLRef, CFDictionaryRef _Nullable *);
-
-static NSString *SpliceKitBRAWHRESULTString(HRESULT value) {
-    return [NSString stringWithFormat:@"0x%08X", (unsigned int)value];
-}
 
 static NSDictionary *SpliceKitBRAWErrorResult(NSString *message) {
     return @{@"error": message ?: @"Blackmagic RAW probe failed"};
@@ -83,57 +74,6 @@ static void SpliceKitBRAWTrace(NSString *message) {
     }
 }
 
-static NSString *SpliceKitBRAWCopyNSString(CFStringRef value) {
-    if (!value) return nil;
-    return [(__bridge NSString *)value copy];
-}
-
-static NSString *SpliceKitBRAWResourceFormatName(BlackmagicRawResourceFormat format) {
-    switch (format) {
-        case blackmagicRawResourceFormatRGBAU8: return @"RGBAU8";
-        case blackmagicRawResourceFormatBGRAU8: return @"BGRAU8";
-        case blackmagicRawResourceFormatRGBU16: return @"RGBU16";
-        case blackmagicRawResourceFormatRGBAU16: return @"RGBAU16";
-        case blackmagicRawResourceFormatBGRAU16: return @"BGRAU16";
-        case blackmagicRawResourceFormatRGBU16Planar: return @"RGBU16Planar";
-        case blackmagicRawResourceFormatRGBF32: return @"RGBF32";
-        case blackmagicRawResourceFormatRGBAF32: return @"RGBAF32";
-        case blackmagicRawResourceFormatBGRAF32: return @"BGRAF32";
-        case blackmagicRawResourceFormatRGBF32Planar: return @"RGBF32Planar";
-        case blackmagicRawResourceFormatRGBF16: return @"RGBF16";
-        case blackmagicRawResourceFormatRGBAF16: return @"RGBAF16";
-        case blackmagicRawResourceFormatBGRAF16: return @"BGRAF16";
-        case blackmagicRawResourceFormatRGBF16Planar: return @"RGBF16Planar";
-        default: return [NSString stringWithFormat:@"0x%08X", format];
-    }
-}
-
-static NSString *SpliceKitBRAWResourceTypeName(BlackmagicRawResourceType type) {
-    switch (type) {
-        case blackmagicRawResourceTypeBufferCPU: return @"BufferCPU";
-        case blackmagicRawResourceTypeBufferMetal: return @"BufferMetal";
-        case blackmagicRawResourceTypeBufferCUDA: return @"BufferCUDA";
-        case blackmagicRawResourceTypeBufferOpenCL: return @"BufferOpenCL";
-        default: return [NSString stringWithFormat:@"0x%08X", type];
-    }
-}
-
-static NSString *SpliceKitBRAWVariantTypeName(BlackmagicRawVariantType type) {
-    switch (type) {
-        case blackmagicRawVariantTypeEmpty: return @"empty";
-        case blackmagicRawVariantTypeU8: return @"u8";
-        case blackmagicRawVariantTypeS16: return @"s16";
-        case blackmagicRawVariantTypeU16: return @"u16";
-        case blackmagicRawVariantTypeS32: return @"s32";
-        case blackmagicRawVariantTypeU32: return @"u32";
-        case blackmagicRawVariantTypeFloat32: return @"float32";
-        case blackmagicRawVariantTypeString: return @"string";
-        case blackmagicRawVariantTypeSafeArray: return @"safeArray";
-        case blackmagicRawVariantTypeFloat64: return @"float64";
-        default: return [NSString stringWithFormat:@"0x%08X", type];
-    }
-}
-
 static NSArray *SpliceKitBRAWArrayFromContainer(id value) {
     if (!value || value == (id)kCFNull) return @[];
     if ([value isKindOfClass:[NSArray class]]) return value;
@@ -159,158 +99,6 @@ static NSArray *SpliceKitBRAWArrayFromContainer(id value) {
     return @[];
 }
 
-static NSURL *SpliceKitBRAWURLFromValue(id value) {
-    if (!value || value == (id)kCFNull) return nil;
-    if ([value isKindOfClass:[NSURL class]]) return value;
-    if ([value isKindOfClass:[NSArray class]]) {
-        for (id item in (NSArray *)value) {
-            NSURL *url = SpliceKitBRAWURLFromValue(item);
-            if (url) return url;
-        }
-        return nil;
-    }
-    if ([value isKindOfClass:[NSString class]]) {
-        NSString *string = (NSString *)value;
-        if ([string hasPrefix:@"file://"]) {
-            NSURL *url = [NSURL URLWithString:string];
-            if (url.isFileURL) return url;
-        }
-        if ([string hasPrefix:@"/"]) {
-            return [NSURL fileURLWithPath:string];
-        }
-    }
-    return nil;
-}
-
-static NSURL *SpliceKitBRAWMediaURLForClipObject(id clip) {
-    if (!clip) return nil;
-
-    id target = clip;
-    SEL primarySel = NSSelectorFromString(@"primaryObject");
-    if ([target respondsToSelector:primarySel]) {
-        id primary = ((id (*)(id, SEL))objc_msgSend)(target, primarySel);
-        if (primary) target = primary;
-    }
-
-    NSArray<NSString *> *keyPaths = @[
-        @"originalMediaURL",
-        @"media.originalMediaURL",
-        @"media.fileURL",
-        @"assetMediaReference.resolvedURL",
-        @"media.originalMediaRep.fileURLs",
-        @"media.currentRep.fileURLs",
-        @"clipInPlace.asset.originalMediaURL",
-    ];
-
-    for (NSString *keyPath in keyPaths) {
-        @try {
-            id value = [target valueForKeyPath:keyPath];
-            NSURL *url = SpliceKitBRAWURLFromValue(value);
-            if (url) return url;
-        } @catch (NSException *exception) {
-        }
-    }
-
-    SEL containedSel = NSSelectorFromString(@"containedItems");
-    if ([target respondsToSelector:containedSel]) {
-        id contained = ((id (*)(id, SEL))objc_msgSend)(target, containedSel);
-        for (id child in SpliceKitBRAWArrayFromContainer(contained)) {
-            NSURL *url = SpliceKitBRAWMediaURLForClipObject(child);
-            if (url) return url;
-        }
-    }
-
-    return nil;
-}
-
-static NSString *SpliceKitBRAWNormalizeProbePath(id candidate) {
-    NSURL *url = SpliceKitBRAWURLFromValue(candidate);
-    if (url.isFileURL) {
-        NSURL *resolvedURL = [url URLByResolvingSymlinksInPath];
-        NSString *resolvedPath = resolvedURL.path.stringByStandardizingPath;
-        if (resolvedPath.length > 0) return resolvedPath;
-        return url.path.stringByStandardizingPath;
-    }
-    if ([candidate isKindOfClass:[NSString class]]) {
-        NSString *path = [(NSString *)candidate stringByStandardizingPath];
-        if (path.length == 0) return nil;
-        NSURL *resolvedURL = [[NSURL fileURLWithPath:path] URLByResolvingSymlinksInPath];
-        NSString *resolvedPath = resolvedURL.path.stringByStandardizingPath;
-        return resolvedPath.length > 0 ? resolvedPath : path;
-    }
-    return nil;
-}
-
-static BOOL SpliceKitBRAWIsClipPath(NSString *path) {
-    return [[path.pathExtension lowercaseString] isEqualToString:@"braw"];
-}
-
-static int kSpliceKitBRAWWorkQueueSpecificKey = 0;
-static void SpliceKitBRAWHostInvalidateEntry(NSString *path);
-
-static NSLock *SpliceKitBRAWRAWSettingsLock(void) {
-    static NSLock *lock;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        lock = [[NSLock alloc] init];
-    });
-    return lock;
-}
-
-static NSMutableDictionary<NSString *, NSDictionary *> *SpliceKitBRAWRAWSettingsMap(void) {
-    static NSMutableDictionary<NSString *, NSDictionary *> *map;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        map = [NSMutableDictionary dictionary];
-    });
-    return map;
-}
-
-SPLICEKIT_BRAW_EXTERN_C void SpliceKitBRAW_SetRAWSettingsForPath(CFStringRef pathRef, CFDictionaryRef settingsRef) {
-    NSString *path = SpliceKitBRAWNormalizeProbePath((__bridge id)pathRef);
-    if (!SpliceKitBRAWIsClipPath(path)) {
-        return;
-    }
-
-    NSDictionary *settings = (__bridge NSDictionary *)settingsRef;
-    NSDictionary *sanitized = [settings isKindOfClass:[NSDictionary class]] ? [settings copy] : nil;
-
-    [SpliceKitBRAWRAWSettingsLock() lock];
-    if (sanitized.count > 0) {
-        SpliceKitBRAWRAWSettingsMap()[path] = sanitized;
-    } else {
-        [SpliceKitBRAWRAWSettingsMap() removeObjectForKey:path];
-    }
-    [SpliceKitBRAWRAWSettingsLock() unlock];
-
-    SpliceKitBRAWTrace([NSString stringWithFormat:@"[raw-settings-cache] %@ %@",
-                        sanitized.count > 0 ? @"store" : @"clear",
-                        path]);
-
-    // DELIBERATELY do NOT invalidate the cached host BRAW SDK clip entry on
-    // settings changes. The decode path reads fresh settings per frame via
-    // SpliceKitBRAW_CopyRAWSettingsForPath and applies them through
-    // -[…ProcessingAttributes] passed to CreateJobDecodeAndProcessFrame. The
-    // SDK clip handle's state doesn't depend on the settings, so tearing it
-    // down forces an expensive reopen (file open + Metal pipeline rebuild)
-    // for every slider tick. Was causing visibly slow updates and the
-    // [host-decode] released/opened/invalidated log spam during HUD drags.
-    //
-    // (void)SpliceKitBRAWHostInvalidateEntry(path);  // intentionally disabled
-}
-
-SPLICEKIT_BRAW_EXTERN_C CFDictionaryRef SpliceKitBRAW_CopyRAWSettingsForPath(CFStringRef pathRef) {
-    NSString *path = SpliceKitBRAWNormalizeProbePath((__bridge id)pathRef);
-    if (!SpliceKitBRAWIsClipPath(path)) {
-        return nullptr;
-    }
-
-    [SpliceKitBRAWRAWSettingsLock() lock];
-    NSDictionary *settings = [SpliceKitBRAWRAWSettingsMap()[path] copy];
-    [SpliceKitBRAWRAWSettingsLock() unlock];
-    return settings ? (CFDictionaryRef)CFBridgingRetain(settings) : nullptr;
-}
-
 static NSString *const kSpliceKitBRAWUTI = @"com.blackmagic-design.braw-movie";
 static NSString *const kSpliceKitBRAW2UTI = @"com.blackmagic-design.braw2-movie";
 static const FourCharCode kSpliceKitBRAWCodecType = 'braw';
@@ -330,20 +118,6 @@ static NSArray<NSString *> *SpliceKitBRAWUniqueStrings(NSArray *base, NSArray<NS
     return values.array ?: @[];
 }
 
-static NSString *SpliceKitBRAWMissingReasonName(NSInteger reason) {
-    switch (reason) {
-        case 0: return @"none";
-        case 2: return @"rosetta-required";
-        case 3: return @"video-decoder-disabled";
-        case 4: return @"video-decoder-conflict";
-        case 5: return @"format-reader-disabled";
-        case 6: return @"format-reader-conflict";
-        case 7: return @"format-reader-unavailable";
-        case 8: return @"stale-media-reader-cache";
-        default: return [NSString stringWithFormat:@"unknown-%ld", (long)reason];
-    }
-}
-
 static IMP sSpliceKitBRAWOriginalProviderFigExtensionsIMP = NULL;
 static IMP sSpliceKitBRAWOriginalProviderFigUTIsIMP = NULL;
 
@@ -353,20 +127,6 @@ static BOOL SpliceKitBRAWBoolDefault(NSString *key, BOOL fallback) {
         return fallback;
     }
     return [defaults boolForKey:key];
-}
-
-static BOOL SpliceKitBRAWDecodePerfLoggingEnabled(void) {
-    static BOOL enabled;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        const char *env = getenv("SPLICEKIT_BRAW_DECODE_PERF_LOG");
-        if (env) {
-            enabled = (env[0] == '1' || env[0] == 'y' || env[0] == 'Y');
-            return;
-        }
-        enabled = SpliceKitBRAWBoolDefault(@"SpliceKitBRAWDecodePerfLogging", NO);
-    });
-    return enabled;
 }
 
 static NSString *SpliceKitBRAWBundlePath(NSString *subpath) {
@@ -719,6 +479,334 @@ static BOOL SpliceKitBRAWRegisterProviderShimPhase(NSString *phase, NSMutableDic
         details[@"exceptionReason"] = exception.reason ?: @"";
         return NO;
     }
+}
+
+SPLICEKIT_BRAW_EXTERN_C NSDictionary *SpliceKit_handleBRAWAVProbe(NSDictionary *params) {
+    NSString *path = params[@"path"];
+    if (![path isKindOfClass:[NSString class]] || path.length == 0) {
+        return SpliceKitBRAWErrorResult(@"avProbe requires `path`");
+    }
+    NSURL *url = [NSURL fileURLWithPath:path];
+    NSDictionary *opts = @{ @"AVURLAssetOverrideMIMETypeKey": @"video/quicktime" };
+    AVURLAsset *asset = [[AVURLAsset alloc] initWithURL:url options:opts];
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    result[@"path"] = path;
+
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [asset loadValuesAsynchronouslyForKeys:@[@"tracks", @"duration", @"playable"] completionHandler:^{
+        dispatch_semaphore_signal(sem);
+    }];
+    (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
+
+    NSError *err = nil;
+    AVKeyValueStatus status = [asset statusOfValueForKey:@"tracks" error:&err];
+    result[@"tracksStatus"] = @((int)status);
+    if (err) result[@"tracksError"] = err.localizedDescription ?: err.description;
+    result[@"trackCount"] = @(asset.tracks.count);
+    result[@"playable"] = @(asset.isPlayable);
+    result[@"readable"] = @(asset.isReadable);
+
+    NSMutableArray *tracks = [NSMutableArray array];
+    for (AVAssetTrack *track in asset.tracks) {
+        NSMutableDictionary *t = [NSMutableDictionary dictionary];
+        t[@"type"] = track.mediaType ?: @"?";
+        t[@"enabled"] = @(track.isEnabled);
+        t[@"playable"] = @(track.isPlayable);
+        t[@"decodable"] = @(track.isDecodable);
+        NSMutableArray *fds = [NSMutableArray array];
+        for (id fd in track.formatDescriptions) {
+            CMFormatDescriptionRef f = (__bridge CMFormatDescriptionRef)fd;
+            FourCharCode st = CMFormatDescriptionGetMediaSubType(f);
+            char c[5] = { (char)((st>>24)&0xff), (char)((st>>16)&0xff), (char)((st>>8)&0xff), (char)(st&0xff), 0 };
+            NSMutableDictionary *fdDict = [NSMutableDictionary dictionary];
+            fdDict[@"fourcc"] = [NSString stringWithUTF8String:c];
+            if (CMFormatDescriptionGetMediaType(f) == kCMMediaType_Video) {
+                CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(f);
+                fdDict[@"width"] = @(dims.width);
+                fdDict[@"height"] = @(dims.height);
+                fdDict[@"hasExtensions"] = @(CMFormatDescriptionGetExtensions(f) != NULL);
+            }
+            [fds addObject:fdDict];
+        }
+        t[@"formatDescriptions"] = fds;
+        [tracks addObject:t];
+    }
+    result[@"tracks"] = tracks;
+
+    AVAssetTrack *videoTrack = [[asset tracksWithMediaType:AVMediaTypeVideo] firstObject];
+    if (videoTrack) {
+        NSError *readerErr = nil;
+        AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&readerErr];
+        if (readerErr) result[@"readerInitError"] = readerErr.localizedDescription;
+        if (reader) {
+            NSDictionary *outputSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA) };
+            AVAssetReaderTrackOutput *output = [[AVAssetReaderTrackOutput alloc] initWithTrack:videoTrack outputSettings:outputSettings];
+            if ([reader canAddOutput:output]) {
+                [reader addOutput:output];
+                BOOL started = [reader startReading];
+                result[@"readerStartReading"] = @(started);
+                if (started) {
+                    CMSampleBufferRef sample = [output copyNextSampleBuffer];
+                    if (sample) {
+                        CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sample);
+                        result[@"sampleValid"] = @(pb != NULL);
+                        if (pb) {
+                            result[@"sampleWidth"] = @(CVPixelBufferGetWidth(pb));
+                            result[@"sampleHeight"] = @(CVPixelBufferGetHeight(pb));
+                        }
+                        CFRelease(sample);
+                    } else {
+                        result[@"sampleValid"] = @NO;
+                        if (reader.error) result[@"readerError"] = reader.error.localizedDescription;
+                        result[@"readerStatus"] = @(reader.status);
+                    }
+                    [reader cancelReading];
+                }
+            } else {
+                result[@"canAddOutput"] = @NO;
+            }
+        }
+    }
+    return @{ @"status": @"ok", @"result": result };
+}
+
+#if SPLICEKIT_HAS_BRAW_SDK
+
+typedef IBlackmagicRawFactory *(*SpliceKitBRAWCreateFactoryFn)(void);
+typedef IBlackmagicRawFactory *(*SpliceKitBRAWCreateFactoryFromPathFn)(CFStringRef loadPath);
+static NSString *SpliceKitBRAWHRESULTString(HRESULT value) {
+    return [NSString stringWithFormat:@"0x%08X", (unsigned int)value];
+}
+
+static NSString *SpliceKitBRAWCopyNSString(CFStringRef value) {
+    if (!value) return nil;
+    return [(__bridge NSString *)value copy];
+}
+
+static NSString *SpliceKitBRAWResourceFormatName(BlackmagicRawResourceFormat format) {
+    switch (format) {
+        case blackmagicRawResourceFormatRGBAU8: return @"RGBAU8";
+        case blackmagicRawResourceFormatBGRAU8: return @"BGRAU8";
+        case blackmagicRawResourceFormatRGBU16: return @"RGBU16";
+        case blackmagicRawResourceFormatRGBAU16: return @"RGBAU16";
+        case blackmagicRawResourceFormatBGRAU16: return @"BGRAU16";
+        case blackmagicRawResourceFormatRGBU16Planar: return @"RGBU16Planar";
+        case blackmagicRawResourceFormatRGBF32: return @"RGBF32";
+        case blackmagicRawResourceFormatRGBAF32: return @"RGBAF32";
+        case blackmagicRawResourceFormatBGRAF32: return @"BGRAF32";
+        case blackmagicRawResourceFormatRGBF32Planar: return @"RGBF32Planar";
+        case blackmagicRawResourceFormatRGBF16: return @"RGBF16";
+        case blackmagicRawResourceFormatRGBAF16: return @"RGBAF16";
+        case blackmagicRawResourceFormatBGRAF16: return @"BGRAF16";
+        case blackmagicRawResourceFormatRGBF16Planar: return @"RGBF16Planar";
+        default: return [NSString stringWithFormat:@"0x%08X", format];
+    }
+}
+
+static NSString *SpliceKitBRAWResourceTypeName(BlackmagicRawResourceType type) {
+    switch (type) {
+        case blackmagicRawResourceTypeBufferCPU: return @"BufferCPU";
+        case blackmagicRawResourceTypeBufferMetal: return @"BufferMetal";
+        case blackmagicRawResourceTypeBufferCUDA: return @"BufferCUDA";
+        case blackmagicRawResourceTypeBufferOpenCL: return @"BufferOpenCL";
+        default: return [NSString stringWithFormat:@"0x%08X", type];
+    }
+}
+
+static NSString *SpliceKitBRAWVariantTypeName(BlackmagicRawVariantType type) {
+    switch (type) {
+        case blackmagicRawVariantTypeEmpty: return @"empty";
+        case blackmagicRawVariantTypeU8: return @"u8";
+        case blackmagicRawVariantTypeS16: return @"s16";
+        case blackmagicRawVariantTypeU16: return @"u16";
+        case blackmagicRawVariantTypeS32: return @"s32";
+        case blackmagicRawVariantTypeU32: return @"u32";
+        case blackmagicRawVariantTypeFloat32: return @"float32";
+        case blackmagicRawVariantTypeString: return @"string";
+        case blackmagicRawVariantTypeSafeArray: return @"safeArray";
+        case blackmagicRawVariantTypeFloat64: return @"float64";
+        default: return [NSString stringWithFormat:@"0x%08X", type];
+    }
+}
+
+static NSURL *SpliceKitBRAWURLFromValue(id value) {
+    if (!value || value == (id)kCFNull) return nil;
+    if ([value isKindOfClass:[NSURL class]]) return value;
+    if ([value isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)value) {
+            NSURL *url = SpliceKitBRAWURLFromValue(item);
+            if (url) return url;
+        }
+        return nil;
+    }
+    if ([value isKindOfClass:[NSString class]]) {
+        NSString *string = (NSString *)value;
+        if ([string hasPrefix:@"file://"]) {
+            NSURL *url = [NSURL URLWithString:string];
+            if (url.isFileURL) return url;
+        }
+        if ([string hasPrefix:@"/"]) {
+            return [NSURL fileURLWithPath:string];
+        }
+    }
+    return nil;
+}
+
+static NSURL *SpliceKitBRAWMediaURLForClipObject(id clip) {
+    if (!clip) return nil;
+
+    id target = clip;
+    SEL primarySel = NSSelectorFromString(@"primaryObject");
+    if ([target respondsToSelector:primarySel]) {
+        id primary = ((id (*)(id, SEL))objc_msgSend)(target, primarySel);
+        if (primary) target = primary;
+    }
+
+    NSArray<NSString *> *keyPaths = @[
+        @"originalMediaURL",
+        @"media.originalMediaURL",
+        @"media.fileURL",
+        @"assetMediaReference.resolvedURL",
+        @"media.originalMediaRep.fileURLs",
+        @"media.currentRep.fileURLs",
+        @"clipInPlace.asset.originalMediaURL",
+    ];
+
+    for (NSString *keyPath in keyPaths) {
+        @try {
+            id value = [target valueForKeyPath:keyPath];
+            NSURL *url = SpliceKitBRAWURLFromValue(value);
+            if (url) return url;
+        } @catch (NSException *exception) {
+        }
+    }
+
+    SEL containedSel = NSSelectorFromString(@"containedItems");
+    if ([target respondsToSelector:containedSel]) {
+        id contained = ((id (*)(id, SEL))objc_msgSend)(target, containedSel);
+        for (id child in SpliceKitBRAWArrayFromContainer(contained)) {
+            NSURL *url = SpliceKitBRAWMediaURLForClipObject(child);
+            if (url) return url;
+        }
+    }
+
+    return nil;
+}
+
+static NSString *SpliceKitBRAWNormalizeProbePath(id candidate) {
+    NSURL *url = SpliceKitBRAWURLFromValue(candidate);
+    if (url.isFileURL) {
+        NSURL *resolvedURL = [url URLByResolvingSymlinksInPath];
+        NSString *resolvedPath = resolvedURL.path.stringByStandardizingPath;
+        if (resolvedPath.length > 0) return resolvedPath;
+        return url.path.stringByStandardizingPath;
+    }
+    if ([candidate isKindOfClass:[NSString class]]) {
+        NSString *path = [(NSString *)candidate stringByStandardizingPath];
+        if (path.length == 0) return nil;
+        NSURL *resolvedURL = [[NSURL fileURLWithPath:path] URLByResolvingSymlinksInPath];
+        NSString *resolvedPath = resolvedURL.path.stringByStandardizingPath;
+        return resolvedPath.length > 0 ? resolvedPath : path;
+    }
+    return nil;
+}
+
+static BOOL SpliceKitBRAWIsClipPath(NSString *path) {
+    return [[path.pathExtension lowercaseString] isEqualToString:@"braw"];
+}
+
+static int kSpliceKitBRAWWorkQueueSpecificKey = 0;
+static void SpliceKitBRAWHostInvalidateEntry(NSString *path);
+
+static NSLock *SpliceKitBRAWRAWSettingsLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        lock = [[NSLock alloc] init];
+    });
+    return lock;
+}
+
+static NSMutableDictionary<NSString *, NSDictionary *> *SpliceKitBRAWRAWSettingsMap(void) {
+    static NSMutableDictionary<NSString *, NSDictionary *> *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        map = [NSMutableDictionary dictionary];
+    });
+    return map;
+}
+
+SPLICEKIT_BRAW_EXTERN_C void SpliceKitBRAW_SetRAWSettingsForPath(CFStringRef pathRef, CFDictionaryRef settingsRef) {
+    NSString *path = SpliceKitBRAWNormalizeProbePath((__bridge id)pathRef);
+    if (!SpliceKitBRAWIsClipPath(path)) {
+        return;
+    }
+
+    NSDictionary *settings = (__bridge NSDictionary *)settingsRef;
+    NSDictionary *sanitized = [settings isKindOfClass:[NSDictionary class]] ? [settings copy] : nil;
+
+    [SpliceKitBRAWRAWSettingsLock() lock];
+    if (sanitized.count > 0) {
+        SpliceKitBRAWRAWSettingsMap()[path] = sanitized;
+    } else {
+        [SpliceKitBRAWRAWSettingsMap() removeObjectForKey:path];
+    }
+    [SpliceKitBRAWRAWSettingsLock() unlock];
+
+    SpliceKitBRAWTrace([NSString stringWithFormat:@"[raw-settings-cache] %@ %@",
+                        sanitized.count > 0 ? @"store" : @"clear",
+                        path]);
+
+    // DELIBERATELY do NOT invalidate the cached host BRAW SDK clip entry on
+    // settings changes. The decode path reads fresh settings per frame via
+    // SpliceKitBRAW_CopyRAWSettingsForPath and applies them through
+    // -[…ProcessingAttributes] passed to CreateJobDecodeAndProcessFrame. The
+    // SDK clip handle's state doesn't depend on the settings, so tearing it
+    // down forces an expensive reopen (file open + Metal pipeline rebuild)
+    // for every slider tick. Was causing visibly slow updates and the
+    // [host-decode] released/opened/invalidated log spam during HUD drags.
+    //
+    // (void)SpliceKitBRAWHostInvalidateEntry(path);  // intentionally disabled
+}
+
+SPLICEKIT_BRAW_EXTERN_C CFDictionaryRef SpliceKitBRAW_CopyRAWSettingsForPath(CFStringRef pathRef) {
+    NSString *path = SpliceKitBRAWNormalizeProbePath((__bridge id)pathRef);
+    if (!SpliceKitBRAWIsClipPath(path)) {
+        return nullptr;
+    }
+
+    [SpliceKitBRAWRAWSettingsLock() lock];
+    NSDictionary *settings = [SpliceKitBRAWRAWSettingsMap()[path] copy];
+    [SpliceKitBRAWRAWSettingsLock() unlock];
+    return settings ? (CFDictionaryRef)CFBridgingRetain(settings) : nullptr;
+}
+
+static NSString *SpliceKitBRAWMissingReasonName(NSInteger reason) {
+    switch (reason) {
+        case 0: return @"none";
+        case 2: return @"rosetta-required";
+        case 3: return @"video-decoder-disabled";
+        case 4: return @"video-decoder-conflict";
+        case 5: return @"format-reader-disabled";
+        case 6: return @"format-reader-conflict";
+        case 7: return @"format-reader-unavailable";
+        case 8: return @"stale-media-reader-cache";
+        default: return [NSString stringWithFormat:@"unknown-%ld", (long)reason];
+    }
+}
+
+static BOOL SpliceKitBRAWDecodePerfLoggingEnabled(void) {
+    static BOOL enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *env = getenv("SPLICEKIT_BRAW_DECODE_PERF_LOG");
+        if (env) {
+            enabled = (env[0] == '1' || env[0] == 'y' || env[0] == 'Y');
+            return;
+        }
+        enabled = SpliceKitBRAWBoolDefault(@"SpliceKitBRAWDecodePerfLogging", NO);
+    });
+    return enabled;
 }
 
 #pragma mark - UTI conformance + AVURLAsset MIME hooks
@@ -1977,86 +2065,6 @@ SPLICEKIT_BRAW_EXTERN_C void SpliceKit_installBRAWProviderShim(void) {
     });
 }
 
-// Declared in SpliceKitBRAWDecoderInProcess.mm (same dylib — direct link).
-// Registers a VT video decoder for every BRAW FourCC via VTRegisterVideoDecoder,
-// so .braw decode dispatches into our process without any plugin bundle on disk.
-// Idempotent (dispatch_once-guarded internally).
-extern "C" BOOL SpliceKitBRAW_registerInProcessDecoder(void);
-
-SPLICEKIT_BRAW_EXTERN_C void SpliceKit_bootstrapBRAWAtLaunchPhase(NSString *phase) {
-    NSString *phaseName = [phase isKindOfClass:[NSString class]] ? phase : @"unknown";
-
-    // Gate the entire BRAW integration on the user having a valid Mac App
-    // Store copy of Braw Toolbox installed. Without it, we register nothing:
-    // no in-process decoder, no VT/UTI/AV hooks, no workflow plugins.
-    if (!SpliceKit_isBRAWToolboxInstalled()) {
-        SpliceKitBRAWTrace([NSString stringWithFormat:@"[startup] phase=%@ skipped: Braw Toolbox not installed",
-                                                      phaseName]);
-        return;
-    }
-
-    // In-process decoder registration runs every time regardless of whether
-    // the legacy MediaExtension bundles are present on disk. If a bundle IS
-    // also present it will register its own VT decoder for the same FourCC;
-    // VT dispatches to the most recent registration, and we run at dylib
-    // bootstrap before the bundle directory sweep, so ours ends up ordered
-    // correctly. We want the in-process path to become canonical and replace
-    // the bundle path entirely over time.
-    SpliceKitBRAW_registerInProcessDecoder();
-
-    BOOL bundlesPresent =
-        ([[NSFileManager defaultManager] fileExistsAtPath:SpliceKitBRAWBundlePath(@"FormatReaders/SpliceKitBRAWImport.bundle")] ||
-         [[NSFileManager defaultManager] fileExistsAtPath:SpliceKitBRAWBundlePath(@"Codecs/SpliceKitBRAWDecoder.bundle")]);
-
-    BOOL installProviderShim = SpliceKitBRAWBoolDefault(@"SpliceKitInstallBRAWProviderShimAtLaunch", bundlesPresent);
-    BOOL registerWorkflowPlugins = SpliceKitBRAWBoolDefault(@"SpliceKitRegisterBRAWWorkflowPluginsAtLaunch", bundlesPresent);
-    BOOL enableWillLaunch = SpliceKitBRAWBoolDefault(@"SpliceKitBootstrapBRAWAtWillLaunch", bundlesPresent);
-    BOOL enableDidLaunch = SpliceKitBRAWBoolDefault(@"SpliceKitBootstrapBRAWAtDidLaunch", bundlesPresent);
-    BOOL installUTIHook = SpliceKitBRAWBoolDefault(@"SpliceKitInstallBRAWUTIHookAtLaunch", bundlesPresent);
-    BOOL installAVHook = SpliceKitBRAWBoolDefault(@"SpliceKitInstallBRAWAVURLAssetHookAtLaunch", bundlesPresent);
-
-    BOOL phaseEnabled = [phaseName isEqualToString:@"will-launch"] ? enableWillLaunch : enableDidLaunch;
-    SpliceKitBRAWTrace([NSString stringWithFormat:@"[startup] phase=%@ enabled=%@ bundlesPresent=%@ shim=%@ register=%@ utiHook=%@ avHook=%@",
-                        phaseName,
-                        phaseEnabled ? @"YES" : @"NO",
-                        bundlesPresent ? @"YES" : @"NO",
-                        installProviderShim ? @"YES" : @"NO",
-                        registerWorkflowPlugins ? @"YES" : @"NO",
-                        installUTIHook ? @"YES" : @"NO",
-                        installAVHook ? @"YES" : @"NO"]);
-
-    if (!phaseEnabled || !bundlesPresent) {
-        return;
-    }
-
-    NSMutableDictionary *details = [NSMutableDictionary dictionary];
-    details[@"phase"] = phaseName;
-
-    // Install UTI / AV hooks first so they are in place before the workflow
-    // plugin registration actually triggers any media-readable probe.
-    if (installUTIHook) {
-        BOOL utiInstalled = SpliceKit_installBRAWUTITypeConformanceHook();
-        details[@"utiConformanceHookInstalled"] = @(utiInstalled);
-    }
-
-    if (installAVHook) {
-        BOOL avInstalled = SpliceKit_installBRAWAVURLAssetMIMEHook();
-        details[@"avURLAssetMIMEHookInstalled"] = @(avInstalled);
-    }
-
-    if (installProviderShim) {
-        BOOL shimInstalled = SpliceKitBRAWRegisterProviderShimPhase(@"both", details);
-        details[@"providerShimInstalled"] = @(shimInstalled);
-    }
-
-    if (registerWorkflowPlugins) {
-        SpliceKitBRAWRegisterProfessionalWorkflowPlugins(details);
-    }
-
-    SpliceKitBRAWTrace([NSString stringWithFormat:@"[startup] phase=%@ diagnostics=%@",
-                        phaseName,
-                        details]);
-}
 
 static NSDictionary *SpliceKitBRAWProviderProbeForPath(NSString *path, BOOL includeProviderValidation) {
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
@@ -3164,94 +3172,6 @@ SPLICEKIT_BRAW_EXTERN_C NSDictionary *SpliceKit_handleBRAWReadMotionSamples(NSDi
     };
 }
 
-SPLICEKIT_BRAW_EXTERN_C NSDictionary *SpliceKit_handleBRAWAVProbe(NSDictionary *params) {
-    NSString *path = params[@"path"];
-    if (![path isKindOfClass:[NSString class]] || path.length == 0) {
-        return SpliceKitBRAWErrorResult(@"avProbe requires `path`");
-    }
-    NSURL *url = [NSURL fileURLWithPath:path];
-    NSDictionary *opts = @{ @"AVURLAssetOverrideMIMETypeKey": @"video/quicktime" };
-    AVURLAsset *asset = [[AVURLAsset alloc] initWithURL:url options:opts];
-    NSMutableDictionary *result = [NSMutableDictionary dictionary];
-    result[@"path"] = path;
-
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    [asset loadValuesAsynchronouslyForKeys:@[@"tracks", @"duration", @"playable"] completionHandler:^{
-        dispatch_semaphore_signal(sem);
-    }];
-    (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
-
-    NSError *err = nil;
-    AVKeyValueStatus status = [asset statusOfValueForKey:@"tracks" error:&err];
-    result[@"tracksStatus"] = @((int)status);
-    if (err) result[@"tracksError"] = err.localizedDescription ?: err.description;
-    result[@"trackCount"] = @(asset.tracks.count);
-    result[@"playable"] = @(asset.isPlayable);
-    result[@"readable"] = @(asset.isReadable);
-
-    NSMutableArray *tracks = [NSMutableArray array];
-    for (AVAssetTrack *track in asset.tracks) {
-        NSMutableDictionary *t = [NSMutableDictionary dictionary];
-        t[@"type"] = track.mediaType ?: @"?";
-        t[@"enabled"] = @(track.isEnabled);
-        t[@"playable"] = @(track.isPlayable);
-        t[@"decodable"] = @(track.isDecodable);
-        NSMutableArray *fds = [NSMutableArray array];
-        for (id fd in track.formatDescriptions) {
-            CMFormatDescriptionRef f = (__bridge CMFormatDescriptionRef)fd;
-            FourCharCode st = CMFormatDescriptionGetMediaSubType(f);
-            char c[5] = { (char)((st>>24)&0xff), (char)((st>>16)&0xff), (char)((st>>8)&0xff), (char)(st&0xff), 0 };
-            NSMutableDictionary *fdDict = [NSMutableDictionary dictionary];
-            fdDict[@"fourcc"] = [NSString stringWithUTF8String:c];
-            if (CMFormatDescriptionGetMediaType(f) == kCMMediaType_Video) {
-                CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(f);
-                fdDict[@"width"] = @(dims.width);
-                fdDict[@"height"] = @(dims.height);
-                fdDict[@"hasExtensions"] = @(CMFormatDescriptionGetExtensions(f) != NULL);
-            }
-            [fds addObject:fdDict];
-        }
-        t[@"formatDescriptions"] = fds;
-        [tracks addObject:t];
-    }
-    result[@"tracks"] = tracks;
-
-    AVAssetTrack *videoTrack = [[asset tracksWithMediaType:AVMediaTypeVideo] firstObject];
-    if (videoTrack) {
-        NSError *readerErr = nil;
-        AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&readerErr];
-        if (readerErr) result[@"readerInitError"] = readerErr.localizedDescription;
-        if (reader) {
-            NSDictionary *outputSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA) };
-            AVAssetReaderTrackOutput *output = [[AVAssetReaderTrackOutput alloc] initWithTrack:videoTrack outputSettings:outputSettings];
-            if ([reader canAddOutput:output]) {
-                [reader addOutput:output];
-                BOOL started = [reader startReading];
-                result[@"readerStartReading"] = @(started);
-                if (started) {
-                    CMSampleBufferRef sample = [output copyNextSampleBuffer];
-                    if (sample) {
-                        CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sample);
-                        result[@"sampleValid"] = @(pb != NULL);
-                        if (pb) {
-                            result[@"sampleWidth"] = @(CVPixelBufferGetWidth(pb));
-                            result[@"sampleHeight"] = @(CVPixelBufferGetHeight(pb));
-                        }
-                        CFRelease(sample);
-                    } else {
-                        result[@"sampleValid"] = @NO;
-                        if (reader.error) result[@"readerError"] = reader.error.localizedDescription;
-                        result[@"readerStatus"] = @(reader.status);
-                    }
-                    [reader cancelReading];
-                }
-            } else {
-                result[@"canAddOutput"] = @NO;
-            }
-        }
-    }
-    return @{ @"status": @"ok", @"result": result };
-}
 
 SPLICEKIT_BRAW_EXTERN_C NSDictionary *SpliceKit_handleBRAWProviderProbe(NSDictionary *params) {
     SpliceKitBRAWTrace([NSString stringWithFormat:@"[providerProbe] begin params=%@", params ?: @{}]);
@@ -5607,31 +5527,6 @@ SPLICEKIT_BRAW_EXTERN_C NSString *SpliceKitBRAWResolveOriginalPathForPublic(NSSt
     return path;
 }
 
-SPLICEKIT_BRAW_EXTERN_C NSString *SpliceKitBRAWLookupPathForFormatDescription(CMFormatDescriptionRef fd) {
-    (void)fd;
-    return nil;
-}
-
-SPLICEKIT_BRAW_EXTERN_C void SpliceKit_bootstrapBRAWAtLaunchPhase(NSString *phase) {
-    (void)phase;
-}
-
-SPLICEKIT_BRAW_EXTERN_C NSDictionary *SpliceKit_handleBRAWAVProbe(NSDictionary *params) {
-    return SpliceKit_handleBRAWProbe(params);
-}
-
-SPLICEKIT_BRAW_EXTERN_C BOOL SpliceKitBRAW_GetScaledDimensions(
-    CFStringRef pathRef,
-    uint32_t scaleHint,
-    uint32_t *outWidth,
-    uint32_t *outHeight)
-{
-    (void)pathRef; (void)scaleHint;
-    if (outWidth) *outWidth = 0;
-    if (outHeight) *outHeight = 0;
-    return NO;
-}
-
 SPLICEKIT_BRAW_EXTERN_C void SpliceKit_installBRAWProviderShim(void) {
 }
 
@@ -5745,9 +5640,28 @@ SPLICEKIT_BRAW_EXTERN_C BOOL SpliceKitBRAW_DecodeFrameIntoPixelBufferEye(
     return NO;
 }
 
+// The path registry is filled only by the AV hook in the SDK build, so without
+// the SDK every lookup is a miss.
+SPLICEKIT_BRAW_EXTERN_C NSString *SpliceKitBRAWLookupPathForFormatDescription(CMFormatDescriptionRef fd) {
+    (void)fd;
+    return nil;
+}
+
 SPLICEKIT_BRAW_EXTERN_C int SpliceKitBRAWLookupEyeForFormatDescription(CMFormatDescriptionRef fd) {
     (void)fd;
     return -1;
+}
+
+SPLICEKIT_BRAW_EXTERN_C BOOL SpliceKitBRAW_GetScaledDimensions(
+    CFStringRef pathRef,
+    uint32_t scaleHint,
+    uint32_t *outWidth,
+    uint32_t *outHeight)
+{
+    (void)pathRef; (void)scaleHint;
+    if (outWidth) *outWidth = 0;
+    if (outHeight) *outHeight = 0;
+    return NO;
 }
 
 SPLICEKIT_BRAW_EXTERN_C BOOL SpliceKitBRAW_GetAudioMetadata(
@@ -5782,3 +5696,83 @@ SPLICEKIT_BRAW_EXTERN_C BOOL SpliceKitBRAW_ReadAudioSamples(
 }
 
 #endif
+// Declared in SpliceKitBRAWDecoderInProcess.mm (same dylib — direct link).
+// Registers a VT video decoder for every BRAW FourCC via VTRegisterVideoDecoder,
+// so .braw decode dispatches into our process without any plugin bundle on disk.
+// Idempotent (dispatch_once-guarded internally).
+extern "C" BOOL SpliceKitBRAW_registerInProcessDecoder(void);
+
+SPLICEKIT_BRAW_EXTERN_C void SpliceKit_bootstrapBRAWAtLaunchPhase(NSString *phase) {
+    NSString *phaseName = [phase isKindOfClass:[NSString class]] ? phase : @"unknown";
+
+    // Gate the entire BRAW integration on the user having a valid Mac App
+    // Store copy of Braw Toolbox installed. Without it, we register nothing:
+    // no in-process decoder, no VT/UTI/AV hooks, no workflow plugins.
+    if (!SpliceKit_isBRAWToolboxInstalled()) {
+        SpliceKitBRAWTrace([NSString stringWithFormat:@"[startup] phase=%@ skipped: Braw Toolbox not installed",
+                                                      phaseName]);
+        return;
+    }
+
+    // In-process decoder registration runs every time regardless of whether
+    // the legacy MediaExtension bundles are present on disk. If a bundle IS
+    // also present it will register its own VT decoder for the same FourCC;
+    // VT dispatches to the most recent registration, and we run at dylib
+    // bootstrap before the bundle directory sweep, so ours ends up ordered
+    // correctly. We want the in-process path to become canonical and replace
+    // the bundle path entirely over time.
+    SpliceKitBRAW_registerInProcessDecoder();
+
+    BOOL bundlesPresent =
+        ([[NSFileManager defaultManager] fileExistsAtPath:SpliceKitBRAWBundlePath(@"FormatReaders/SpliceKitBRAWImport.bundle")] ||
+         [[NSFileManager defaultManager] fileExistsAtPath:SpliceKitBRAWBundlePath(@"Codecs/SpliceKitBRAWDecoder.bundle")]);
+
+    BOOL installProviderShim = SpliceKitBRAWBoolDefault(@"SpliceKitInstallBRAWProviderShimAtLaunch", bundlesPresent);
+    BOOL registerWorkflowPlugins = SpliceKitBRAWBoolDefault(@"SpliceKitRegisterBRAWWorkflowPluginsAtLaunch", bundlesPresent);
+    BOOL enableWillLaunch = SpliceKitBRAWBoolDefault(@"SpliceKitBootstrapBRAWAtWillLaunch", bundlesPresent);
+    BOOL enableDidLaunch = SpliceKitBRAWBoolDefault(@"SpliceKitBootstrapBRAWAtDidLaunch", bundlesPresent);
+    BOOL installUTIHook = SpliceKitBRAWBoolDefault(@"SpliceKitInstallBRAWUTIHookAtLaunch", bundlesPresent);
+    BOOL installAVHook = SpliceKitBRAWBoolDefault(@"SpliceKitInstallBRAWAVURLAssetHookAtLaunch", bundlesPresent);
+
+    BOOL phaseEnabled = [phaseName isEqualToString:@"will-launch"] ? enableWillLaunch : enableDidLaunch;
+    SpliceKitBRAWTrace([NSString stringWithFormat:@"[startup] phase=%@ enabled=%@ bundlesPresent=%@ shim=%@ register=%@ utiHook=%@ avHook=%@",
+                        phaseName,
+                        phaseEnabled ? @"YES" : @"NO",
+                        bundlesPresent ? @"YES" : @"NO",
+                        installProviderShim ? @"YES" : @"NO",
+                        registerWorkflowPlugins ? @"YES" : @"NO",
+                        installUTIHook ? @"YES" : @"NO",
+                        installAVHook ? @"YES" : @"NO"]);
+
+    if (!phaseEnabled || !bundlesPresent) {
+        return;
+    }
+
+    NSMutableDictionary *details = [NSMutableDictionary dictionary];
+    details[@"phase"] = phaseName;
+
+    // Install UTI / AV hooks first so they are in place before the workflow
+    // plugin registration actually triggers any media-readable probe.
+    if (installUTIHook) {
+        BOOL utiInstalled = SpliceKit_installBRAWUTITypeConformanceHook();
+        details[@"utiConformanceHookInstalled"] = @(utiInstalled);
+    }
+
+    if (installAVHook) {
+        BOOL avInstalled = SpliceKit_installBRAWAVURLAssetMIMEHook();
+        details[@"avURLAssetMIMEHookInstalled"] = @(avInstalled);
+    }
+
+    if (installProviderShim) {
+        BOOL shimInstalled = SpliceKitBRAWRegisterProviderShimPhase(@"both", details);
+        details[@"providerShimInstalled"] = @(shimInstalled);
+    }
+
+    if (registerWorkflowPlugins) {
+        SpliceKitBRAWRegisterProfessionalWorkflowPlugins(details);
+    }
+
+    SpliceKitBRAWTrace([NSString stringWithFormat:@"[startup] phase=%@ diagnostics=%@",
+                        phaseName,
+                        details]);
+}
