@@ -19,6 +19,7 @@ SpliceKitMediaExtensionGuard.m
 SpliceKitVP9.mm
 SpliceKitMKV.m
 SpliceKitServer.m
+SpliceKitSceneDetection.m
 SpliceKitBridgeMetadata.m
 SpliceKitAsync.m
 SpliceKitLogPanel.m
