@@ -22,7 +22,9 @@ load에는 위 다섯 키가 모두 필요하며 추가 키와 잘못된 action/
 
 명시적인 v2 loader 요청은 실제 transport가 legacy fallback·FCP 전처리·plugin context
 생성 전에 처리합니다. 성공은 `result`, 실패는 최상위 `error`로 반환하며 `result.error`로
-감싸지 않습니다. mode가 없는 기존 v1 load/unload 경로의 오류 동작은 바꾸지 않습니다.
+감싸지 않습니다. mode가 없는 v1 load/unload 요청이 loader에서 실패하면 같은 형태의
+error dictionary를 `result.error`에 담아 반환합니다. 3.3.9는 문자열 오류를 최상위
+`error`로 반환했으므로, 이 경로의 client는 `result.error`도 확인해야 합니다.
 
 ### Read-only installed status
 
