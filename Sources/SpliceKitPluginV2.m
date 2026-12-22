@@ -894,9 +894,11 @@ void SpliceKitV2ServeClientFd(int fd, NSDictionary *(^fallback)(NSDictionary *))
                         else response[@"result"] = value[@"result"] ?: NSNull.null;
                     }
                 } @catch (NSException *exception) {
+                    SpliceKit_log(@"Exception handling request: %@ - %@", exception.name, exception.reason);
                     SpliceKit_sentryCaptureException(exception, @"runtime.rpc.exception",
                         @{@"method": method ?: @"<unknown>", @"params": params});
-                    response[@"error"] = @{@"code": @(-32000), @"message": @"Internal request exception"};
+                    response[@"error"] = @{@"code": @(-32000), @"message":
+                        [NSString stringWithFormat:@"Internal error: %@", exception.reason]};
                 }
                 if (!SpliceKitV2Reply(c, response)) break;
             }
