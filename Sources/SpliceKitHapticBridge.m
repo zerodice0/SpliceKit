@@ -24,10 +24,8 @@
 //
 //  Strategy
 //  --------
-//  We swizzle every Objective-C class that conforms to
-//  NSHapticFeedbackPerformer (in practice there's just one — the private class
-//  returned by +defaultPerformer) so any haptic FCP fires runs through us
-//  first. We capture the call stack with backtrace(3), classify the originating
+//  We swizzle AppKit's haptic performers so any haptic FCP fires runs through
+//  us first. We capture the call stack with backtrace(3), classify the originating
 //  FCP function via dladdr, broadcast a typed event over SpliceKit's existing
 //  JSON-RPC notification channel, then forward to the original implementation
 //  so the trackpad click still happens.
@@ -173,18 +171,57 @@ static void SK_haptic_swizzledPerform(id self, SEL _cmd,
     }
 }
 
-// Locate every loaded ObjC class that conforms to NSHapticFeedbackPerformer
-// and swizzle its instance method. In practice +defaultPerformer returns one
-// concrete class on Force Touch hardware; iterating the runtime makes us
-// resilient to AppKit reorganizing the implementation across macOS versions.
-static NSUInteger SK_haptic_swizzleAllPerformerClasses(void) {
-    Protocol *performerProtocol = objc_getProtocol("NSHapticFeedbackPerformer");
-    if (!performerProtocol) {
+static BOOL SK_haptic_isPerformerClass(Class cls, Protocol *protocol, SEL selector) {
+    for (Class probe = cls; probe; probe = class_getSuperclass(probe)) {
+        if (class_conformsToProtocol(probe, protocol)) {
+            return [cls instancesRespondToSelector:selector];
+        }
+    }
+    return NO;
+}
+
+static BOOL SK_haptic_swizzlePerformerClass(Class cls, SEL selector) {
+    NSValue *key = [NSValue valueWithPointer:(__bridge const void *)cls];
+    __block BOOL alreadySwizzled = NO;
+    dispatch_sync(sStateQueue, ^{
+        alreadySwizzled = (sOriginalImps[key] != nil);
+    });
+    if (alreadySwizzled) return NO;
+
+    IMP original = SpliceKit_swizzleMethod(cls, selector, (IMP)SK_haptic_swizzledPerform);
+    if (!original) {
+        SpliceKit_log(@"[HapticBridge] swizzle failed on %@", NSStringFromClass(cls));
+        return NO;
+    }
+    dispatch_sync(sStateQueue, ^{
+        sOriginalImps[key] = [NSValue valueWithPointer:(const void *)original];
+    });
+    SpliceKit_log(@"[HapticBridge] swizzled %@ -performFeedbackPattern:performanceTime:",
+                  NSStringFromClass(cls));
+    return YES;
+}
+
+static NSUInteger SK_haptic_swizzlePerformerClasses(void) {
+    Protocol *protocol = objc_getProtocol("NSHapticFeedbackPerformer");
+    if (!protocol) {
         SpliceKit_log(@"[HapticBridge] NSHapticFeedbackPerformer protocol not found; AppKit not loaded?");
         return 0;
     }
 
-    SEL targetSel = @selector(performFeedbackPattern:performanceTime:);
+    SEL selector = @selector(performFeedbackPattern:performanceTime:);
+    // LunaKit sends feedback to the default performer. Touch this first to
+    // register lazy classes, and use the known AppKit layout only if it matches.
+    Class liveClass = object_getClass([NSHapticFeedbackManager defaultPerformer]);
+    Class trackpadClass = objc_getClass("NSTrackpadHapticFeedbackPerformer");
+    Class touchClass = objc_getClass("NSTouchDevice");
+    if (liveClass && liveClass == trackpadClass &&
+        SK_haptic_isPerformerClass(trackpadClass, protocol, selector) &&
+        SK_haptic_isPerformerClass(touchClass, protocol, selector) &&
+        class_getInstanceMethod(trackpadClass, selector) != class_getInstanceMethod(touchClass, selector)) {
+        NSUInteger swizzled = SK_haptic_swizzlePerformerClass(trackpadClass, selector);
+        return swizzled + SK_haptic_swizzlePerformerClass(touchClass, selector);
+    }
+
     unsigned int count = 0;
     Class *classList = objc_copyClassList(&count);
     if (!classList) return 0;
@@ -192,38 +229,9 @@ static NSUInteger SK_haptic_swizzleAllPerformerClasses(void) {
     NSUInteger swizzled = 0;
     for (unsigned int i = 0; i < count; i++) {
         Class cls = classList[i];
-        // class_conformsToProtocol only checks the immediate class, not the
-        // chain. Walk up so subclasses of an internal performer are still hit.
-        Class probe = cls;
-        BOOL conforms = NO;
-        while (probe) {
-            if (class_conformsToProtocol(probe, performerProtocol)) {
-                conforms = YES;
-                break;
-            }
-            probe = class_getSuperclass(probe);
+        if (SK_haptic_isPerformerClass(cls, protocol, selector)) {
+            swizzled += SK_haptic_swizzlePerformerClass(cls, selector);
         }
-        if (!conforms) continue;
-        if (![cls instancesRespondToSelector:targetSel]) continue;
-
-        NSValue *key = [NSValue valueWithPointer:(__bridge const void *)cls];
-        __block BOOL alreadySwizzled = NO;
-        dispatch_sync(sStateQueue, ^{
-            alreadySwizzled = (sOriginalImps[key] != nil);
-        });
-        if (alreadySwizzled) continue;
-
-        IMP origImp = SpliceKit_swizzleMethod(cls, targetSel, (IMP)SK_haptic_swizzledPerform);
-        if (!origImp) {
-            SpliceKit_log(@"[HapticBridge] swizzle failed on %@", NSStringFromClass(cls));
-            continue;
-        }
-        dispatch_sync(sStateQueue, ^{
-            sOriginalImps[key] = [NSValue valueWithPointer:(const void *)origImp];
-        });
-        swizzled++;
-        SpliceKit_log(@"[HapticBridge] swizzled %@ -performFeedbackPattern:performanceTime:",
-                      NSStringFromClass(cls));
     }
     free(classList);
     return swizzled;
@@ -236,20 +244,7 @@ void SpliceKit_installHapticBridge(void) {
                                         DISPATCH_QUEUE_SERIAL);
     sOriginalImps = [NSMutableDictionary dictionary];
 
-    NSUInteger n = SK_haptic_swizzleAllPerformerClasses();
-
-    // Touching +defaultPerformer forces lazy concrete-class registration on
-    // some macOS releases; if our first sweep missed because the performer
-    // class wasn't loaded yet, a follow-up sweep catches it.
-    if (n == 0) {
-        Class managerCls = NSClassFromString(@"NSHapticFeedbackManager");
-        if (managerCls) {
-            id performer = ((id (*)(id, SEL))objc_msgSend)((id)managerCls, @selector(defaultPerformer));
-            if (performer) {
-                n = SK_haptic_swizzleAllPerformerClasses();
-            }
-        }
-    }
+    NSUInteger n = SK_haptic_swizzlePerformerClasses();
 
     sHapticBridgeInstalled = YES;
     SpliceKit_log(@"[HapticBridge] installed: %lu performer class(es) swizzled — "

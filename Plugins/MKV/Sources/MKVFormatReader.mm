@@ -309,22 +309,12 @@ static OSStatus TrackCreateCursorAtLast(MTPluginTrackReaderRef trackRef,
     return CreateCursorForIndex(trackRef, std::max<int64_t>(0, count - 1), out);
 }
 
-static OSStatus TrackCreateCursorAtPresentationTime(MTPluginTrackReaderRef trackRef,
-                                                     CMTime ts,
-                                                     MTPluginSampleCursorRef *out)
+static int64_t SampleIndexAtOrBefore(const std::vector<BlockEntry> &blocks, int64_t targetNs)
 {
-    MKVTrackReader *tr = TrackFromRef(trackRef);
-    if (!tr) return paramErr;
-    const auto &blocks = tr->track().blocks;
-    if (blocks.empty()) return CreateCursorForIndex(trackRef, 0, out);
-
-    double seconds = CMTimeGetSeconds(ts);
-    int64_t targetNs = (int64_t)(seconds * 1e9);
-
-    // binary search for largest block whose PTS <= target (so we can decode from a keyframe)
+    // Preserve the existing PTS search over decode order, including reordered samples.
     int64_t lo = 0, hi = (int64_t)blocks.size() - 1, best = 0;
     while (lo <= hi) {
-        int64_t mid = (lo + hi) / 2;
+        int64_t mid = lo + (hi - lo) / 2;
         if (blocks[mid].presentationTimeNs <= targetNs) {
             best = mid;
             lo = mid + 1;
@@ -332,10 +322,35 @@ static OSStatus TrackCreateCursorAtPresentationTime(MTPluginTrackReaderRef track
             hi = mid - 1;
         }
     }
-    // walk back to nearest preceding keyframe
-    int64_t kfIdx = best;
-    while (kfIdx > 0 && !blocks[kfIdx].keyframe) kfIdx--;
-    return CreateCursorForIndex(trackRef, kfIdx, out);
+    return best;
+}
+
+static int64_t SyncSampleIndex(const TrackInfo &track, int64_t index)
+{
+    if (index == 0 || track.blocks[index].keyframe) return index;
+    // These runs are indexed in decode order, independently of B-frame PTS.
+    const size_t *starts = track.dependentRunStarts.data();
+    size_t lo = 0, hi = track.dependentRunStarts.size();
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (starts[mid] <= static_cast<size_t>(index)) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo == 0 ? 0 : static_cast<int64_t>(starts[lo - 1] - 1);
+}
+
+static OSStatus TrackCreateCursorAtPresentationTime(MTPluginTrackReaderRef trackRef,
+                                                     CMTime ts,
+                                                     MTPluginSampleCursorRef *out)
+{
+    MKVTrackReader *tr = TrackFromRef(trackRef);
+    if (!tr) return paramErr;
+    const auto &track = tr->track();
+    if (track.blocks.empty()) return CreateCursorForIndex(trackRef, 0, out);
+
+    int64_t targetNs = (int64_t)(CMTimeGetSeconds(ts) * 1e9);
+    int64_t index = SampleIndexAtOrBefore(track.blocks, targetNs);
+    return CreateCursorForIndex(trackRef, SyncSampleIndex(track, index), out);
 }
 
 static const MTPluginTrackReaderClass kTrackClass = {
@@ -477,13 +492,7 @@ static OSStatus CursorStepByDecodeTime(MTPluginSampleCursorRef cursorRef, CMTime
     int64_t deltaNs = (int64_t)(CMTimeGetSeconds(dt) * 1e9);
     int64_t targetNs = blocks[idx].presentationTimeNs + deltaNs;
 
-    int64_t lo = 0, hi = (int64_t)blocks.size() - 1, best = 0;
-    while (lo <= hi) {
-        int64_t mid = (lo + hi) / 2;
-        if (blocks[mid].presentationTimeNs <= targetNs) { best = mid; lo = mid + 1; }
-        else hi = mid - 1;
-    }
-    cursor->blockIndex = best;
+    cursor->blockIndex = SampleIndexAtOrBefore(blocks, targetNs);
     if (positionedOut) *positionedOut = true;
     return noErr;
 }

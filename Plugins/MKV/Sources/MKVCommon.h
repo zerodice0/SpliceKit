@@ -32,6 +32,7 @@ struct TrackInfo {
     CMMediaType mediaType;       // kCMMediaType_Video / kCMMediaType_Audio
     CMFormatDescriptionRef formatDescription; // retained
     std::vector<BlockEntry> blocks; // in decode order
+    std::vector<size_t> dependentRunStarts; // first non-keyframe after each run of keyframes
     // Video-specific
     uint32_t width;
     uint32_t height;

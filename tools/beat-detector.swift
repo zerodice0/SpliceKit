@@ -10,7 +10,6 @@
 
 import Foundation
 import AVFoundation
-import Accelerate
 
 guard CommandLine.arguments.count >= 2 else {
     let err: [String: Any] = ["error": "Usage: beat-detector <file_path> [sensitivity] [min_bpm] [max_bpm]"]
@@ -66,34 +65,44 @@ let outputSettings: [String: Any] = [
 ]
 
 let output = AVAssetReaderTrackOutput(track: audioTracks[0], outputSettings: outputSettings)
+output.alwaysCopiesSampleData = false
 reader.add(output)
-reader.startReading()
-
-// Read all PCM samples into memory
-var pcmData = Data()
-while reader.status == .reading {
-    guard let sampleBuffer = output.copyNextSampleBuffer() else { break }
-    guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
-    var length = 0
-    var dataPointer: UnsafeMutablePointer<Int8>?
-    CMBlockBufferGetDataPointer(blockBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &dataPointer)
-    if let ptr = dataPointer, length > 0 {
-        pcmData.append(UnsafeBufferPointer(start: UnsafeRawPointer(ptr).assumingMemoryBound(to: UInt8.self), count: length))
-    }
-}
-
-guard !pcmData.isEmpty else {
+guard reader.startReading() else {
     outputJSON(["error": "Could not read audio samples"])
     exit(1)
 }
 
-let sampleCount = pcmData.count / MemoryLayout<Float>.size
-let sampleRate: Double = 44100.0
-
-let samples = pcmData.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) -> [Float] in
-    let floatPtr = ptr.bindMemory(to: Float.self)
-    return Array(floatPtr)
+var samples = [Float]()
+while let sampleBuffer = output.copyNextSampleBuffer() {
+    guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
+    var contiguousLength = 0, length = 0
+    var dataPointer: UnsafeMutablePointer<Int8>?
+    CMBlockBufferGetDataPointer(blockBuffer, atOffset: 0, lengthAtOffsetOut: &contiguousLength,
+                                totalLengthOut: &length, dataPointerOut: &dataPointer)
+    let count = length / MemoryLayout<Float>.stride
+    guard let dataPointer, count > 0 else { continue }
+    if contiguousLength == length {
+        samples.append(contentsOf: UnsafeBufferPointer(
+            start: UnsafeRawPointer(dataPointer).assumingMemoryBound(to: Float.self), count: count))
+    } else {
+        let buffer = [Float](unsafeUninitializedCapacity: count) { storage, initialized in
+            if CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: count * MemoryLayout<Float>.stride,
+                                          destination: storage.baseAddress!) == kCMBlockBufferNoErr {
+                initialized = count
+            }
+        }
+        samples.append(contentsOf: buffer)
+    }
+    withExtendedLifetime(blockBuffer) {}
 }
+
+guard !samples.isEmpty else {
+    outputJSON(["error": "Could not read audio samples"])
+    exit(1)
+}
+
+let sampleCount = samples.count
+let sampleRate: Double = 44100.0
 
 // --- Onset detection via energy-based peak picking ---
 // Slide a 1024-sample window across the audio, computing RMS energy at each hop.
@@ -108,27 +117,41 @@ guard numFrames >= 10 else {
 }
 
 // Compute RMS energy per window
-var energy = [Float](repeating: 0, count: numFrames)
-for i in 0..<numFrames {
-    let offset = i * hopSize
-    var sum: Float = 0
-    for j in 0..<windowSize where (offset + j) < sampleCount {
-        let s = samples[offset + j]
-        sum += s * s
+let energy = samples.withUnsafeBufferPointer { samples in
+    [Float](unsafeUninitializedCapacity: numFrames) { energy, initialized in
+        nonisolated(unsafe) let input = samples.baseAddress!
+        nonisolated(unsafe) let output = energy.baseAddress!
+        let framesPerJob = 2048
+        let jobCount = (numFrames + framesPerJob - 1) / framesPerJob
+        // The buffers outlive the synchronous workers, which write disjoint frame ranges.
+        DispatchQueue.concurrentPerform(iterations: jobCount) { job in
+            let start = job * framesPerJob
+            let end = min(numFrames, start + framesPerJob)
+            var frame = start
+            // Vectorize across frames, preserving the order of additions within each frame.
+            while frame + 4 <= end {
+                let p = input + frame * hopSize
+                var sum = SIMD4<Float>.zero
+                for j in 0..<windowSize {
+                    let s = SIMD4(p[j], p[j + hopSize], p[j + 2 * hopSize], p[j + 3 * hopSize])
+                    sum += s * s
+                }
+                for lane in 0..<4 { output[frame + lane] = sqrtf(sum[lane] / Float(windowSize)) }
+                frame += 4
+            }
+            while frame < end {
+                let p = input + frame * hopSize
+                var sum: Float = 0
+                for j in 0..<windowSize { sum += p[j] * p[j] }
+                output[frame] = sqrtf(sum / Float(windowSize))
+                frame += 1
+            }
+        }
+        initialized = numFrames
     }
-    energy[i] = sqrtf(sum / Float(windowSize))
 }
 
-// Sliding local average (~0.5s window) for adaptive thresholding
 let avgWindow = max(4, Int(0.5 / hopDuration))
-var localAvg = [Float](repeating: 0, count: numFrames)
-for i in 0..<numFrames {
-    let start = max(0, i - avgWindow)
-    let end = min(numFrames, i + avgWindow)
-    var sum: Float = 0
-    for j in start..<end { sum += energy[j] }
-    localAvg[i] = sum / Float(end - start)
-}
 
 // An onset is a local peak that exceeds the local average by a threshold factor.
 // Higher sensitivity = lower threshold = more onsets detected.
@@ -138,10 +161,15 @@ var onsets = [Double]()
 var lastOnsetTime = -999.0
 
 for i in 1..<(numFrames - 1) {
+    guard energy[i] > energy[i-1] && energy[i] > energy[i+1] else { continue }
     let t = Double(i * hopSize) / sampleRate
-    if energy[i] > energy[i-1] && energy[i] > energy[i+1] &&
-       energy[i] > localAvg[i] * Float(threshold) &&
-       (t - lastOnsetTime) >= minOnsetInterval {
+    guard (t - lastOnsetTime) >= minOnsetInterval else { continue }
+
+    let start = max(0, i - avgWindow)
+    let end = min(numFrames, i + avgWindow)
+    var sum: Float = 0
+    for j in start..<end { sum += energy[j] }
+    if energy[i] > (sum / Float(end - start)) * Float(threshold) {
         onsets.append(t)
         lastOnsetTime = t
     }

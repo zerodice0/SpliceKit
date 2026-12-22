@@ -68,28 +68,36 @@ let outputSettings: [String: Any] = [
 ]
 
 let output = AVAssetReaderTrackOutput(track: audioTracks[0], outputSettings: outputSettings)
+output.alwaysCopiesSampleData = false
 reader.add(output)
-reader.startReading()
+guard reader.startReading() else { fail("Could not read audio samples") }
 
-var pcmData = Data()
-while reader.status == .reading {
-    guard let sampleBuffer = output.copyNextSampleBuffer() else { break }
+var samples = [Float]()
+while let sampleBuffer = output.copyNextSampleBuffer() {
     guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
-    var length = 0
+    var contiguousLength = 0, length = 0
     var dataPointer: UnsafeMutablePointer<Int8>?
-    CMBlockBufferGetDataPointer(blockBuffer, atOffset: 0, lengthAtOffsetOut: nil,
+    CMBlockBufferGetDataPointer(blockBuffer, atOffset: 0, lengthAtOffsetOut: &contiguousLength,
                                 totalLengthOut: &length, dataPointerOut: &dataPointer)
-    if let ptr = dataPointer, length > 0 {
-        pcmData.append(UnsafeBufferPointer(
-            start: UnsafeRawPointer(ptr).assumingMemoryBound(to: UInt8.self), count: length))
+    let count = length / MemoryLayout<Float>.stride
+    guard let dataPointer, count > 0 else { continue }
+    if contiguousLength == length {
+        samples.append(contentsOf: UnsafeBufferPointer(
+            start: UnsafeRawPointer(dataPointer).assumingMemoryBound(to: Float.self), count: count))
+    } else {
+        let buffer = [Float](unsafeUninitializedCapacity: count) { storage, initialized in
+            if CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: count * MemoryLayout<Float>.stride,
+                                          destination: storage.baseAddress!) == kCMBlockBufferNoErr {
+                initialized = count
+            }
+        }
+        samples.append(contentsOf: buffer)
     }
+    withExtendedLifetime(blockBuffer) {}
 }
-guard !pcmData.isEmpty else { fail("Could not read audio samples") }
+guard !samples.isEmpty else { fail("Could not read audio samples") }
 
-let sampleCount = pcmData.count / MemoryLayout<Float>.size
-let samples: [Float] = pcmData.withUnsafeBytes { ptr in
-    Array(ptr.bindMemory(to: Float.self))
-}
+let sampleCount = samples.count
 
 // MARK: - Beat Detection (same algorithm as beat-detector.swift)
 
@@ -101,27 +109,41 @@ let numFrames = (sampleCount > windowSize) ? (sampleCount - windowSize) / hopSiz
 guard numFrames >= 10 else { fail("Audio too short for analysis") }
 
 // RMS energy per hop window
-var energy = [Float](repeating: 0, count: numFrames)
-for i in 0..<numFrames {
-    let offset = i * hopSize
-    var sum: Float = 0
-    for j in 0..<windowSize where (offset + j) < sampleCount {
-        let s = samples[offset + j]
-        sum += s * s
+let energy = samples.withUnsafeBufferPointer { samples in
+    [Float](unsafeUninitializedCapacity: numFrames) { energy, initialized in
+        nonisolated(unsafe) let input = samples.baseAddress!
+        nonisolated(unsafe) let output = energy.baseAddress!
+        let framesPerJob = 2048
+        let jobCount = (numFrames + framesPerJob - 1) / framesPerJob
+        // The buffers outlive the synchronous workers, which write disjoint frame ranges.
+        DispatchQueue.concurrentPerform(iterations: jobCount) { job in
+            let start = job * framesPerJob
+            let end = min(numFrames, start + framesPerJob)
+            var frame = start
+            // Vectorize across frames, preserving the order of additions within each frame.
+            while frame + 4 <= end {
+                let p = input + frame * hopSize
+                var sum = SIMD4<Float>.zero
+                for j in 0..<windowSize {
+                    let s = SIMD4(p[j], p[j + hopSize], p[j + 2 * hopSize], p[j + 3 * hopSize])
+                    sum += s * s
+                }
+                for lane in 0..<4 { output[frame + lane] = sqrtf(sum[lane] / Float(windowSize)) }
+                frame += 4
+            }
+            while frame < end {
+                let p = input + frame * hopSize
+                var sum: Float = 0
+                for j in 0..<windowSize { sum += p[j] * p[j] }
+                output[frame] = sqrtf(sum / Float(windowSize))
+                frame += 1
+            }
+        }
+        initialized = numFrames
     }
-    energy[i] = sqrtf(sum / Float(windowSize))
 }
 
-// Local average for adaptive threshold
 let avgWindow = max(4, Int(0.5 / hopDuration))
-var localAvg = [Float](repeating: 0, count: numFrames)
-for i in 0..<numFrames {
-    let start = max(0, i - avgWindow)
-    let end = min(numFrames, i + avgWindow)
-    var sum: Float = 0
-    for j in start..<end { sum += energy[j] }
-    localAvg[i] = sum / Float(end - start)
-}
 
 // Onset detection
 let threshold = 1.3 + (1.0 - sensitivity) * 1.0
@@ -130,10 +152,15 @@ var onsets = [Double]()
 var lastOnsetTime = -999.0
 
 for i in 1..<(numFrames - 1) {
+    guard energy[i] > energy[i-1] && energy[i] > energy[i+1] else { continue }
     let t = Double(i * hopSize) / sampleRate
-    if energy[i] > energy[i-1] && energy[i] > energy[i+1] &&
-       energy[i] > localAvg[i] * Float(threshold) &&
-       (t - lastOnsetTime) >= minOnsetInterval {
+    guard (t - lastOnsetTime) >= minOnsetInterval else { continue }
+
+    let start = max(0, i - avgWindow)
+    let end = min(numFrames, i + avgWindow)
+    var sum: Float = 0
+    for j in start..<end { sum += energy[j] }
+    if energy[i] > (sum / Float(end - start)) * Float(threshold) {
         onsets.append(t)
         lastOnsetTime = t
     }
@@ -192,23 +219,32 @@ guard bars.count >= 2 else { fail("Audio too short for structure analysis") }
 
 // MARK: - Per-Bar Energy Contour
 
-// Compute RMS energy for each bar-length window
-var barEnergy = [Float](repeating: 0, count: bars.count)
-for bi in 0..<bars.count {
-    let barStart = Int(bars[bi] * sampleRate)
-    let barEnd: Int
-    if bi + 1 < bars.count {
-        barEnd = min(sampleCount, Int(bars[bi + 1] * sampleRate))
-    } else {
-        barEnd = sampleCount
+let barStarts = bars.map { Int($0 * sampleRate) }
+
+// Compute RMS energy for each bar-length window without changing the reduction order.
+let barEnergy = samples.withUnsafeBufferPointer { samples in
+    [Float](unsafeUninitializedCapacity: bars.count) { energy, initialized in
+        nonisolated(unsafe) let input = samples.baseAddress!
+        nonisolated(unsafe) let output = energy.baseAddress!
+        let barsPerJob = 16
+        let jobCount = (barStarts.count + barsPerJob - 1) / barsPerJob
+        DispatchQueue.concurrentPerform(iterations: jobCount) { job in
+            let start = job * barsPerJob
+            let end = min(barStarts.count, start + barsPerJob)
+            for bi in start..<end {
+                let barStart = barStarts[bi]
+                let barEnd = bi + 1 < barStarts.count ? min(sampleCount, barStarts[bi + 1]) : sampleCount
+                guard barEnd > barStart else {
+                    output[bi] = 0
+                    continue
+                }
+                var sum: Float = 0
+                for j in barStart..<barEnd { sum += input[j] * input[j] }
+                output[bi] = sqrtf(sum / Float(barEnd - barStart))
+            }
+        }
+        initialized = barStarts.count
     }
-    guard barEnd > barStart else { continue }
-    let count = barEnd - barStart
-    var sum: Float = 0
-    for j in barStart..<barEnd where j < sampleCount {
-        sum += samples[j] * samples[j]
-    }
-    barEnergy[bi] = sqrtf(sum / Float(count))
 }
 
 // Normalize bar energy to 0..1
@@ -236,35 +272,33 @@ guard let fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2)) else {
 var hannWindow = [Float](repeating: 0, count: fftSize)
 vDSP_hann_window(&hannWindow, vDSP_Length(fftSize), Int32(vDSP_HANN_NORM))
 
+let fftBins = fftSize / 2
+var windowed = [Float](repeating: 0, count: fftSize)
+var real = [Float](repeating: 0, count: fftBins)
+var imaginary = [Float](repeating: 0, count: fftBins)
+var magnitudes = [Float](repeating: 0, count: fftBins)
+
 func spectralCentroid(startSample: Int, endSample: Int) -> Float {
     // Take an FFT of the middle chunk of this range
     let midpoint = (startSample + endSample) / 2
     let fftStart = max(0, midpoint - fftSize / 2)
     guard fftStart + fftSize <= sampleCount else { return 0 }
 
-    // Window the samples
-    var windowed = [Float](repeating: 0, count: fftSize)
-    for i in 0..<fftSize {
-        windowed[i] = samples[fftStart + i] * hannWindow[i]
+    samples.withUnsafeBufferPointer { samples in
+        vDSP_vmul(samples.baseAddress! + fftStart, 1, hannWindow, 1, &windowed, 1, vDSP_Length(fftSize))
     }
-
-    // Pack into split complex
-    var realp = [Float](repeating: 0, count: fftSize / 2)
-    var imagp = [Float](repeating: 0, count: fftSize / 2)
-    windowed.withUnsafeBufferPointer { buf in
-        buf.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: fftSize / 2) { cPtr in
-            var split = DSPSplitComplex(realp: &realp, imagp: &imagp)
-            vDSP_ctoz(cPtr, 2, &split, 1, vDSP_Length(fftSize / 2))
+    real.withUnsafeMutableBufferPointer { real in
+        imaginary.withUnsafeMutableBufferPointer { imaginary in
+            var split = DSPSplitComplex(realp: real.baseAddress!, imagp: imaginary.baseAddress!)
+            windowed.withUnsafeBufferPointer { buf in
+                buf.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: fftBins) { cPtr in
+                    vDSP_ctoz(cPtr, 2, &split, 1, vDSP_Length(fftBins))
+                }
+            }
+            vDSP_fft_zrip(fftSetup, &split, 1, log2n, FFTDirection(kFFTDirection_Forward))
+            vDSP_zvmags(&split, 1, &magnitudes, 1, vDSP_Length(fftBins))
         }
     }
-
-    // Forward FFT
-    var split = DSPSplitComplex(realp: &realp, imagp: &imagp)
-    vDSP_fft_zrip(fftSetup, &split, 1, log2n, FFTDirection(kFFTDirection_Forward))
-
-    // Magnitude spectrum
-    var magnitudes = [Float](repeating: 0, count: fftSize / 2)
-    vDSP_zvmags(&split, 1, &magnitudes, 1, vDSP_Length(fftSize / 2))
 
     // Spectral centroid: weighted average of frequencies
     var weightedSum: Float = 0
@@ -278,16 +312,9 @@ func spectralCentroid(startSample: Int, endSample: Int) -> Float {
 }
 
 // Compute spectral centroid per bar
-var barCentroid = [Float](repeating: 0, count: bars.count)
-for bi in 0..<bars.count {
-    let barStart = Int(bars[bi] * sampleRate)
-    let barEnd: Int
-    if bi + 1 < bars.count {
-        barEnd = min(sampleCount, Int(bars[bi + 1] * sampleRate))
-    } else {
-        barEnd = sampleCount
-    }
-    barCentroid[bi] = spectralCentroid(startSample: barStart, endSample: barEnd)
+let barCentroid = barStarts.indices.map { bi in
+    let end = bi + 1 < barStarts.count ? min(sampleCount, barStarts[bi + 1]) : sampleCount
+    return spectralCentroid(startSample: barStarts[bi], endSample: end)
 }
 
 // Normalize centroid to 0..1

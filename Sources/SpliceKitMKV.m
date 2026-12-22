@@ -9,6 +9,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <dlfcn.h>
+#include <string.h>
 
 // Private MediaToolbox / VideoToolbox helpers used by FCP's pro-workflow path.
 extern void MTRegisterPluginFormatReaderBundleDirectory(CFURLRef directoryURL);
@@ -25,13 +26,17 @@ typedef int64_t (*MKVPCRegisterMediaExtensionFormatReadersFn)(void);
 // -----------------------------------------------------------------------
 
 static BOOL SpliceKitMKVIsMatroskaUTIString(NSString *identifier) {
-    if (identifier.length == 0) return NO;
-    return [identifier isEqualToString:@"com.splicekit.matroska-movie"] ||
-           [identifier isEqualToString:@"com.splicekit.webm-movie"] ||
-           [identifier isEqualToString:@"org.matroska.mkv"] ||
-           [identifier isEqualToString:@"org.webmproject.webm"] ||
-           [identifier isEqualToString:@"uk.tarun.vidcore.mkv"] ||
-           [identifier isEqualToString:@"uk.tarun.vidcore.webm"];
+    if (!identifier) return NO;
+    static NSSet<NSString *> *identifiers;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        identifiers = [NSSet setWithArray:@[
+            @"com.splicekit.matroska-movie", @"com.splicekit.webm-movie",
+            @"org.matroska.mkv", @"org.webmproject.webm",
+            @"uk.tarun.vidcore.mkv", @"uk.tarun.vidcore.webm"
+        ]];
+    });
+    return [identifiers containsObject:identifier];
 }
 
 // Matroska UTIs conform to these "gate" types so AVFoundation / FCP stop
@@ -50,7 +55,20 @@ static BOOL SpliceKitMKVShouldConformMatroskaTo(NSString *targetIdentifier) {
 }
 
 static BOOL SpliceKitMKVIsMatroskaExtension(NSString *ext) {
-    if (ext.length == 0) return NO;
+    NSUInteger length = ext.length;
+    if (length == 0) return NO;
+
+    char ascii[5];
+    if (length < sizeof(ascii) &&
+        CFStringGetCString((__bridge CFStringRef)ext, ascii, sizeof(ascii), kCFStringEncodingASCII)) {
+        for (NSUInteger i = 0; i < length; ++i) {
+            if (ascii[i] >= 'A' && ascii[i] <= 'Z') ascii[i] += 'a' - 'A';
+        }
+        if (length == 3) return memcmp(ascii, "mkv", 3) == 0 || memcmp(ascii, "mka", 3) == 0;
+        if (length == 4) return memcmp(ascii, "webm", 4) == 0 || memcmp(ascii, "mk3d", 4) == 0;
+        return NO;
+    }
+    // Keep Foundation's Unicode case folding outside the short ASCII path.
     return [ext caseInsensitiveCompare:@"mkv"] == NSOrderedSame
         || [ext caseInsensitiveCompare:@"webm"] == NSOrderedSame
         || [ext caseInsensitiveCompare:@"mka"] == NSOrderedSame
@@ -79,21 +97,13 @@ static BOOL SpliceKitMKVMIMEOverrideEnabled(void) {
 static IMP sSpliceKitMKVOriginalUTTypeConformsToIMP = NULL;
 
 static BOOL SpliceKitMKVUTTypeConformsToOverride(id self, SEL _cmd, id target) {
-    NSString *selfID = nil;
-    NSString *targetID = nil;
     @try {
-        if ([self respondsToSelector:@selector(identifier)]) {
-            selfID = ((NSString *(*)(id, SEL))objc_msgSend)(self, @selector(identifier));
+        if ([self respondsToSelector:@selector(identifier)] && SpliceKitMKVIsMatroskaUTIString([self identifier]) &&
+            [target respondsToSelector:@selector(identifier)] && SpliceKitMKVShouldConformMatroskaTo([target identifier])) {
+            return YES;
         }
-        if ([target respondsToSelector:@selector(identifier)]) {
-            targetID = ((NSString *(*)(id, SEL))objc_msgSend)(target, @selector(identifier));
-        }
-    } @catch (NSException *e) {
-        // fall through
-    }
-
-    if (SpliceKitMKVIsMatroskaUTIString(selfID) && SpliceKitMKVShouldConformMatroskaTo(targetID)) {
-        return YES;
+    } @catch (NSException *) {
+        // Fall through to UTType's implementation.
     }
 
     if (sSpliceKitMKVOriginalUTTypeConformsToIMP) {

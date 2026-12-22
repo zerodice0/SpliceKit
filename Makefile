@@ -5,7 +5,7 @@ FRAMEWORKS = -framework Foundation -framework AppKit -framework AVFoundation -fr
 MODULE_CACHE_DIR = $(BUILD_DIR)/ModuleCache
 OBJC_FLAGS = -fobjc-arc -fmodules -fmodules-cache-path=$(abspath $(MODULE_CACHE_DIR))
 OBJCXX_FLAGS = $(OBJC_FLAGS) -std=c++17
-DEBUG_FLAGS = -g
+DEBUG_FLAGS = -g -O2
 LINKER_FLAGS = -undefined dynamic_lookup -dynamiclib
 CPP_LIBS = -lc++
 INSTALL_NAME = -install_name @rpath/SpliceKit.framework/Versions/A/SpliceKit

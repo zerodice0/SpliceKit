@@ -6,6 +6,27 @@ notarization ticket, and Sparkle signature live on the
 Sparkle users are notified automatically; manual download is available from the
 same page or via `appcast.xml`.
 
+## [Unreleased]
+
+### Changed
+- **Deleting transcript words or silences is now a single fast edit.** Removing 50
+  silences takes about half a second instead of eight, and one Undo restores all
+  of them.
+- **Scene detection is faster**, most of all for ProRes and other all-intra media.
+  Detected cuts are unchanged.
+- The mixer uses about half the CPU while it is open, command palette search is
+  faster, and long transcripts refresh and highlight faster.
+- MKV and WebM files open faster, and beat and song structure analysis of long
+  audio is faster.
+- SpliceKit and its bundled codec plugins are now built with compiler optimizations.
+
+### Fixed
+- Deleting several silences no longer removes the wrong parts of the timeline.
+  Every silence except the last one was cut at an earlier position than its own.
+- Word times and order stay correct after moving words in the transcript.
+- Deleting every transcript word also clears the old silences, so Delete Silences
+  can no longer cut unrelated video.
+
 ## [3.3.9] — 2026-08-29
 
 ### Added
