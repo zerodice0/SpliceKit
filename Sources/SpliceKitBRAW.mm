@@ -5640,9 +5640,28 @@ SPLICEKIT_BRAW_EXTERN_C BOOL SpliceKitBRAW_DecodeFrameIntoPixelBufferEye(
     return NO;
 }
 
+// The path registry is filled only by the AV hook in the SDK build, so without
+// the SDK every lookup is a miss.
+SPLICEKIT_BRAW_EXTERN_C NSString *SpliceKitBRAWLookupPathForFormatDescription(CMFormatDescriptionRef fd) {
+    (void)fd;
+    return nil;
+}
+
 SPLICEKIT_BRAW_EXTERN_C int SpliceKitBRAWLookupEyeForFormatDescription(CMFormatDescriptionRef fd) {
     (void)fd;
     return -1;
+}
+
+SPLICEKIT_BRAW_EXTERN_C BOOL SpliceKitBRAW_GetScaledDimensions(
+    CFStringRef pathRef,
+    uint32_t scaleHint,
+    uint32_t *outWidth,
+    uint32_t *outHeight)
+{
+    (void)pathRef; (void)scaleHint;
+    if (outWidth) *outWidth = 0;
+    if (outHeight) *outHeight = 0;
+    return NO;
 }
 
 SPLICEKIT_BRAW_EXTERN_C BOOL SpliceKitBRAW_GetAudioMetadata(

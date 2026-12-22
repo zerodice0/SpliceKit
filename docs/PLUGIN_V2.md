@@ -190,22 +190,20 @@ AVFoundation probe는 공통 helper를 사용하며 bootstrap은 기존 UTI/AV h
 conditional variant 정의 뒤에 있습니다. Raw SDK 전용 구현과 기존 SDK-absent
 variant를 새 stub으로 바꾸거나 decoder/default/bundle/phase/hook 조건을 바꾸지 않습니다.
 
-이 source의 arm64·x86_64 `make all`은 각각 종료 코드 0이며, 기존에 빠졌던
-`SpliceKit_bootstrapBRAWAtLaunchPhase`와 `SpliceKit_handleBRAWAVProbe`의 C export를
-모두 생성합니다. 그러나 두 실제 image에 다음 네 own symbol이 unresolved로 남습니다.
+이 commit의 image에는 SpliceKit 자체 symbol 네 개가 unresolved로 남아 있었습니다.
+C++ 이름 두 개(`SpliceKit_log`, `SpliceKit_executeOnMainThread`)는 immersive preview의
+import를 C linkage로 묶어 해결했습니다. BRAW 이름 두 개
+(`SpliceKitBRAWLookupPathForFormatDescription`, `SpliceKitBRAW_GetScaledDimensions`)는
+Raw SDK가 없는 variant에만 빠져 있던 정의를 추가해 해결했습니다. 그 variant에는 경로
+registry를 채우는 AV hook이 없으므로 lookup은 항상 nil이고, 크기 조회는 0과 NO를
+반환합니다. BRAW decode는 Raw SDK header가 있는 환경에서 빌드해야 동작합니다.
 
-```text
-_SpliceKitBRAWLookupPathForFormatDescription
-_SpliceKitBRAW_GetScaledDimensions
-__Z13SpliceKit_logP8NSStringz
-__Z29SpliceKit_executeOnMainThreadU13block_pointerFvvE
-```
+Makefile guard는 `SpliceKitBRAW*`와 C++ mangled 이름도 검사합니다. 따라서 `make all`이
+성공하면 SpliceKit 자체 symbol은 모두 해결된 상태입니다.
 
-기존 Makefile guard의 `^_SpliceKit_`는 이 이름들을 잡지 못하므로 make 종료 코드만으로
-own-symbol 완전성을 주장하지 않습니다. C `SpliceKit_log`와
-`SpliceKit_executeOnMainThread` export는 있지만 위 C++ binding을 충족하지 않습니다.
-따라서 이 결과는 수용 가능한 full SDK 후보가 아니며 universal image를 만들지 않았습니다.
-guard 우회·추가 source 정정·runtime/dlopen·설치·제품 교차 smoke도 수행하지 않았습니다.
+2026-12-22에 이 상태의 universal image를 격리한 FCP 12.4 사본(arm64)에 넣어
+검증했습니다. pinned v2 설치·중복/실패 응답·보호·연결별 event·unsubscribe·연결 종료와
+일반 편집 RPC를 확인했습니다. 실제 BRAW decode와 x86_64 실행은 검증하지 않았습니다.
 
 준비된 공식 Sentry 9.10.0 macOS framework의 실제 binary는 universal static archive입니다.
 SDK에 정적으로 링크되므로 별도 `Sentry.framework` load command를 기대하지 않습니다.

@@ -26,7 +26,11 @@ same page or via `appcast.xml`.
 - Document the existing three-key `events.unsubscribe` ACK and strict same-connection
   identity matching without changing SDK runtime wire format or execution budgets.
 - Bind immersive preview's shared declarations to the existing C providers in
-  Objective-C++; full SDK acceptance remains blocked by two BRAW symbols.
+  Objective-C++.
+- Builds without the Blackmagic RAW SDK headers now link completely. They report
+  BRAW as unavailable; decoding BRAW still requires building with the SDK.
+- `make` now also fails on unresolved `SpliceKitBRAW*` and C++-mangled SpliceKit
+  symbols instead of producing a dylib that can crash when they are called.
 
 ## [3.3.9] — 2026-08-29
 
