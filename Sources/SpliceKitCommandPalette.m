@@ -21,6 +21,9 @@
 #import <Speech/Speech.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <poll.h>
 #import <sys/socket.h>
 #import <netinet/in.h>
 #import <arpa/inet.h>
@@ -31,15 +34,16 @@ extern NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params);
 extern NSDictionary *SpliceKit_handlePlayback(NSDictionary *params);
 extern NSDictionary *SpliceKit_handleRequest(NSDictionary *request);
 
-#pragma mark - SpliceKitCommand
-
-@implementation SpliceKitCommand
-- (NSString *)description {
-    return [NSString stringWithFormat:@"<%@ %@/%@>", self.name, self.type, self.action];
-}
-@end
-
 #pragma mark - Fuzzy Search
+
+static NSData *FCPFuzzyText(NSString *text) {
+    NSString *lower = text.lowercaseString;
+    NSMutableData *data = [NSMutableData dataWithLength:lower.length * sizeof(unichar)];
+    if (data.length != 0) {
+        [lower getCharacters:data.mutableBytes range:NSMakeRange(0, lower.length)];
+    }
+    return data;
+}
 //
 // Simple fuzzy matcher — walks through the query and target strings in lockstep,
 // looking for a subsequence match (every character in the query appears in the
@@ -51,27 +55,30 @@ extern NSDictionary *SpliceKit_handleRequest(NSDictionary *request);
 // Returns 0 if not all query characters were found.
 //
 
-static CGFloat FCPFuzzyScore(NSString *query, NSString *target) {
-    if (query.length == 0) return 1.0;
-    NSString *q = [query lowercaseString];
-    NSString *t = [target lowercaseString];
+static CGFloat FCPFuzzyScore(NSData *query, NSData *target) {
+    NSUInteger qLength = query.length / sizeof(unichar);
+    if (qLength == 0) return 1.0;
+    NSUInteger tLength = target.length / sizeof(unichar);
+    if (qLength > tLength) return 0;
+    const unichar *q = query.bytes;
+    const unichar *t = target.bytes;
 
     NSUInteger qi = 0, ti = 0;
     CGFloat score = 0;
     CGFloat consecutiveBonus = 0;
     BOOL lastMatched = NO;
 
-    while (qi < q.length && ti < t.length) {
-        unichar qc = [q characterAtIndex:qi];
-        unichar tc = [t characterAtIndex:ti];
+    while (qi < qLength && ti < tLength) {
+        unichar qc = q[qi];
+        unichar tc = t[ti];
         if (qc == tc) {
             score += 1.0;
             if (lastMatched) {
                 consecutiveBonus += 0.5;
             }
             // Word-boundary matches are worth more — "cb" matching "Color Board" should score high
-            if (ti == 0 || [t characterAtIndex:ti - 1] == ' ' ||
-                ([t characterAtIndex:ti - 1] >= 'a' && tc >= 'A' && tc <= 'Z')) {
+            if (ti == 0 || t[ti - 1] == ' ' ||
+                (t[ti - 1] >= 'a' && tc >= 'A' && tc <= 'Z')) {
                 score += 0.3;
             }
             lastMatched = YES;
@@ -82,13 +89,74 @@ static CGFloat FCPFuzzyScore(NSString *query, NSString *target) {
         ti++;
     }
 
-    if (qi < q.length) return 0;
+    if (qi < qLength) return 0;
 
     score += consecutiveBonus;
-    CGFloat normalized = score / (CGFloat)q.length;
-    CGFloat lengthPenalty = 1.0 - ((CGFloat)(t.length - q.length) / (CGFloat)(t.length + 10));
+    CGFloat normalized = score / (CGFloat)qLength;
+    CGFloat lengthPenalty = 1.0 - ((CGFloat)(tLength - qLength) / (CGFloat)(tLength + 10));
     return normalized * lengthPenalty;
 }
+
+#pragma mark - SpliceKitCommand
+
+@interface SpliceKitCommand ()
+@property (atomic, strong) NSArray<NSData *> *cachedFuzzyTargets;
+@end
+
+@implementation SpliceKitCommand
+
+- (void)setName:(NSString *)name {
+    _name = name;
+    self.cachedFuzzyTargets = nil;
+}
+
+- (void)setCategoryName:(NSString *)categoryName {
+    _categoryName = categoryName;
+    self.cachedFuzzyTargets = nil;
+}
+
+- (void)setDetail:(NSString *)detail {
+    _detail = detail;
+    self.cachedFuzzyTargets = nil;
+}
+
+- (void)setKeywords:(NSArray<NSString *> *)keywords {
+    _keywords = keywords;
+    self.cachedFuzzyTargets = nil;
+}
+
+- (CGFloat)fuzzyScoreForQuery:(NSData *)query cleaned:(NSData *)cleaned {
+    NSArray<NSData *> *targets = self.cachedFuzzyTargets;
+    if (!targets) {
+        NSMutableArray<NSData *> *prepared = [NSMutableArray arrayWithCapacity:3 + self.keywords.count];
+        [prepared addObject:FCPFuzzyText(self.name)];
+        [prepared addObject:FCPFuzzyText(self.categoryName)];
+        [prepared addObject:FCPFuzzyText(self.detail)];
+        for (NSString *keyword in self.keywords) {
+            [prepared addObject:FCPFuzzyText(keyword)];
+        }
+        self.cachedFuzzyTargets = targets = prepared;
+    }
+
+    NSData *name = targets[0];
+    CGFloat nameScore = FCPFuzzyScore(query, name);
+    if (cleaned) nameScore = MAX(nameScore, FCPFuzzyScore(cleaned, name));
+    CGFloat keywordScore = 0;
+    for (NSUInteger i = 3; i < targets.count; i++) {
+        NSData *keyword = targets[i];
+        CGFloat score = FCPFuzzyScore(query, keyword);
+        if (cleaned) score = MAX(score, FCPFuzzyScore(cleaned, keyword));
+        if (score > keywordScore) keywordScore = score;
+    }
+    CGFloat categoryScore = FCPFuzzyScore(query, targets[1]) * 0.5;
+    CGFloat detailScore = FCPFuzzyScore(query, targets[2]) * 0.3;
+    return MAX(MAX(nameScore, keywordScore), MAX(categoryScore, detailScore));
+}
+
+- (NSString *)description {
+    return [NSString stringWithFormat:@"<%@ %@/%@>", self.name, self.type, self.action];
+}
+@end
 
 static NSColor *FCPPaletteColor(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
@@ -2530,9 +2598,7 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
 
 #pragma mark - Search / Filter
 //
-// Fuzzy-scores every command against the query, scoring name, keywords, and
-// detail text. Commands below a threshold (0.3) are dropped. Name matches are
-// weighted 1.0, keyword matches 0.8, detail matches 0.5.
+// Score name and keywords directly, category at 0.5 and detail at 0.3.
 //
 
 // Strip common stop words so natural-language queries like "add the default
@@ -2562,26 +2628,12 @@ static NSString *FCPStripStopWords(NSString *query) {
 
     // Try both raw query and stop-word-stripped version
     NSString *cleaned = FCPStripStopWords(query);
-    BOOL hasCleaned = ![cleaned isEqualToString:query];
+    NSData *queryText = FCPFuzzyText(query);
+    NSData *cleanedText = [cleaned isEqualToString:query] ? nil : FCPFuzzyText(cleaned);
 
     NSMutableArray<SpliceKitCommand *> *results = [NSMutableArray array];
     for (SpliceKitCommand *cmd in self.allCommands) {
-        // Score against name
-        CGFloat nameScore = FCPFuzzyScore(query, cmd.name);
-        if (hasCleaned) nameScore = MAX(nameScore, FCPFuzzyScore(cleaned, cmd.name));
-        // Score against keywords
-        CGFloat keywordScore = 0;
-        for (NSString *kw in cmd.keywords) {
-            CGFloat s = FCPFuzzyScore(query, kw);
-            if (hasCleaned) s = MAX(s, FCPFuzzyScore(cleaned, kw));
-            if (s > keywordScore) keywordScore = s;
-        }
-        // Score against category
-        CGFloat catScore = FCPFuzzyScore(query, cmd.categoryName) * 0.5;
-        // Score against detail
-        CGFloat detailScore = FCPFuzzyScore(query, cmd.detail) * 0.3;
-
-        CGFloat best = MAX(MAX(nameScore, keywordScore), MAX(catScore, detailScore));
+        CGFloat best = [cmd fuzzyScoreForQuery:queryText cleaned:cleanedText];
         if (best > 0.2) {
             cmd.score = best;
             [results addObject:cmd];
@@ -4210,18 +4262,11 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
 - (NSArray<SpliceKitCommand *> *)searchCommandsInArray:(NSArray<SpliceKitCommand *> *)commands query:(NSString *)query {
     if (query.length == 0) return commands;
 
+    NSData *queryText = FCPFuzzyText(query);
     NSMutableArray<SpliceKitCommand *> *results = [NSMutableArray array];
     for (SpliceKitCommand *cmd in commands) {
         if (cmd.isSeparatorRow) continue;
-        CGFloat nameScore = FCPFuzzyScore(query, cmd.name);
-        CGFloat keywordScore = 0;
-        for (NSString *kw in cmd.keywords) {
-            CGFloat s = FCPFuzzyScore(query, kw);
-            if (s > keywordScore) keywordScore = s;
-        }
-        CGFloat catScore = FCPFuzzyScore(query, cmd.categoryName) * 0.5;
-        CGFloat detailScore = FCPFuzzyScore(query, cmd.detail) * 0.3;
-        CGFloat best = MAX(MAX(nameScore, keywordScore), MAX(catScore, detailScore));
+        CGFloat best = [cmd fuzzyScoreForQuery:queryText cleaned:nil];
         if (best > 0.2) {
             cmd.score = best;
             cmd.isFavoritedItem = [self isFavorite:cmd];
@@ -6199,6 +6244,10 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
 - (BOOL)isPortInUse:(int)port {
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) return NO;
+    if (fcntl(sock, F_SETFL, O_NONBLOCK) < 0) {
+        close(sock);
+        return NO;
+    }
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -6207,8 +6256,20 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
     int result = connect(sock, (struct sockaddr *)&addr, sizeof(addr));
+    BOOL inUse = (result == 0);
+    if (result < 0 && errno == EINPROGRESS) {
+        // An unresponsive listener must not block the port-release deadline.
+        struct pollfd pending = { .fd = sock, .events = POLLOUT };
+        if (poll(&pending, 1, 25) > 0) {
+            int socketError = 0;
+            socklen_t size = sizeof(socketError);
+            inUse = getsockopt(sock, SOL_SOCKET, SO_ERROR, &socketError, &size) == 0 && socketError == 0;
+        } else {
+            inUse = YES;
+        }
+    }
     close(sock);
-    return result == 0;
+    return inUse;
 }
 
 // Kill any existing mlx_lm.server process that we didn't start
@@ -6222,8 +6283,16 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
         [task launch];
         [task waitUntilExit];
     } @catch (NSException *e) {}
-    // Give it a moment to release the port
-    [NSThread sleepForTimeInterval:1.0];
+}
+
+- (BOOL)waitForMLXPortRelease {
+    CFTimeInterval deadline = CACurrentMediaTime() + 1.0;
+    while ([self isPortInUse:8080]) {
+        CFTimeInterval remaining = deadline - CACurrentMediaTime();
+        if (remaining <= 0) return NO;
+        [NSThread sleepForTimeInterval:MIN(0.025, remaining)];
+    }
+    return YES;
 }
 
 // Tail the last N bytes of a log file for user-facing error messages
@@ -6312,7 +6381,7 @@ static NSString *SpliceKit_tailLogFile(NSString *path, NSUInteger maxBytes) {
         [self killOrphanedMLXServer];
 
         // Check again — if still occupied by a non-mlx process, fail clearly
-        if ([self isPortInUse:8080] && ![self isMLXServerAvailable]) {
+        if (![self waitForMLXPortRelease] && ![self isMLXServerAvailable]) {
             return @"Port 8080 is in use by another process. Stop it or set a custom port.";
         }
         // If it's now responding, great — we're done

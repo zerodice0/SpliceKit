@@ -1,5 +1,6 @@
 #include "MKVCommon.h"
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstring>
 #include <memory>
@@ -205,6 +206,41 @@ CMAudioFormatDescriptionRef CreateAudioFormatDescription(CFAllocatorRef allocato
 
 // ---- File scan -----------------------------------------------------------
 
+namespace {
+
+// libwebm reads EBML headers a few bytes at a time, often at adjacent offsets.
+class BufferedMkvReader final : public mkvparser::MkvReader {
+    long long fileLength = 0;
+    long long bufferOffset = 0;
+    long bufferedBytes = 0;
+    unsigned char buffer[8192];
+
+public:
+    int Open(const char *path) {
+        int status = MkvReader::Open(path);
+        return status != 0 ? status : Length(&fileLength, nullptr);
+    }
+
+    int Read(long long offset, long length, unsigned char *out) override {
+        if (offset < 0 || offset >= fileLength || length <= 0 ||
+            length > static_cast<long>(sizeof(buffer)) || length > fileLength - offset) {
+            return MkvReader::Read(offset, length, out);
+        }
+        if (offset < bufferOffset || offset - bufferOffset > bufferedBytes - length) {
+            long bytes = static_cast<long>(std::min<long long>(sizeof(buffer), fileLength - offset));
+            bufferedBytes = 0;
+            int status = MkvReader::Read(offset, bytes, buffer);
+            if (status != 0) return MkvReader::Read(offset, length, out);
+            bufferOffset = offset;
+            bufferedBytes = bytes;
+        }
+        memcpy(out, buffer + (offset - bufferOffset), length);
+        return 0;
+    }
+};
+
+} // namespace
+
 OSStatus ScanFile(CFStringRef filePathRef, FileData &outData, std::string &errorOut)
 {
     if (!filePathRef) { errorOut = "null path"; return kMTPluginFormatReaderError_ParsingFailure; }
@@ -214,7 +250,7 @@ OSStatus ScanFile(CFStringRef filePathRef, FileData &outData, std::string &error
 
     outData.path = pathCStr;
 
-    mkvparser::MkvReader reader;
+    BufferedMkvReader reader;
     if (reader.Open(pathCStr) < 0) {
         errorOut = std::string("MkvReader.Open failed on ") + pathCStr;
         return kMTPluginFormatReaderError_ParsingFailure;
@@ -390,9 +426,12 @@ OSStatus ScanFile(CFStringRef filePathRef, FileData &outData, std::string &error
             }
         }
         if (track.blocks.empty()) continue;
-        for (size_t i = 0; i + 1 < track.blocks.size(); ++i) {
-            int64_t d = track.blocks[i + 1].presentationTimeNs - track.blocks[i].presentationTimeNs;
-            track.blocks[i].durationNs = d > 0 ? d : (int64_t)defaultNs;
+        for (size_t i = 1; i < track.blocks.size(); ++i) {
+            auto &previous = track.blocks[i - 1];
+            const auto &current = track.blocks[i];
+            int64_t d = current.presentationTimeNs - previous.presentationTimeNs;
+            previous.durationNs = d > 0 ? d : (int64_t)defaultNs;
+            if (previous.keyframe && !current.keyframe) track.dependentRunStarts.push_back(i);
         }
         // Last block: use default, or fall back to previous block's duration.
         int64_t lastDur = (int64_t)defaultNs;

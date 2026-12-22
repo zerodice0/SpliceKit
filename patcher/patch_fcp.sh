@@ -324,7 +324,7 @@ info "Compiling ${#SOURCES[@]} source files..."
 clang -arch arm64 -arch x86_64 \
     -mmacosx-version-min=14.0 \
     -framework Foundation -framework AppKit -framework AVFoundation -framework Speech -framework CoreServices \
-    -fobjc-arc -fmodules -Wno-deprecated-declarations \
+    -O2 -fobjc-arc -fmodules -Wno-deprecated-declarations \
     -undefined dynamic_lookup -dynamiclib \
     -install_name @rpath/SpliceKit.framework/Versions/A/SpliceKit \
     -I "$REPO_DIR/Sources" \

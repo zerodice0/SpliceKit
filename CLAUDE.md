@@ -330,7 +330,7 @@ Panel features:
 - **Batch operations**: Delete all search results or delete all silences
 - Result count with prev/next navigation (Cmd+F to focus search)
 
-Deleting words performs: blade at start -> blade at end -> select segment -> delete
+Deleting words or silences performs: one ripple delete of all their ranges, undone by a single undo
 Moving words performs: blade + cut at source -> move playhead -> paste at destination
 
 ## Transitions

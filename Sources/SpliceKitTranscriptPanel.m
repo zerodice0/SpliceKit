@@ -77,6 +77,13 @@ static NSString *SpliceKitTranscript_timecodeFromSeconds(double seconds, double 
     return [NSString stringWithFormat:@"%02d:%02d:%02d:%02d", hours, mins, secs, frames];
 }
 
+static void SpliceKitTranscript_appendText(NSMutableAttributedString *target, NSString *text, NSDictionary *attrs) {
+    NSRange range = NSMakeRange(target.length, text.length);
+    if (range.length == 0) return;
+    [target.mutableString appendString:text];
+    [target setAttributes:attrs range:range];
+}
+
 #pragma mark - SpliceKitTranscriptWord
 
 @implementation SpliceKitTranscriptWord
@@ -422,9 +429,43 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     return (t.timescale > 0) ? (double)t.value / t.timescale : 0;
 }
 
+static NSUInteger SpliceKitTranscript_wordIndexAtTime(NSArray<SpliceKitTranscriptWord *> *words,
+                                                       double time, BOOL searchable) {
+    if (searchable) {
+        // Find the first word whose end is after time, including overlapping words.
+        NSUInteger lo = 0, hi = words.count;
+        while (lo < hi) {
+            NSUInteger mid = lo + (hi - lo) / 2;
+            if (words[mid].endTime <= time) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < words.count && words[lo].startTime <= time && time < words[lo].endTime) return lo;
+    } else {
+        // Nested timings can have out-of-order ends even with sorted starts.
+        for (NSUInteger i = 0; i < words.count; i++) {
+            SpliceKitTranscriptWord *word = words[i];
+            if (word.startTime <= time && time < word.endTime) return i;
+        }
+    }
+    return NSNotFound;
+}
+
+static NSUInteger SpliceKitTranscript_lowerBoundChar(NSArray<SpliceKitTranscriptWord *> *words,
+                                                     NSUInteger index, BOOL insertion) {
+    NSUInteger lo = 0, hi = words.count;
+    while (lo < hi) {
+        NSUInteger mid = lo + (hi - lo) / 2;
+        NSRange range = words[mid].textRange;
+        if (NSMaxRange(range) <= index && (!insertion || range.location < index)) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
 @interface SpliceKitTranscriptPanel () <NSTextViewDelegate, NSWindowDelegate, NSSearchFieldDelegate>
 @property (nonatomic, strong) NSPanel *panel;
 @property (nonatomic, strong) SpliceKitTranscriptTextView *textView;
+@property (nonatomic, strong) NSTextStorage *transcriptStorage;
 @property (nonatomic, strong) NSScrollView *scrollView;
 @property (nonatomic, strong) NSTextField *statusLabel;
 @property (nonatomic, strong) NSProgressIndicator *spinner;
@@ -464,6 +505,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
 // Playhead tracking — stores the last highlighted word range to avoid clearing the whole document
 @property (nonatomic) NSRange lastPlayheadHighlightRange;
+@property (nonatomic) BOOL wordTimesSearchable;
 
 // Options menu
 @property (nonatomic, strong) NSPopUpButton *enginePopup;
@@ -1217,7 +1259,6 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     } else {
         self.currentFilter = @"all";
     }
-    [self rebuildTextView];
     [self performSearchHighlighting];
 }
 
@@ -1230,37 +1271,28 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         return;
     }
 
-    // Delete selected search result words
-    // Collect word indices from search results (reverse order for safe deletion)
-    NSMutableArray<NSNumber *> *wordIndicesToDelete = [NSMutableArray array];
+    NSMutableArray<NSValue *> *wordRuns = [NSMutableArray array];
     @synchronized (self.mutableWords) {
-        for (NSValue *rangeVal in self.searchResultRanges) {
-            NSRange range = rangeVal.rangeValue;
-            for (SpliceKitTranscriptWord *word in self.mutableWords) {
-                NSRange intersection = NSIntersectionRange(range, word.textRange);
-                if (intersection.length > 0) {
-                    [wordIndicesToDelete addObject:@(word.wordIndex)];
-                }
+        NSMutableIndexSet *indices = [NSMutableIndexSet indexSet];
+        for (NSValue *value in self.searchResultRanges) {
+            NSRange match = value.rangeValue;
+            NSUInteger i = SpliceKitTranscript_lowerBoundChar(self.mutableWords, match.location, NO);
+            for (; i < self.mutableWords.count; i++) {
+                NSRange range = self.mutableWords[i].textRange;
+                if (range.location >= NSMaxRange(match)) break;
+                if (range.length) [indices addIndex:i];
             }
         }
+        [indices enumerateRangesUsingBlock:^(NSRange range, BOOL *stop) {
+            [wordRuns addObject:[NSValue valueWithRange:range]];
+        }];
     }
+    if (wordRuns.count == 0) return;
 
-    if (wordIndicesToDelete.count == 0) return;
-
-    // Sort descending so we delete from end first
-    [wordIndicesToDelete sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
-        return [b compare:a];
-    }];
-
-    [self updateStatusUI:@"Deleting search results..."];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        for (NSNumber *idx in wordIndicesToDelete) {
-            [self deleteWordsFromIndex:idx.unsignedIntegerValue count:1];
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self updateStatusUI:@"Deleted search results"];
-        });
-    });
+    NSDictionary *result = [self deleteWordRuns:wordRuns];
+    if (result[@"error"] || result[@"lastError"]) {
+        [self updateStatusUI:result[@"error"] ?: result[@"lastError"]];
+    }
 }
 
 - (void)deleteSilencesClicked:(id)sender {
@@ -1269,20 +1301,20 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
 - (void)prevResultClicked:(id)sender {
     if (self.searchResultRanges.count == 0) return;
-    self.currentSearchIndex--;
+    NSInteger previous = self.currentSearchIndex--;
     if (self.currentSearchIndex < 0) {
         self.currentSearchIndex = (NSInteger)self.searchResultRanges.count - 1;
     }
-    [self scrollToCurrentSearchResult];
+    [self scrollToCurrentSearchResultFromIndex:previous];
 }
 
 - (void)nextResultClicked:(id)sender {
     if (self.searchResultRanges.count == 0) return;
-    self.currentSearchIndex++;
+    NSInteger previous = self.currentSearchIndex++;
     if (self.currentSearchIndex >= (NSInteger)self.searchResultRanges.count) {
         self.currentSearchIndex = 0;
     }
-    [self scrollToCurrentSearchResult];
+    [self scrollToCurrentSearchResultFromIndex:previous];
 }
 
 #pragma mark - Search
@@ -1300,19 +1332,18 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 }
 
 - (void)performSearchHighlighting {
+    NSTextStorage *storage = self.textView.textStorage;
+    NSLayoutManager *layout = self.textView.layoutManager;
+    NSUInteger length = storage.length;
+    if (self.searchResultRanges.count && length) {
+        [layout removeTemporaryAttribute:NSBackgroundColorAttributeName forCharacterRange:NSMakeRange(0, length)];
+    }
     [self.searchResultRanges removeAllObjects];
     self.currentSearchIndex = -1;
-
-    NSTextStorage *storage = self.textView.textStorage;
-    NSRange fullRange = NSMakeRange(0, storage.length);
-    if (fullRange.length == 0) {
+    if (length == 0) {
         [self updateSearchResultsUI];
         return;
     }
-
-    // Clear previous search highlighting
-    self.suppressTextViewCallbacks = YES;
-    [storage removeAttribute:NSBackgroundColorAttributeName range:fullRange];
 
     NSString *query = self.currentSearchQuery;
     BOOL filterPauses = [self.currentFilter isEqualToString:@"pauses"];
@@ -1321,22 +1352,16 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     if (filterPauses) {
         // Highlight all silence markers
         for (SpliceKitTranscriptSilence *silence in self.mutableSilences) {
-            if (silence.textRange.location + silence.textRange.length <= storage.length) {
+            if (silence.textRange.length && NSMaxRange(silence.textRange) <= length) {
                 [self.searchResultRanges addObject:[NSValue valueWithRange:silence.textRange]];
-                [storage addAttribute:NSBackgroundColorAttributeName
-                                value:[NSColor colorWithCalibratedRed:0.9 green:0.7 blue:0.2 alpha:0.5]
-                                range:silence.textRange];
             }
         }
     } else if (filterLowConf) {
         // Highlight low confidence words
         @synchronized (self.mutableWords) {
             for (SpliceKitTranscriptWord *word in self.mutableWords) {
-                if (word.confidence < 0.5 && word.textRange.location + word.textRange.length <= storage.length) {
+                if (word.confidence < 0.5 && word.textRange.length && NSMaxRange(word.textRange) <= length) {
                     [self.searchResultRanges addObject:[NSValue valueWithRange:word.textRange]];
-                    [storage addAttribute:NSBackgroundColorAttributeName
-                                    value:[NSColor colorWithCalibratedRed:0.9 green:0.5 blue:0.2 alpha:0.4]
-                                    range:word.textRange];
                 }
             }
         }
@@ -1351,56 +1376,52 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             if (foundRange.location == NSNotFound) break;
 
             [self.searchResultRanges addObject:[NSValue valueWithRange:foundRange]];
-            [storage addAttribute:NSBackgroundColorAttributeName
-                            value:[NSColor colorWithCalibratedRed:0.9 green:0.7 blue:0.2 alpha:0.4]
-                            range:foundRange];
-
             searchRange.location = NSMaxRange(foundRange);
             searchRange.length = text.length - searchRange.location;
         }
     }
 
-    self.suppressTextViewCallbacks = NO;
-
-    if (self.searchResultRanges.count > 0) {
-        self.currentSearchIndex = 0;
-        [self scrollToCurrentSearchResult];
+    if (self.searchResultRanges.count == 0) {
+        [self updateSearchResultsUI];
+        return;
     }
 
-    [self updateSearchResultsUI];
+    NSRange playhead = self.lastPlayheadHighlightRange;
+    if (playhead.location != NSNotFound && NSMaxRange(playhead) <= length) {
+        self.suppressTextViewCallbacks = YES;
+        [storage removeAttribute:NSBackgroundColorAttributeName range:playhead];
+        self.suppressTextViewCallbacks = NO;
+        self.lastPlayheadHighlightRange = NSMakeRange(NSNotFound, 0);
+    }
+
+    NSColor *color = [NSColor colorWithCalibratedRed:0.9 green:0.7 blue:0.2 alpha:0.4];
+    for (NSUInteger i = 1; i < self.searchResultRanges.count; i++) {
+        [layout addTemporaryAttribute:NSBackgroundColorAttributeName value:color
+                     forCharacterRange:self.searchResultRanges[i].rangeValue];
+    }
+    self.currentSearchIndex = 0;
+    [self scrollToCurrentSearchResultFromIndex:-1];
 }
 
-- (void)scrollToCurrentSearchResult {
+- (void)scrollToCurrentSearchResultFromIndex:(NSInteger)previous {
     if (self.currentSearchIndex < 0 || self.currentSearchIndex >= (NSInteger)self.searchResultRanges.count) return;
-
+    NSUInteger length = self.textView.textStorage.length;
     NSRange range = self.searchResultRanges[self.currentSearchIndex].rangeValue;
-
-    // Highlight current result more prominently
-    NSTextStorage *storage = self.textView.textStorage;
-    self.suppressTextViewCallbacks = YES;
-
-    // Reset all to standard highlight color
-    for (NSValue *rv in self.searchResultRanges) {
-        NSRange r = rv.rangeValue;
-        if (r.location + r.length <= storage.length) {
-            [storage addAttribute:NSBackgroundColorAttributeName
-                            value:[NSColor colorWithCalibratedRed:0.9 green:0.7 blue:0.2 alpha:0.4]
-                            range:r];
+    NSLayoutManager *layout = self.textView.layoutManager;
+    if (previous >= 0 && previous != self.currentSearchIndex) {
+        NSRange previousRange = self.searchResultRanges[previous].rangeValue;
+        if (NSMaxRange(previousRange) <= length) {
+            [layout addTemporaryAttribute:NSBackgroundColorAttributeName
+                                    value:[NSColor colorWithCalibratedRed:0.9 green:0.7 blue:0.2 alpha:0.4]
+                        forCharacterRange:previousRange];
         }
     }
-
-    // Highlight current with brighter color
-    if (range.location + range.length <= storage.length) {
-        [storage addAttribute:NSBackgroundColorAttributeName
-                        value:[NSColor colorWithCalibratedRed:1.0 green:0.8 blue:0.2 alpha:0.7]
-                        range:range];
+    if (NSMaxRange(range) <= length) {
+        [layout addTemporaryAttribute:NSBackgroundColorAttributeName
+                                value:[NSColor colorWithCalibratedRed:1.0 green:0.8 blue:0.2 alpha:0.7]
+                    forCharacterRange:range];
+        [self.textView scrollRangeToVisible:range];
     }
-
-    self.suppressTextViewCallbacks = NO;
-
-    // Scroll to visible
-    [self.textView scrollRangeToVisible:range];
-
     [self updateSearchResultsUI];
 }
 
@@ -3337,6 +3358,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 }
 
 - (void)redetectSilencesAndRefreshUI {
+    if (self.status != SpliceKitTranscriptStatusReady) return;
     [self detectSilences];
     dispatch_async(dispatch_get_main_queue(), ^{
         [self rebuildTextView];
@@ -3873,7 +3895,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     self.suppressTextViewCallbacks = YES;
     self.lastPlayheadHighlightRange = NSMakeRange(NSNotFound, 0);
 
-    NSMutableAttributedString *attrStr = [[NSMutableAttributedString alloc] init];
+    NSTextStorage *attrStr = [[NSTextStorage alloc] init];
     NSUInteger textPos = 0;
 
     // Color definitions
@@ -3903,17 +3925,17 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         FCPAttrItemType: @"word",
     };
 
-    // Build silence lookup: afterWordIndex -> silence
-    NSMutableDictionary<NSNumber *, SpliceKitTranscriptSilence *> *silenceMap = [NSMutableDictionary dictionary];
-    for (SpliceKitTranscriptSilence *s in self.mutableSilences) {
-        silenceMap[@(s.afterWordIndex)] = s;
-    }
+    // Keep the original array index for click handling without scanning for each marker.
+    NSMutableDictionary<NSNumber *, NSNumber *> *silenceMap = [NSMutableDictionary dictionary];
+    [self.mutableSilences enumerateObjectsUsingBlock:^(SpliceKitTranscriptSilence *s, NSUInteger index, BOOL *stop) {
+        s.textRange = NSMakeRange(0, 0);
+        silenceMap[@(s.afterWordIndex)] = @(index);
+    }];
 
+    [attrStr beginEditing];
     @synchronized (self.mutableWords) {
-        if (self.mutableWords.count == 0) {
-            self.suppressTextViewCallbacks = NO;
-            return;
-        }
+        self.wordTimesSearchable = YES;
+        double previousStart = -INFINITY, previousEnd = -INFINITY;
 
         // Compute segments: group by speaker + large time gaps
         NSMutableArray *segments = [NSMutableArray array];
@@ -3922,6 +3944,11 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
         for (NSUInteger i = 0; i < self.mutableWords.count; i++) {
             SpliceKitTranscriptWord *word = self.mutableWords[i];
+            if (!(word.startTime >= previousStart && word.endTime >= previousEnd)) {
+                self.wordTimesSearchable = NO;
+            }
+            previousStart = word.startTime;
+            previousEnd = word.endTime;
             BOOL newSegment = NO;
 
             if (i == 0) {
@@ -3955,11 +3982,10 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
             // Add spacing before segment (except first)
             if (segStart > 0) {
-                [attrStr appendAttributedString:[[NSAttributedString alloc]
-                    initWithString:@"\n\n" attributes:@{
-                        NSFontAttributeName: [NSFont systemFontOfSize:8],
-                        FCPAttrItemType: @"spacer",
-                    }]];
+                SpliceKitTranscript_appendText(attrStr, @"\n\n", @{
+                    NSFontAttributeName: [NSFont systemFontOfSize:8],
+                    FCPAttrItemType: @"spacer",
+                });
                 textPos += 2;
             }
 
@@ -3968,45 +3994,40 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             NSString *endTC = SpliceKitTranscript_timecodeFromSeconds(segEndTime, self.frameRate);
 
             // Speaker name (clickable to rename)
-            NSString *speakerStr = [NSString stringWithFormat:@"%@", speaker];
-            [attrStr appendAttributedString:[[NSAttributedString alloc]
-                initWithString:speakerStr attributes:@{
-                    NSFontAttributeName: headerSpeakerFont,
-                    NSForegroundColorAttributeName: headerSpeakerColor,
-                    NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle),
-                    NSCursorAttributeName: [NSCursor pointingHandCursor],
-                    FCPAttrItemType: @"speakerLabel",
-                    FCPAttrSpeakerName: speaker,
-                    FCPAttrSegmentStartIndex: @(segStart),
-                    FCPAttrSegmentEndIndex: @(segEnd),
-                }]];
-            textPos += speakerStr.length;
+            SpliceKitTranscript_appendText(attrStr, speaker, @{
+                NSFontAttributeName: headerSpeakerFont,
+                NSForegroundColorAttributeName: headerSpeakerColor,
+                NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle),
+                NSCursorAttributeName: [NSCursor pointingHandCursor],
+                FCPAttrItemType: @"speakerLabel",
+                FCPAttrSpeakerName: speaker,
+                FCPAttrSegmentStartIndex: @(segStart),
+                FCPAttrSegmentEndIndex: @(segEnd),
+            });
+            textPos += speaker.length;
 
             // Spacer between speaker and timecode
             NSString *spacer = @"        ";
-            [attrStr appendAttributedString:[[NSAttributedString alloc]
-                initWithString:spacer attributes:@{
-                    NSFontAttributeName: headerTimeFont,
-                    FCPAttrItemType: @"header",
-                }]];
+            SpliceKitTranscript_appendText(attrStr, spacer, @{
+                NSFontAttributeName: headerTimeFont,
+                FCPAttrItemType: @"header",
+            });
             textPos += spacer.length;
 
             // Timecode range
             NSString *timeStr = [NSString stringWithFormat:@"%@ - %@", startTC, endTC];
-            [attrStr appendAttributedString:[[NSAttributedString alloc]
-                initWithString:timeStr attributes:@{
-                    NSFontAttributeName: headerTimeFont,
-                    NSForegroundColorAttributeName: headerTimeColor,
-                    FCPAttrItemType: @"header",
-                }]];
+            SpliceKitTranscript_appendText(attrStr, timeStr, @{
+                NSFontAttributeName: headerTimeFont,
+                NSForegroundColorAttributeName: headerTimeColor,
+                FCPAttrItemType: @"header",
+            });
             textPos += timeStr.length;
 
             // Newline after header
-            [attrStr appendAttributedString:[[NSAttributedString alloc]
-                initWithString:@"\n" attributes:@{
-                    NSFontAttributeName: normalFont,
-                    FCPAttrItemType: @"header",
-                }]];
+            SpliceKitTranscript_appendText(attrStr, @"\n", @{
+                NSFontAttributeName: normalFont,
+                FCPAttrItemType: @"header",
+            });
             textPos += 1;
 
             // ── Words in this segment ──
@@ -4015,8 +4036,9 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
                 // Check for silence before this word
                 if (i > 0) {
-                    SpliceKitTranscriptSilence *silence = silenceMap[@(i - 1)];
-                    if (silence) {
+                    NSNumber *silenceIndex = silenceMap[@(i - 1)];
+                    if (silenceIndex) {
+                        SpliceKitTranscriptSilence *silence = self.mutableSilences[silenceIndex.unsignedIntegerValue];
                         // Insert silence marker: " [···] "
                         NSString *silenceStr = @" [\u22EF] ";
 
@@ -4025,7 +4047,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                             NSForegroundColorAttributeName: silenceFgColor,
                             NSBackgroundColorAttributeName: silenceBgColor,
                             FCPAttrItemType: @"silence",
-                            FCPAttrSilenceIndex: @([self.mutableSilences indexOfObject:silence]),
+                            FCPAttrSilenceIndex: silenceIndex,
                             NSToolTipAttributeName: [NSString stringWithFormat:@"Pause: %.1fs (%@ - %@)",
                                 silence.duration,
                                 SpliceKitTranscript_timecodeFromSeconds(silence.startTime, self.frameRate),
@@ -4034,18 +4056,15 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
                         silence.textRange = NSMakeRange(textPos, silenceStr.length);
 
-                        [attrStr appendAttributedString:[[NSAttributedString alloc]
-                            initWithString:silenceStr attributes:silenceAttrs]];
+                        SpliceKitTranscript_appendText(attrStr, silenceStr, silenceAttrs);
                         textPos += silenceStr.length;
                     } else if (i > segStart) {
                         // Regular space between words within the same segment
-                        [attrStr appendAttributedString:[[NSAttributedString alloc]
-                            initWithString:@" " attributes:normalAttrs]];
+                        SpliceKitTranscript_appendText(attrStr, @" ", normalAttrs);
                         textPos += 1;
                     }
                 } else if (i > segStart) {
-                    [attrStr appendAttributedString:[[NSAttributedString alloc]
-                        initWithString:@" " attributes:normalAttrs]];
+                    SpliceKitTranscript_appendText(attrStr, @" ", normalAttrs);
                     textPos += 1;
                 }
 
@@ -4060,14 +4079,28 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                     word.confidence * 100];
                 wordAttrs[FCPAttrWordIndex] = @(i);
 
-                [attrStr appendAttributedString:[[NSAttributedString alloc]
-                    initWithString:word.text attributes:wordAttrs]];
+                SpliceKitTranscript_appendText(attrStr, word.text, wordAttrs);
                 textPos += word.text.length;
             }
         }
     }
 
-    [self.textView.textStorage setAttributedString:attrStr];
+    [attrStr endEditing];
+    if (self.textView) {
+        NSLayoutManager *layout = self.textView.layoutManager;
+        NSUInteger oldLength = self.textView.textStorage.length;
+        if (self.searchResultRanges.count && oldLength) {
+            [layout removeTemporaryAttribute:NSBackgroundColorAttributeName
+                          forCharacterRange:NSMakeRange(0, oldLength)];
+        }
+        // Adopt the finished storage without copying all of its attribute runs into the live view.
+        [layout replaceTextStorage:attrStr];
+        self.transcriptStorage = attrStr;
+        NSRange selection = self.textView.selectedRange;
+        if (NSMaxRange(selection) > textPos) {
+            self.textView.selectedRange = NSIntersectionRange(selection, NSMakeRange(0, textPos));
+        }
+    }
     self.fullText = [attrStr string];
 
     if (!self.suppressPersistenceWrites && self.status == SpliceKitTranscriptStatusReady) {
@@ -4077,7 +4110,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     self.suppressTextViewCallbacks = NO;
 
     // Re-apply search highlighting if active
-    if (self.currentSearchQuery.length > 0 || ![self.currentFilter isEqualToString:@"all"]) {
+    if (self.searchResultRanges.count || self.currentSearchQuery.length || ![self.currentFilter isEqualToString:@"all"]) {
         [self performSearchHighlighting];
     }
 }
@@ -4092,6 +4125,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     NSString *itemType = attrs[FCPAttrItemType];
 
     if ([itemType isEqualToString:@"word"]) {
+        if (self.status != SpliceKitTranscriptStatusReady) return;
         SpliceKitTranscriptWord *word = [self wordAtCharIndex:charIdx];
         if (!word) return;
 
@@ -4126,11 +4160,10 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
 - (SpliceKitTranscriptWord *)wordAtCharIndex:(NSUInteger)charIdx {
     @synchronized (self.mutableWords) {
-        for (SpliceKitTranscriptWord *word in self.mutableWords) {
-            if (charIdx >= word.textRange.location &&
-                charIdx < NSMaxRange(word.textRange)) {
-                return word;
-            }
+        NSUInteger i = SpliceKitTranscript_lowerBoundChar(self.mutableWords, charIdx, NO);
+        if (i < self.mutableWords.count) {
+            SpliceKitTranscriptWord *word = self.mutableWords[i];
+            if (NSLocationInRange(charIdx, word.textRange)) return word;
         }
     }
     return nil;
@@ -4284,41 +4317,9 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         return;
     }
 
-    // If only silences selected (no words), delete those silence segments
-    if (wordIndices.count == 0 && selectedSilences.count > 0) {
-        [self updateStatusUI:@"Deleting pauses..."];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            // Delete from end to start to avoid position shifts
-            NSArray *sorted = [selectedSilences sortedArrayUsingComparator:^NSComparisonResult(SpliceKitTranscriptSilence *a, SpliceKitTranscriptSilence *b) {
-                return (a.startTime > b.startTime) ? NSOrderedAscending : NSOrderedDescending;
-            }];
-            double totalRemoved = 0;
-            for (SpliceKitTranscriptSilence *silence in sorted) {
-                // Adjust for already-removed time
-                double adjStart = silence.startTime - totalRemoved;
-                double adjEnd = silence.endTime - totalRemoved;
-                [self deleteTimelineRange:adjStart end:adjEnd];
-                double removed = silence.duration;
-                totalRemoved += removed;
-
-                // Shift all words after this silence earlier
-                @synchronized (self.mutableWords) {
-                    for (SpliceKitTranscriptWord *word in self.mutableWords) {
-                        if (word.startTime > silence.startTime - (totalRemoved - removed)) {
-                            word.startTime -= removed;
-                        }
-                    }
-                }
-            }
-
-            [self detectSilences];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [self rebuildTextView];
-                self.deleteSilencesButton.enabled = (self.mutableSilences.count > 0);
-                [self updateStatusUI:[NSString stringWithFormat:@"%lu words, %lu pauses",
-                    (unsigned long)self.mutableWords.count, (unsigned long)self.mutableSilences.count]];
-            });
-        });
+    // A selection containing only pause markers uses the same batch path.
+    if (wordIndices.count == 0) {
+        [self deleteSilences:selectedSilences];
         return;
     }
 
@@ -4357,21 +4358,12 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
 - (NSUInteger)wordIndexAtCharIndex:(NSUInteger)charIdx {
     @synchronized (self.mutableWords) {
-        for (SpliceKitTranscriptWord *word in self.mutableWords) {
-            if (charIdx <= word.textRange.location) {
-                return word.wordIndex;
-            }
-            if (charIdx < NSMaxRange(word.textRange)) {
-                NSUInteger midpoint = word.textRange.location + word.textRange.length / 2;
-                if (charIdx <= midpoint) {
-                    return word.wordIndex;
-                } else {
-                    return word.wordIndex + 1;
-                }
-            }
-        }
+        NSUInteger i = SpliceKitTranscript_lowerBoundChar(self.mutableWords, charIdx, YES);
+        if (i == self.mutableWords.count) return i;
+        SpliceKitTranscriptWord *word = self.mutableWords[i];
+        NSUInteger midpoint = word.textRange.location + word.textRange.length / 2;
+        return word.wordIndex + (charIdx > midpoint);
     }
-    return self.mutableWords.count;
 }
 
 - (void)handleDropOfWordStart:(NSUInteger)srcStart count:(NSUInteger)srcCount atCharIndex:(NSUInteger)charIdx {
@@ -4388,228 +4380,409 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
     [self updateStatusUI:@"Moving clips on timeline..."];
 
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(dispatch_get_main_queue(), ^{
         NSDictionary *result = [self moveWordsFromIndex:srcStart count:srcCount toIndex:destWordIdx];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (result[@"error"]) {
-                [self updateStatusUI:[NSString stringWithFormat:@"Move failed: %@", result[@"error"]]];
-                SpliceKit_log(@"[Transcript] Move error: %@", result[@"error"]);
-            } else {
-                [self updateStatusUI:[NSString stringWithFormat:@"Moved %lu word(s)", (unsigned long)srcCount]];
-                SpliceKit_log(@"[Transcript] Move succeeded: %@", result);
-            }
-        });
+        if (result[@"error"]) {
+            [self updateStatusUI:[NSString stringWithFormat:@"Move failed: %@", result[@"error"]]];
+            SpliceKit_log(@"[Transcript] Move error: %@", result[@"error"]);
+        }
     });
 }
 
 #pragma mark - Timeline Editing Operations
-//
-// Low-level timeline manipulation. These methods blade, select, and delete segments
-// by driving FCP's own editing commands through the responder chain. The sleeps
-// between operations give FCP's undo system and layout engine time to catch up —
-// without them, rapid-fire edits can desync the timeline state.
-//
 
-/// Blade at start, blade at end, select the segment in between, ripple delete it.
-- (NSDictionary *)deleteTimelineRange:(double)deleteStart end:(double)deleteEnd {
-    __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
-        @try {
-            id timeline = [self getActiveTimelineModule];
-            if (!timeline) {
-                result = @{@"error": @"No active timeline"};
-                return;
-            }
+typedef struct {
+    CMTimeRange range;
+    NSUInteger request;
+} SpliceKitTranscriptEditRange;
 
-            // Blade at start
-            [self setPlayheadToTime:deleteStart];
-            [NSThread sleepForTimeInterval:0.02];
-
-            SEL bladeSel = NSSelectorFromString(@"blade:");
-            if ([timeline respondsToSelector:bladeSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(timeline, bladeSel, nil);
-            }
-            [NSThread sleepForTimeInterval:0.02];
-
-            // Blade at end
-            [self setPlayheadToTime:deleteEnd];
-            [NSThread sleepForTimeInterval:0.02];
-
-            if ([timeline respondsToSelector:bladeSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(timeline, bladeSel, nil);
-            }
-            [NSThread sleepForTimeInterval:0.02];
-
-            // Select clip at midpoint
-            double midPoint = (deleteStart + deleteEnd) / 2.0;
-            [self setPlayheadToTime:midPoint];
-            [NSThread sleepForTimeInterval:0.02];
-
-            SEL selectSel = NSSelectorFromString(@"selectClipAtPlayhead:");
-            if ([timeline respondsToSelector:selectSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(timeline, selectSel, nil);
-            }
-            [NSThread sleepForTimeInterval:0.02];
-
-            // Delete (ripple delete)
-            SEL deleteSel = NSSelectorFromString(@"delete:");
-            if ([timeline respondsToSelector:deleteSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(timeline, deleteSel, nil);
-            }
-
-            result = @{@"status": @"ok",
-                       @"timeRange": @{@"start": @(deleteStart), @"end": @(deleteEnd)},
-                       @"duration": @(deleteEnd - deleteStart)};
-
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
-        }
-    });
-    return result;
+static NSValue *SpliceKitTranscript_timeRange(double start, double end) {
+    return [NSValue valueWithCMTimeRange:CMTimeRangeFromTimeToTime(
+        CMTimeMakeWithSeconds(start, 1000000000), CMTimeMakeWithSeconds(end, 1000000000))];
 }
 
-/// Deletes a contiguous range of words from both the timeline and our data model.
-/// After the timeline edit, we remove the words from the array, re-index, and
-/// resync timestamps from FCP's actual clip positions (since blade changes durations).
+static CMTime SpliceKitTranscript_snapTime(CMTime time, CMTime origin, CMTime frame, int inward) {
+    double frames = CMTimeGetSeconds(CMTimeSubtract(time, origin)) / CMTimeGetSeconds(frame);
+    double ticks = round(frames) * frame.value;
+    if (!(ticks >= -0x1p63 && ticks < 0x1p63)) return kCMTimeInvalid;
+    CMTime snapped = CMTimeAdd(origin, CMTimeMake((int64_t)ticks, frame.timescale));
+    // Seconds cannot represent most frame boundaries exactly; do not trim a frame for that rounding.
+    // Stay below the word placement tolerance so a word on the boundary still matches its clip.
+    double offset = CMTimeGetSeconds(CMTimeSubtract(snapped, time));
+    if (inward > 0 && offset < -0.0000005) return CMTimeAdd(snapped, frame);
+    if (inward < 0 && offset > 0.0000005) return CMTimeSubtract(snapped, frame);
+    return snapped;
+}
+
+static CMTimeRange SpliceKitTranscript_alignRange(CMTimeRange range, CMTimeRange bounds, CMTime frame,
+                                                  BOOL preserveSpeech) {
+    CMTime end = CMTimeRangeGetEnd(range), limit = CMTimeRangeGetEnd(bounds);
+    if (!CMTIMERANGE_IS_VALID(range) || CMTIMERANGE_IS_EMPTY(range) ||
+        !CMTIME_IS_NUMERIC(range.start) || !CMTIME_IS_NUMERIC(end) ||
+        CMTimeCompare(end, bounds.start) <= 0 || CMTimeCompare(range.start, limit) >= 0) {
+        return kCMTimeRangeInvalid;
+    }
+    CMTime start = SpliceKitTranscript_snapTime(range.start, bounds.start, frame, preserveSpeech ? 1 : 0);
+    end = SpliceKitTranscript_snapTime(end, bounds.start, frame, preserveSpeech ? -1 : 0);
+    if (!CMTIME_IS_NUMERIC(start) || !CMTIME_IS_NUMERIC(end)) return kCMTimeRangeInvalid;
+    return CMTimeRangeFromTimeToTime(CMTimeMaximum(start, bounds.start), CMTimeMinimum(end, limit));
+}
+
+static int SpliceKitTranscript_compareEditRanges(const void *a, const void *b) {
+    const SpliceKitTranscriptEditRange *left = a, *right = b;
+    return (int)CMTimeCompare(CMTimeRangeGetEnd(left->range), CMTimeRangeGetEnd(right->range));
+}
+
+static NSUInteger SpliceKitTranscript_mergeEditRanges(const SpliceKitTranscriptEditRange *ranges,
+                                                       NSUInteger end, CMTimeRange *merged) {
+    NSUInteger i = end - 1;
+    *merged = ranges[i].range;
+    CMTime start = merged->start, limit = CMTimeRangeGetEnd(*merged);
+    while (i > 0 && CMTimeCompare(CMTimeRangeGetEnd(ranges[i - 1].range), start) >= 0) {
+        start = CMTimeMinimum(start, ranges[--i].range.start);
+    }
+    *merged = CMTimeRangeFromTimeToTime(start, limit);
+    return i;
+}
+
+static CMTimeRange SpliceKitTranscript_rangeOfItem(id root, id item, SEL rangeForClip) {
+    SEL selector = ((BOOL (*)(id, SEL))objc_msgSend)(item, @selector(isTransition))
+        ? @selector(effectiveRangeOfObject:) : rangeForClip;
+    return ((CMTimeRange (*)(id, SEL, id))STRET_MSG)(root, selector, item);
+}
+
+static NSRange SpliceKitTranscript_itemsForRange(id root, NSArray *items, CMTimeRange range, SEL rangeForClip) {
+    NSUInteger lo = 0, hi = items.count;
+    while (lo < hi) {
+        NSUInteger mid = lo + (hi - lo) / 2;
+        CMTimeRange extent = SpliceKitTranscript_rangeOfItem(root, items[mid], rangeForClip);
+        if (!CMTIMERANGE_IS_VALID(extent)) return NSMakeRange(NSNotFound, 0);
+        if (CMTimeCompare(CMTimeRangeGetEnd(extent), range.start) <= 0) lo = mid + 1;
+        else hi = mid;
+    }
+    NSUInteger first = lo;
+    CMTime cursor = range.start, end = CMTimeRangeGetEnd(range);
+    while (lo < items.count) {
+        CMTimeRange extent = SpliceKitTranscript_rangeOfItem(root, items[lo++], rangeForClip);
+        CMTimeRange piece = CMTimeRangeGetIntersection(range, extent);
+        if (!CMTIMERANGE_IS_VALID(piece) || CMTIMERANGE_IS_EMPTY(piece) ||
+            CMTimeCompare(piece.start, cursor) != 0) break;
+        cursor = CMTimeRangeGetEnd(piece);
+        if (CMTimeCompare(cursor, end) == 0) return NSMakeRange(first, lo - first);
+    }
+    return NSMakeRange(NSNotFound, 0);
+}
+
+static BOOL SpliceKitTranscript_appendRangeSelection(id root, NSArray *items, NSRange itemRange, CMTimeRange range,
+                                                      SEL rangeForClip, Class rangeClass, NSMutableArray *selection) {
+    SEL toLocal = @selector(containerToLocalTimeRange:container:);
+    SEL wrap = @selector(rangeAndObjectWithRange:andObject:);
+    for (NSUInteger i = NSMaxRange(itemRange); i > itemRange.location;) {
+        id item = items[--i];
+        CMTimeRange extent = SpliceKitTranscript_rangeOfItem(root, item, rangeForClip);
+        CMTimeRange piece = CMTimeRangeGetIntersection(range, extent);
+        CMTimeRange local = ((CMTimeRange (*)(id, SEL, CMTimeRange, id))STRET_MSG)(item, toLocal, piece, root);
+        if (!CMTIMERANGE_IS_VALID(local) || CMTIMERANGE_IS_EMPTY(local)) return NO;
+        id entry = ((id (*)(id, SEL, CMTimeRange, id))objc_msgSend)(rangeClass, wrap, local, item);
+        if (!entry) return NO;
+        [selection addObject:entry];
+    }
+    return YES;
+}
+
+/// Deletes ranges on the primary storyline so Flexo handles connected clips through its native ripple rules.
+- (NSString *)rippleDeleteRanges:(NSArray<NSValue *> *)requested
+                 preserveSpeech:(BOOL)preserveSpeech
+                deletedRequests:(NSMutableIndexSet *)deletedRequests
+                  appliedRanges:(NSMutableArray<NSValue *> *)appliedRanges
+                    timeRemoved:(CMTime *)timeRemoved {
+    id timeline = [self getActiveTimelineModule];
+    if (!timeline) return @"No active timeline";
+    SEL frameSel = @selector(sequenceFrameDuration);
+    SEL rangeForClip = @selector(effectiveRangeOfObjectClippedByTransitions:);
+    SEL wrap = @selector(rangeAndObjectWithRange:andObject:);
+    SEL remove = @selector(actionRemoveEditsForRanges:replaceWithGap:removeOperation:rootItem:error:);
+    Class rangeClass = objc_getClass("FigTimeRangeAndObject");
+    id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
+    id root = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(rootItem));
+    if (!root || root != ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject)) ||
+        ((BOOL (*)(id, SEL))objc_msgSend)(root, @selector(isMultiAngle))) {
+        return @"Open a project’s primary storyline to delete transcript ranges";
+    }
+    if (![timeline respondsToSelector:frameSel] || ![root respondsToSelector:rangeForClip] ||
+        ![rangeClass respondsToSelector:wrap] || ![sequence respondsToSelector:remove]) {
+        return @"Timeline range deletion is unavailable";
+    }
+    id undoHandler = ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(undoHandler));
+    NSUndoManager *undo = ((id (*)(id, SEL))objc_msgSend)(undoHandler, @selector(undoManager));
+    if (!undo.isUndoRegistrationEnabled) return @"The timeline is not ready for undoable editing";
+
+    // Transcript times and these bounds are in root-item space, not display timecode.
+    CMTimeRange bounds = ((CMTimeRange (*)(id, SEL))STRET_MSG)(root, @selector(clippedRange));
+    CMTime frame = ((CMTime (*)(id, SEL))STRET_MSG)(timeline, frameSel);
+    if (!CMTIMERANGE_IS_VALID(bounds) || !CMTIME_IS_NUMERIC(bounds.start) ||
+        !CMTIME_IS_NUMERIC(CMTimeRangeGetEnd(bounds)) || !CMTIME_IS_NUMERIC(frame) || frame.value <= 0) {
+        return @"Cannot read the storyline bounds or frame duration";
+    }
+
+    NSString *lastError = nil;
+    NSMutableData *storage = [NSMutableData dataWithLength:requested.count * sizeof(SpliceKitTranscriptEditRange)];
+    SpliceKitTranscriptEditRange *ranges = storage.mutableBytes;
+    NSUInteger count = 0;
+    for (NSUInteger i = 0; i < requested.count; i++) {
+        CMTimeRange range = SpliceKitTranscript_alignRange(requested[i].CMTimeRangeValue, bounds, frame, preserveSpeech);
+        if (!CMTIMERANGE_IS_VALID(range) || CMTimeCompare(range.duration, frame) < 0) {
+            lastError = @"A range is outside the timeline or contains no complete frame";
+            continue;
+        }
+        ranges[count++] = (SpliceKitTranscriptEditRange){range, i};
+    }
+    if (count == 0) return lastError;
+    qsort(ranges, count, sizeof(*ranges), SpliceKitTranscript_compareEditRanges);
+
+    NSMutableArray *selection = [NSMutableArray array];
+    NSMutableIndexSet *batchRequests = [NSMutableIndexSet indexSet];
+    NSMutableArray<NSValue *> *batchRanges = [NSMutableArray array];
+    __block CMTime expected = kCMTimeZero, duration = bounds.duration;
+    NSString *(^commitBatch)(void) = ^NSString *{
+        if (selection.count == 0) return nil;
+        NSError *error = nil;
+        // Operation 0 and replaceWithGap=NO match the timeline Delete command.
+        // The native action owns actionBegin:/actionEnd: and transition cleanup.
+        BOOL saved = ((BOOL (*)(id, SEL, id, BOOL, int, id, NSError **))objc_msgSend)(
+            sequence, remove, selection, NO, 0, root, &error);
+        CMTimeRange after = ((CMTimeRange (*)(id, SEL))STRET_MSG)(root, @selector(clippedRange));
+        CMTime delta = CMTimeSubtract(duration, after.duration);
+        duration = after.duration;
+        if (CMTIME_IS_NUMERIC(delta) && delta.value > 0) *timeRemoved = CMTimeAdd(*timeRemoved, delta);
+        if (!saved) return error.localizedDescription ?: @"Final Cut Pro could not commit the range deletion";
+        if (!CMTIME_IS_NUMERIC(delta) || CMTimeCompare(delta, expected) != 0) {
+            return @"Timeline duration changed by a different amount than planned; undo and inspect the edit";
+        }
+        [deletedRequests addIndexes:batchRequests];
+        [appliedRanges addObjectsFromArray:batchRanges];
+        [batchRequests removeAllIndexes];
+        [batchRanges removeAllObjects];
+        [selection removeAllObjects];
+        expected = kCMTimeZero;
+        return nil;
+    };
+
+    NSArray *items = ((id (*)(id, SEL))objc_msgSend)(root, @selector(containedItems));
+    NSUInteger next = count, batchLeft = items.count;
+    BOOL open = NO;
+    @try {
+        while (next > 0) {
+            CMTimeRange merged;
+            NSUInteger i = SpliceKitTranscript_mergeEditRanges(ranges, next, &merged);
+            NSRange itemRange = SpliceKitTranscript_itemsForRange(root, items, merged, rangeForClip);
+            if (itemRange.location == NSNotFound) {
+                lastError = @"A range does not map continuously to the primary storyline";
+                next = i;
+                continue;
+            }
+
+            BOOL nearTransition = NO;
+            NSUInteger first = itemRange.location, last = NSMaxRange(itemRange) - 1;
+            for (NSUInteger j = first > 0 ? first - 1 : 0; j <= MIN(last + 1, items.count - 1); j++) {
+                if (((BOOL (*)(id, SEL))objc_msgSend)(items[j], @selector(isTransition))) {
+                    nearTransition = YES;
+                    break;
+                }
+            }
+            if (selection.count && (last >= batchLeft || nearTransition)) {
+                // A native range edit can replace its clip or an adjacent transition.
+                // Finish the later batch and resolve the earlier range against live items.
+                NSString *error = commitBatch();
+                if (error) { lastError = error; break; }
+                items = ((id (*)(id, SEL))objc_msgSend)(root, @selector(containedItems));
+                batchLeft = items.count;
+                continue;
+            }
+
+            NSUInteger savedCount = selection.count;
+            if (!SpliceKitTranscript_appendRangeSelection(root, items, itemRange, merged, rangeForClip, rangeClass, selection)) {
+                [selection removeObjectsInRange:NSMakeRange(savedCount, selection.count - savedCount)];
+                lastError = @"A range could not be converted to local clip coordinates";
+                next = i;
+                continue;
+            }
+            if (!open) {
+                [undo beginUndoGrouping];
+                open = YES;
+            }
+            batchLeft = first;
+            expected = CMTimeAdd(expected, merged.duration);
+            [batchRanges addObject:[NSValue valueWithCMTimeRange:merged]];
+            for (NSUInteger j = i; j < next; j++) [batchRequests addIndex:ranges[j].request];
+            next = i;
+            if (nearTransition && next > 0) {
+                NSString *error = commitBatch();
+                if (error) { lastError = error; break; }
+                items = ((id (*)(id, SEL))objc_msgSend)(root, @selector(containedItems));
+                batchLeft = items.count;
+            }
+        }
+        if (next == 0 && selection.count && batchRequests.count) {
+            NSString *error = commitBatch();
+            if (error) lastError = error;
+        }
+    } @finally {
+        if (open) [undo endUndoGrouping];
+    }
+    if (timeRemoved->value > 0 && [timeline respondsToSelector:@selector(reloadTimelineView:)]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(timeline, @selector(reloadTimelineView:), nil);
+    }
+    return lastError;
+}
+
+- (NSString *)applyTimelineDeletion:(NSArray<NSValue *> *)ranges
+                     preserveSpeech:(BOOL)preserveSpeech
+                    deletedRequests:(NSMutableIndexSet *)deletedRequests
+                      appliedRanges:(NSMutableArray<NSValue *> *)appliedRanges
+                        timeRemoved:(CMTime *)timeRemoved {
+    @try {
+        return [self rippleDeleteRanges:ranges preserveSpeech:preserveSpeech deletedRequests:deletedRequests
+                          appliedRanges:appliedRanges timeRemoved:timeRemoved];
+    } @catch (NSException *e) {
+        return [NSString stringWithFormat:@"Exception: %@", e.reason];
+    }
+}
+
+- (NSString *)refreshAfterTimelineDeletion:(NSArray<NSValue *> *)appliedRanges
+                              wordsDeleted:(BOOL)wordsDeleted timeRemoved:(CMTime)timeRemoved {
+    CMTime planned = kCMTimeZero;
+    for (NSValue *value in appliedRanges) planned = CMTimeAdd(planned, value.CMTimeRangeValue.duration);
+    NSString *error = CMTimeCompare(planned, timeRemoved) == 0
+        ? [self resyncTimestampsWithDeletedRanges:appliedRanges wordsDeleted:wordsDeleted]
+        : @"Timeline changed by an unexpected amount. Refresh the transcript before editing again.";
+    if (error) {
+        self.status = SpliceKitTranscriptStatusError;
+        self.errorMessage = error;
+        [self.mutableSilences removeAllObjects];
+    }
+    if (self.mutableWords.count == 0 || error) {
+        id sequence = [self currentSequence];
+        NSDictionary *state = sequence ? SpliceKit_loadSequenceState(sequence) : nil;
+        if (state[@"transcript"]) {
+            NSMutableDictionary *updated = [state mutableCopy];
+            [updated removeObjectForKey:@"transcript"];
+            SpliceKit_saveSequenceState(sequence, updated, nil);
+        }
+    }
+    [self rebuildTextView];
+    self.deleteSilencesButton.enabled = self.mutableSilences.count > 0;
+    return error;
+}
+
+- (NSDictionary *)deleteWordRuns:(NSArray<NSValue *> *)wordRuns {
+    if (self.status != SpliceKitTranscriptStatusReady) {
+        return @{@"error": self.errorMessage ?: @"No ready transcript"};
+    }
+    NSMutableArray<NSValue *> *ranges = [NSMutableArray arrayWithCapacity:wordRuns.count];
+    @synchronized (self.mutableWords) {
+        for (NSValue *value in wordRuns) {
+            NSRange words = value.rangeValue;
+            double start = self.mutableWords[words.location].startTime;
+            double end = self.mutableWords[NSMaxRange(words) - 1].endTime;
+            [ranges addObject:SpliceKitTranscript_timeRange(start, end)];
+        }
+    }
+    NSMutableIndexSet *deletedRequests = [NSMutableIndexSet indexSet];
+    NSMutableArray<NSValue *> *appliedRanges = [NSMutableArray array];
+    CMTime removed = kCMTimeZero;
+    NSString *lastError = [self applyTimelineDeletion:ranges preserveSpeech:NO deletedRequests:deletedRequests
+                                         appliedRanges:appliedRanges timeRemoved:&removed];
+    if (deletedRequests.count == 0) {
+        if (removed.value > 0) [self refreshAfterTimelineDeletion:appliedRanges wordsDeleted:YES timeRemoved:removed];
+        return @{@"error": lastError ?: @"No words deleted"};
+    }
+
+    __block NSUInteger deletedWords = 0;
+    @synchronized (self.mutableWords) {
+        [deletedRequests enumerateIndexesWithOptions:NSEnumerationReverse usingBlock:^(NSUInteger i, BOOL *stop) {
+            NSRange range = wordRuns[i].rangeValue;
+            [self.mutableWords removeObjectsInRange:range];
+            deletedWords += range.length;
+        }];
+        for (NSUInteger i = 0; i < self.mutableWords.count; i++) self.mutableWords[i].wordIndex = i;
+    }
+    NSString *syncError = [self refreshAfterTimelineDeletion:appliedRanges wordsDeleted:YES timeRemoved:removed];
+    lastError = syncError ?: lastError;
+    [self updateStatusUI:lastError ?: [NSString stringWithFormat:@"%lu words, %lu pauses",
+        (unsigned long)self.mutableWords.count, (unsigned long)self.mutableSilences.count]];
+
+    if (wordRuns.count == 1) {
+        CMTimeRange range = ranges.firstObject.CMTimeRangeValue;
+        NSMutableDictionary *result = [@{@"status": lastError ? @"partial" : @"ok",
+            @"deletedWords": @(deletedWords), @"duration": @(CMTimeGetSeconds(removed)),
+            @"timeRange": @{@"start": @(CMTimeGetSeconds(range.start)),
+                            @"end": @(CMTimeGetSeconds(CMTimeRangeGetEnd(range)))}} mutableCopy];
+        if (lastError) result[@"lastError"] = lastError;
+        return result;
+    }
+    if (lastError) return @{@"status": @"partial", @"deletedWords": @(deletedWords), @"lastError": lastError};
+    return @{@"status": @"ok", @"deletedWords": @(deletedWords)};
+}
+
 - (NSDictionary *)deleteWordsFromIndex:(NSUInteger)startIndex count:(NSUInteger)count {
-    [self ensurePersistedStateLoaded];
-
-    @synchronized (self.mutableWords) {
-        if (startIndex >= self.mutableWords.count) {
-            return @{@"error": @"startIndex out of range"};
-        }
-        if (startIndex + count > self.mutableWords.count) {
-            count = self.mutableWords.count - startIndex;
-        }
-    }
-
-    SpliceKitTranscriptWord *firstWord = self.mutableWords[startIndex];
-    SpliceKitTranscriptWord *lastWord = self.mutableWords[startIndex + count - 1];
-    double deleteStart = firstWord.startTime;
-    double deleteEnd = lastWord.endTime;
-    double deletedDuration = deleteEnd - deleteStart;
-
-    SpliceKit_log(@"[Transcript] Deleting words %lu-%lu: %.2fs - %.2fs (%.2fs)",
-                  (unsigned long)startIndex, (unsigned long)(startIndex + count - 1),
-                  deleteStart, deleteEnd, deletedDuration);
-
-    NSDictionary *result = [self deleteTimelineRange:deleteStart end:deleteEnd];
-
-    if (result[@"error"]) return result;
-
-    // Remove deleted words from the data model
-    @synchronized (self.mutableWords) {
-        [self.mutableWords removeObjectsInRange:NSMakeRange(startIndex, count)];
-        for (NSUInteger i = startIndex; i < self.mutableWords.count; i++) {
-            self.mutableWords[i].wordIndex = i;
-        }
-    }
-
-    // Resync timestamps from the actual FCP timeline state
-    [self resyncTimestampsFromTimeline];
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self rebuildTextView];
-        self.deleteSilencesButton.enabled = (self.mutableSilences.count > 0);
-        [self updateStatusUI:[NSString stringWithFormat:@"%lu words, %lu pauses",
-            (unsigned long)self.mutableWords.count, (unsigned long)self.mutableSilences.count]];
-    });
-
-    NSMutableDictionary *fullResult = [result mutableCopy];
-    fullResult[@"deletedWords"] = @(count);
-    return fullResult;
+    return [self performTimelineEdit:^NSDictionary *{
+        [self ensurePersistedStateLoaded];
+        NSUInteger total = self.mutableWords.count;
+        if (startIndex >= total) return @{@"error": @"startIndex out of range"};
+        if (count == 0) return @{@"error": @"count must be > 0"};
+        return [self deleteWordRuns:@[[NSValue valueWithRange:NSMakeRange(startIndex, MIN(count, total - startIndex))]]];
+    }];
 }
-
-#pragma mark - Delete Silences (Batch)
-// Removes silence gaps from the timeline. Works from end to start so each
-// removal's time shift doesn't affect the positions of not-yet-deleted silences.
-// After all timeline edits, we walk forward through the word array and shift
-// timestamps by the cumulative duration of removed silences before each word.
 
 - (NSDictionary *)deleteAllSilences {
     return [self deleteSilencesLongerThan:0];
 }
 
 - (NSDictionary *)deleteSilencesLongerThan:(double)minDuration {
-    [self ensurePersistedStateLoaded];
-
-    // Collect silences to delete (filter by minimum duration)
-    NSMutableArray<SpliceKitTranscriptSilence *> *toDelete = [NSMutableArray array];
-    for (SpliceKitTranscriptSilence *silence in self.mutableSilences) {
-        if (silence.duration >= minDuration) {
-            [toDelete addObject:silence];
+    return [self performTimelineEdit:^NSDictionary *{
+        [self ensurePersistedStateLoaded];
+        NSMutableArray *selected = [NSMutableArray array];
+        for (SpliceKitTranscriptSilence *silence in self.mutableSilences) {
+            if (silence.duration >= minDuration) [selected addObject:silence];
         }
-    }
+        return [self deleteSilences:selected];
+    }];
+}
 
-    if (toDelete.count == 0) {
+- (NSDictionary *)performTimelineEdit:(NSDictionary *(^)(void))edit {
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{ result = edit(); });
+    return result ?: @{@"error": @"Timeline edit did not complete"};
+}
+
+- (NSDictionary *)deleteSilences:(NSArray<SpliceKitTranscriptSilence *> *)silences {
+    if (self.status != SpliceKitTranscriptStatusReady &&
+        (silences.count > 0 || self.status == SpliceKitTranscriptStatusError)) {
+        return @{@"status": @"partial", @"deletedCount": @0, @"totalSilences": @(silences.count), @"timeRemoved": @0,
+                 @"lastError": self.errorMessage ?: @"Transcript timing is unavailable"};
+    }
+    if (silences.count == 0) {
         return @{@"status": @"ok", @"deletedCount": @0, @"message": @"No silences to delete"};
     }
-
-    SpliceKit_log(@"[Transcript] Batch deleting %lu silences (min duration: %.2fs)",
-                  (unsigned long)toDelete.count, minDuration);
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self updateStatusUI:[NSString stringWithFormat:@"Deleting %lu pauses...", (unsigned long)toDelete.count]];
-        self.spinner.hidden = NO;
-        [self.spinner startAnimation:nil];
-        self.deleteSilencesButton.enabled = NO;
-    });
-
-    // Sort by startTime descending (delete from end first to avoid position shifts)
-    [toDelete sortUsingComparator:^NSComparisonResult(SpliceKitTranscriptSilence *a, SpliceKitTranscriptSilence *b) {
-        return (a.startTime > b.startTime) ? NSOrderedAscending : NSOrderedDescending;
-    }];
-
-    __block NSUInteger deletedCount = 0;
-    __block NSString *lastError = nil;
-    __block double totalTimeRemoved = 0;
-
-    // Use the safe blade+select+delete approach via the responder chain.
-    // Sleeps are reduced from 50ms to 20ms since these are direct ObjC calls
-    // that execute synchronously — the sleep is just for FCP's internal state to settle.
-    for (SpliceKitTranscriptSilence *silence in toDelete) {
-        // Adjust times for already-removed content
-        double adjStart = silence.startTime - totalTimeRemoved;
-        double adjEnd = silence.endTime - totalTimeRemoved;
-
-        NSDictionary *result = [self deleteTimelineRange:adjStart end:adjEnd];
-        if (result[@"error"]) {
-            lastError = result[@"error"];
-            SpliceKit_log(@"[Transcript] Error deleting silence at %.2fs: %@", adjStart, lastError);
-        } else {
-            deletedCount++;
-            totalTimeRemoved += silence.duration;
-        }
-
-        if (deletedCount % 5 == 0) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [self updateStatusUI:[NSString stringWithFormat:@"Deleting pauses... %lu/%lu",
-                    (unsigned long)deletedCount, (unsigned long)toDelete.count]];
-            });
-        }
+    NSMutableArray<NSValue *> *ranges = [NSMutableArray arrayWithCapacity:silences.count];
+    for (SpliceKitTranscriptSilence *silence in silences) {
+        [ranges addObject:SpliceKitTranscript_timeRange(silence.startTime, silence.endTime)];
     }
+    NSMutableIndexSet *deleted = [NSMutableIndexSet indexSet];
+    NSMutableArray<NSValue *> *appliedRanges = [NSMutableArray array];
+    CMTime removed = kCMTimeZero;
+    NSString *error = [self applyTimelineDeletion:ranges preserveSpeech:YES deletedRequests:deleted
+                                      appliedRanges:appliedRanges timeRemoved:&removed];
+    if (deleted.count || removed.value > 0) {
+        error = [self refreshAfterTimelineDeletion:appliedRanges wordsDeleted:NO timeRemoved:removed] ?: error;
+    }
+    [self updateStatusUI:error ?: [NSString stringWithFormat:@"%lu words, %lu pauses — removed %lu silences",
+        (unsigned long)self.mutableWords.count, (unsigned long)self.mutableSilences.count, (unsigned long)deleted.count]];
 
-    // Re-read the actual clip layout after the ripple deletes instead of trying
-    // to infer every timestamp shift locally. This keeps clipTimelineStart and
-    // sourceMediaOffset consistent with the real timeline state.
-    [self resyncTimestampsFromTimeline];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self rebuildTextView];
-        self.spinner.hidden = YES;
-        [self.spinner stopAnimation:nil];
-        self.deleteSilencesButton.enabled = (self.mutableSilences.count > 0);
-        [self updateStatusUI:[NSString stringWithFormat:@"%lu words, %lu pauses — removed %lu silences",
-            (unsigned long)self.mutableWords.count, (unsigned long)self.mutableSilences.count,
-            (unsigned long)deletedCount]];
-    });
-
-    NSMutableDictionary *response = [NSMutableDictionary dictionary];
-    response[@"status"] = lastError ? @"partial" : @"ok";
-    response[@"deletedCount"] = @(deletedCount);
-    response[@"totalSilences"] = @(toDelete.count);
-    response[@"timeRemoved"] = @(totalTimeRemoved);
-    if (lastError) response[@"lastError"] = lastError;
-
+    NSMutableDictionary *response = [@{@"status": error ? @"partial" : @"ok", @"deletedCount": @(deleted.count),
+        @"totalSilences": @(silences.count), @"timeRemoved": @(CMTimeGetSeconds(removed))} mutableCopy];
+    if (error) response[@"lastError"] = error;
     return response;
 }
 
@@ -4621,14 +4794,16 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 /// the source shifts everything after it earlier by the source duration).
 - (NSDictionary *)moveWordsFromIndex:(NSUInteger)startIndex count:(NSUInteger)count toIndex:(NSUInteger)destIndex {
     [self ensurePersistedStateLoaded];
+    if (self.status != SpliceKitTranscriptStatusReady) {
+        return @{@"error": self.errorMessage ?: @"No ready transcript"};
+    }
 
     @synchronized (self.mutableWords) {
         if (startIndex >= self.mutableWords.count || destIndex > self.mutableWords.count) {
             return @{@"error": @"Index out of range"};
         }
-        if (startIndex + count > self.mutableWords.count) {
-            count = self.mutableWords.count - startIndex;
-        }
+        if (count == 0) return @{@"error": @"count must be > 0"};
+        count = MIN(count, self.mutableWords.count - startIndex);
         if (destIndex > startIndex && destIndex < startIndex + count) {
             return @{@"error": @"Cannot move to within source range"};
         }
@@ -4736,15 +4911,12 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     }
 
     // Resync timestamps from the actual FCP timeline state
-    [self resyncTimestampsFromTimeline];
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self rebuildTextView];
-        self.deleteSilencesButton.enabled = (self.mutableSilences.count > 0);
-        [self updateStatusUI:[NSString stringWithFormat:@"Moved %lu words — %lu words, %lu pauses",
-            (unsigned long)count, (unsigned long)self.mutableWords.count,
-            (unsigned long)self.mutableSilences.count]];
-    });
+    [self resyncTimestampsWithDeletedRanges:nil wordsDeleted:NO];
+    [self rebuildTextView];
+    self.deleteSilencesButton.enabled = (self.mutableSilences.count > 0);
+    [self updateStatusUI:[NSString stringWithFormat:@"Moved %lu words — %lu words, %lu pauses",
+        (unsigned long)count, (unsigned long)self.mutableWords.count,
+        (unsigned long)self.mutableSilences.count]];
 
     return result;
 }
@@ -4772,21 +4944,118 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 // trying to track cumulative shifts manually is fragile with compound edits.
 //
 
-- (void)resyncTimestampsFromTimeline {
-    // Each word has an immutable sourceMediaTime (its position in the source file).
-    // We match each word to the clip that contains its source time, then compute:
-    //   word.startTime = clip.timelineStart + (word.sourceMediaTime - clip.trimStart)
+typedef struct {
+    double start, duration, clipStart, trimStart;
+} SpliceKitTranscriptWordPlacement;
+
+static BOOL SpliceKitTranscript_placeWord(SpliceKitTranscriptWord *word, NSArray<NSDictionary *> *clips,
+                                          double expectedTime, double frame, BOOL canTrimHead,
+                                          SpliceKitTranscriptWordPlacement *placement) {
+    const double tolerance = 0.000001;
+    double sourceStart = word.sourceMediaTime;
+    // A previous edit may have already clipped the word's head, without changing its original anchor.
+    if (fabs(word.startTime - word.clipTimelineStart) <= tolerance) {
+        sourceStart = MAX(sourceStart, word.sourceMediaOffset);
+    }
+    double sourceEnd = sourceStart + word.duration;
+    double best = INFINITY, bestFollowing = INFINITY;
+    SpliceKitTranscriptWordPlacement following = {0};
+    NSString *path = word.sourceMediaPath;
+    for (NSDictionary *clip in clips) {
+        NSString *clipPath = clip[@"path"];
+        BOOL sameMedia = path.length && [path isEqualToString:clipPath];
+        if (path.length && !sameMedia) continue;
+        double trim = [clip[@"trimStart"] doubleValue];
+        double end = trim + [clip[@"duration"] doubleValue];
+        if (sourceStart >= end) continue;
+        double clipStart = [clip[@"timelineStart"] doubleValue];
+        double start = clipStart + MAX(0, sourceStart - trim);
+        double distance = fabs(start - expectedTime);
+        if (sourceStart >= trim - tolerance) {
+            if (distance >= best) continue;
+            *placement = (SpliceKitTranscriptWordPlacement){
+                start, MAX(0, MIN(end, sourceEnd) - MAX(sourceStart, trim)), clipStart, trim
+            };
+            best = distance;
+            if (distance <= tolerance) return YES;
+        } else if (canTrimHead && sameMedia && trim < sourceEnd &&
+                   trim - sourceStart <= frame + tolerance && distance <= frame + tolerance &&
+                   distance < bestFollowing) {
+            following = (SpliceKitTranscriptWordPlacement){
+                clipStart, MIN(end, sourceEnd) - trim, clipStart, trim
+            };
+            bestFollowing = distance;
+        }
+    }
+    if (bestFollowing < best) *placement = following;
+    return isfinite(best) || isfinite(bestFollowing);
+}
+
+static BOOL SpliceKitTranscript_resyncAfterDeletion(NSArray<SpliceKitTranscriptWord *> *words,
+                                                    NSArray<NSDictionary *> *clips,
+                                                    NSArray<NSValue *> *deletedRanges,
+                                                    double frame, BOOL wordsDeleted) {
+    if (words.count == 0) return YES;
+    // Keep the old positions and order intact if even one remaining word cannot be resolved.
+    NSMutableData *storage = [NSMutableData dataWithLength:words.count * sizeof(SpliceKitTranscriptWordPlacement)];
+    SpliceKitTranscriptWordPlacement *placements = storage.mutableBytes;
+    NSUInteger remaining = deletedRanges.count;
+    double shift = 0;
+    for (NSUInteger i = 0; i < words.count; i++) {
+        SpliceKitTranscriptWord *word = words[i];
+        double oldStart = word.startTime;
+        if (i > 0 && oldStart < words[i - 1].startTime) return NO;
+        double insideCut = 0;
+        BOOL containsStart = NO;
+        // Native batches record disjoint ranges from right to left; words are already time ordered.
+        while (remaining > 0) {
+            CMTimeRange range = deletedRanges[remaining - 1].CMTimeRangeValue;
+            double start = CMTimeGetSeconds(range.start);
+            double end = CMTimeGetSeconds(CMTimeRangeGetEnd(range));
+            if (oldStart < end) {
+                containsStart = oldStart >= start;
+                if (containsStart) insideCut = oldStart - start;
+                break;
+            }
+            shift += CMTimeGetSeconds(range.duration);
+            remaining--;
+        }
+        if (!SpliceKitTranscript_placeWord(word, clips, oldStart - shift - insideCut, frame,
+                                          wordsDeleted && containsStart, &placements[i])) return NO;
+    }
+    for (NSUInteger i = 0; i < words.count; i++) {
+        SpliceKitTranscriptWord *word = words[i];
+        SpliceKitTranscriptWordPlacement p = placements[i];
+        word.startTime = p.start;
+        word.duration = p.duration;
+        word.clipTimelineStart = p.clipStart;
+        word.sourceMediaOffset = p.trimStart;
+    }
+    return YES;
+}
+
+- (NSString *)resyncTimestampsWithDeletedRanges:(NSArray<NSValue *> *)deletedRanges wordsDeleted:(BOOL)wordsDeleted {
+    if (self.mutableWords.count == 0) {
+        [self.mutableSilences removeAllObjects];
+        return nil;
+    }
+    BOOL directEdit = deletedRanges != nil;
     SpliceKit_log(@"[Transcript] Resyncing timestamps from timeline...");
 
-    // Give FCP a moment to settle after the edit
-    [NSThread sleepForTimeInterval:0.3];
+    // The responder-chain move has no commit result. The range action has already committed.
+    if (!directEdit) [NSThread sleepForTimeInterval:0.3];
 
     __block NSArray *clipInfos = nil;
+    __block double frame = 0;
 
     SpliceKit_executeOnMainThread(^{
         @try {
             id timeline = [self getActiveTimelineModule];
             if (!timeline) return;
+            if (wordsDeleted) {
+                CMTime duration = ((CMTime (*)(id, SEL))STRET_MSG)(timeline, @selector(sequenceFrameDuration));
+                frame = CMTimeGetSeconds(duration);
+            }
 
             id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
             if (!sequence) return;
@@ -4800,10 +5069,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         }
     });
 
-    if (!clipInfos || clipInfos.count == 0) {
-        SpliceKit_log(@"[Transcript] Resync: no clips found");
-        return;
-    }
+    if (!directEdit && clipInfos.count == 0) return nil;
 
     // Build actual clip segments with media paths for matching
     NSMutableArray *actualClips = [NSMutableArray array];
@@ -4822,52 +5088,52 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     SpliceKit_log(@"[Transcript] Resync: found %lu clips on timeline", (unsigned long)actualClips.count);
 
     @synchronized (self.mutableWords) {
-        if (self.mutableWords.count == 0) return;
-
-        NSUInteger matched = 0, unmatched = 0;
-
-        for (SpliceKitTranscriptWord *word in self.mutableWords) {
-            double smt = word.sourceMediaTime;
-            NSString *path = word.sourceMediaPath;
-            BOOL found = NO;
-
-            // Find the clip on the timeline that contains this word's source media time.
-            // After blade operations, the original clip may be split into multiple
-            // clips with different trimStart/duration ranges.
-            for (NSDictionary *clip in actualClips) {
-                double clipTrimStart = [clip[@"trimStart"] doubleValue];
-                double clipDuration = [clip[@"duration"] doubleValue];
-                double clipTimelineStart = [clip[@"timelineStart"] doubleValue];
-                NSString *clipPath = clip[@"path"];
-
-                // Match by source media path and source time within clip's trim range
-                BOOL pathMatch = (!path || !clipPath || path.length == 0 ||
-                                  [path isEqualToString:clipPath]);
-                BOOL timeMatch = (smt >= clipTrimStart - 0.01 &&
-                                  smt < clipTrimStart + clipDuration + 0.01);
-
-                if (pathMatch && timeMatch) {
-                    double newStartTime = clipTimelineStart + (smt - clipTrimStart);
-                    word.startTime = newStartTime;
-                    word.clipTimelineStart = clipTimelineStart;
-                    word.sourceMediaOffset = clipTrimStart;
-                    found = YES;
-                    matched++;
-                    break;
-                }
+        if (directEdit) {
+            if (!SpliceKitTranscript_resyncAfterDeletion(self.mutableWords, actualClips, deletedRanges, frame, wordsDeleted)) {
+                return @"Some remaining words could not be matched to the timeline. Refresh the transcript before editing again.";
             }
-
-            if (!found) {
-                unmatched++;
+        } else {
+            for (SpliceKitTranscriptWord *word in self.mutableWords) {
+                NSString *path = word.sourceMediaPath;
+                double smt = word.sourceMediaTime;
+                NSDictionary *match = nil;
+                for (NSDictionary *clip in actualClips) {
+                    if (path.length && ![path isEqualToString:clip[@"path"]]) continue;
+                    double trim = [clip[@"trimStart"] doubleValue];
+                    double end = trim + [clip[@"duration"] doubleValue];
+                    if (smt >= trim - 0.000001 && smt < end - 0.000001) {
+                        match = clip;
+                        break;
+                    }
+                    // A word on a cut also touches the clip before it, so keep looking for the real one.
+                    if (!match && smt >= trim - 0.01 && smt < end + 0.01) match = clip;
+                }
+                if (match) {
+                    double trim = [match[@"trimStart"] doubleValue];
+                    double clipStart = [match[@"timelineStart"] doubleValue];
+                    word.startTime = clipStart + (smt - trim);
+                    word.clipTimelineStart = clipStart;
+                    word.sourceMediaOffset = trim;
+                }
             }
         }
 
-        SpliceKit_log(@"[Transcript] Resync: matched %lu words, %lu unmatched",
-                      (unsigned long)matched, (unsigned long)unmatched);
+        for (NSUInteger i = 1; i < self.mutableWords.count; i++) {
+            if (self.mutableWords[i - 1].startTime <= self.mutableWords[i].startTime) continue;
+            [self.mutableWords sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(SpliceKitTranscriptWord *a, SpliceKitTranscriptWord *b) {
+                if (a.startTime < b.startTime) return NSOrderedAscending;
+                if (a.startTime > b.startTime) return NSOrderedDescending;
+                return NSOrderedSame;
+            }];
+            for (NSUInteger j = 0; j < self.mutableWords.count; j++) self.mutableWords[j].wordIndex = j;
+            break;
+        }
+
     }
 
     [self detectSilences];
     SpliceKit_log(@"[Transcript] Resync complete");
+    return nil;
 }
 
 #pragma mark - Playhead Sync
@@ -4944,13 +5210,10 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         // Find which word the playhead is on
         NSRange newRange = NSMakeRange(NSNotFound, 0);
         @synchronized (self.mutableWords) {
-            for (SpliceKitTranscriptWord *word in self.mutableWords) {
-                if (timeInSeconds >= word.startTime && timeInSeconds < word.endTime) {
-                    if (word.textRange.location + word.textRange.length <= storageLen) {
-                        newRange = word.textRange;
-                    }
-                    break;
-                }
+            NSUInteger i = SpliceKitTranscript_wordIndexAtTime(self.mutableWords, timeInSeconds, self.wordTimesSearchable);
+            if (i != NSNotFound) {
+                NSRange range = self.mutableWords[i].textRange;
+                if (NSMaxRange(range) <= storageLen) newRange = range;
             }
         }
 

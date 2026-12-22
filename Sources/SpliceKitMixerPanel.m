@@ -430,8 +430,28 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
 
 @end
 
+static BOOL SKMixerSameObject(id a, id b) {
+    return a == b || [a isEqual:b];
+}
+
 @implementation SpliceKitFaderView {
     BOOL _tracking;
+
+    NSAppearance *_renderedAppearance;
+    NSString *_renderedRole;
+    NSString *_renderedRoleColor;
+    NSString *_renderedClipName;
+    NSArray<NSString *> *_renderedEffectNames;
+    NSInteger _renderedEffectCount;
+    NSUInteger _renderedStyleFlags;
+    NSColor *_renderedAccent;
+    double _renderedVolumeDB;
+    double _renderedMinDB;
+    double _renderedMaxDB;
+    BOOL _renderedDragging;
+    BOOL _renderedClipping;
+    BOOL _renderedSignal;
+    NSUInteger _renderedLitSegments;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame index:(NSInteger)idx {
@@ -768,11 +788,81 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
 
 - (void)updateFromState {
     BOOL active = _state.isActive;
+    BOOL hasSharedBus = ![_state.busKind isEqualToString:@"none"] && _state.busObjectCount > 0;
+    NSUInteger styleFlags = active | (_state.isPlaying << 1) | (_state.isSoloed << 2)
+        | (_state.isMuted << 3) | (_state.isMuteMixed << 4) | (_state.isSoloMuted << 5)
+        | (_state.isAutomationArmed << 6) | (_state.isRecordingAutomation << 7) | (hasSharedBus << 8);
+    NSAppearance *appearance = self.effectiveAppearance;
+    BOOL styleChanged = !_renderedAccent || _renderedAppearance != appearance ||
+        _renderedStyleFlags != styleFlags || _renderedEffectCount != _state.busEffectCount ||
+        !SKMixerSameObject(_renderedRole, _state.role) ||
+        !SKMixerSameObject(_renderedRoleColor, _state.roleColorHex) ||
+        !SKMixerSameObject(_renderedClipName, _state.clipName) ||
+        !SKMixerSameObject(_renderedEffectNames, _state.busEffectNames);
+    if (styleChanged) {
+        NSColor *accent = SKMixerAccentForState(_state);
+        [self updateStripWithAccent:accent hasSharedBus:hasSharedBus];
+        _renderedAccent = accent;
+        _renderedAppearance = appearance;
+        _renderedStyleFlags = styleFlags;
+        _renderedRole = _state.role;
+        _renderedRoleColor = _state.roleColorHex;
+        _renderedClipName = _state.clipName;
+        _renderedEffectNames = _state.busEffectNames;
+        _renderedEffectCount = _state.busEffectCount;
+    }
+
+    BOOL needsLayout = styleChanged;
+    BOOL dragging = _state.isDragging;
+    double volumeDB = _state.volumeDB;
+    double minDB = _state.minDB;
+    double maxDB = _state.maxDB;
+    if (styleChanged || _renderedDragging != dragging || _renderedVolumeDB != volumeDB ||
+        _renderedMinDB != minDB || _renderedMaxDB != maxDB) {
+        if (active && !dragging) {
+            double position = dbToSliderPos(volumeDB, minDB, maxDB);
+            if (_slider.doubleValue != position) {
+                _slider.doubleValue = position;
+                needsLayout = YES;
+            }
+        }
+        [self updateDBLabel];
+        _renderedDragging = dragging;
+        _renderedVolumeDB = volumeDB;
+        _renderedMinDB = minDB;
+        _renderedMaxDB = maxDB;
+    }
+
+    BOOL clipping = SKMixerShowsClipping(_state);
+    BOOL signal = clipping || _state.meterPeak > 0.04;
+    if (styleChanged || _renderedClipping != clipping || _renderedSignal != signal) {
+        [self updateStatusBadge:2 title:clipping ? @"CLIP" : @"SIG" on:signal
+                          color:clipping ? [NSColor systemRedColor] : [NSColor systemTealColor]];
+        needsLayout |= _renderedClipping != clipping;
+    }
+    [self updateMeterWithClipping:clipping styleChanged:styleChanged];
+    _renderedClipping = clipping;
+    _renderedSignal = signal;
+    if (needsLayout) [self setNeedsLayout:YES];
+}
+
+- (void)updateStatusBadge:(NSUInteger)index title:(NSString *)title on:(BOOL)on color:(NSColor *)color {
+    NSView *badge = _statusBadges[index];
+    NSTextField *label = _statusBadgeLabels[index];
+    label.stringValue = title;
+    label.textColor = on ? [color colorWithAlphaComponent:0.98]
+                         : [[NSColor whiteColor] colorWithAlphaComponent:(_state.isActive ? 0.58 : 0.24)];
+    badge.layer.backgroundColor = [[NSColor whiteColor] colorWithAlphaComponent:(on ? 0.18 : 0.10)].CGColor;
+    badge.layer.borderColor = [on ? [color colorWithAlphaComponent:0.90]
+                                  : [[NSColor whiteColor] colorWithAlphaComponent:0.12] CGColor];
+}
+
+- (void)updateStripWithAccent:(NSColor *)accentColor hasSharedBus:(BOOL)hasSharedBus {
+    BOOL active = _state.isActive;
     BOOL playing = _state.isPlaying;
     BOOL outputMuted = !_state.isMaster && (_state.isMuted || _state.isSoloMuted);
     BOOL signalEnabled = active && !outputMuted;
     _slider.enabled = active;
-    NSColor *accentColor = SKMixerAccentForState(_state);
     NSColor *displayTextColor = active ? accentColor : [[NSColor whiteColor] colorWithAlphaComponent:0.24];
     NSColor *secondaryColor = active ? [accentColor colorWithAlphaComponent:0.88]
                                      : [[NSColor whiteColor] colorWithAlphaComponent:0.18];
@@ -789,10 +879,6 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
         colors;
     });
 
-    if (active && !_state.isDragging) {
-        _slider.doubleValue = dbToSliderPos(_state.volumeDB, _state.minDB, _state.maxDB);
-    }
-
     self.displayGradientLayer.colors = ({
         NSMutableArray *colors = [NSMutableArray array];
         for (NSColor *color in SKMixerDisplayGradientColors(_state, accentColor)) {
@@ -804,8 +890,6 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
     self.displayCard.layer.borderWidth = 1.0;
 
     self.indexLabel.textColor = displayTextColor;
-    self.indexLabel.stringValue = _state.isMaster ? @"M" : [NSString stringWithFormat:@"%ld", (long)_state.index + 1];
-    [self updateDBLabel];
 
     NSString *title = nil;
     if (_state.isMaster) title = active ? @"Master" : @"Output";
@@ -825,34 +909,8 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
         _iconView.contentTintColor = [accentColor colorWithAlphaComponent:(active ? 0.92 : 0.28)];
     }
 
-    NSArray<NSString *> *badgeTitles = @[
-        @"ON",
-        @"LIVE",
-        SKMixerShowsClipping(_state) ? @"CLIP" : @"SIG"
-    ];
-    NSArray<NSNumber *> *badgeActive = @[
-        @(active),
-        @(playing),
-        @(SKMixerShowsClipping(_state) || _state.meterPeak > 0.04)
-    ];
-    NSArray<NSColor *> *badgeColors = @[
-        accentColor,
-        [NSColor systemGreenColor],
-        SKMixerShowsClipping(_state) ? [NSColor systemRedColor] : [NSColor systemTealColor]
-    ];
-
-    for (NSInteger idx = 0; idx < self.statusBadges.count; idx++) {
-        NSView *badge = self.statusBadges[idx];
-        NSTextField *label = self.statusBadgeLabels[idx];
-        BOOL badgeOn = [badgeActive[idx] boolValue];
-        NSColor *badgeColor = badgeColors[idx];
-        label.stringValue = badgeTitles[idx];
-        label.textColor = badgeOn ? [badgeColor colorWithAlphaComponent:0.98]
-                                  : [[NSColor whiteColor] colorWithAlphaComponent:(active ? 0.58 : 0.24)];
-        badge.layer.backgroundColor = [[NSColor whiteColor] colorWithAlphaComponent:(badgeOn ? 0.18 : 0.10)].CGColor;
-        badge.layer.borderColor = [badgeOn ? [badgeColor colorWithAlphaComponent:0.90]
-                                           : [[NSColor whiteColor] colorWithAlphaComponent:0.12] CGColor];
-    }
+    [self updateStatusBadge:0 title:@"ON" on:active color:accentColor];
+    [self updateStatusBadge:1 title:@"LIVE" on:playing color:[NSColor systemGreenColor]];
 
     void (^configureBadgeButton)(SpliceKitMouseOnlyButton *, NSString *, BOOL, BOOL, NSColor *) =
         ^(SpliceKitMouseOnlyButton *button, NSString *title, BOOL highlighted, BOOL enabled, NSColor *color) {
@@ -888,7 +946,6 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
                          roleControlEnabled,
                          _state.isMaster ? [NSColor systemOrangeColor] : [NSColor systemRedColor]);
 
-    BOOL hasSharedBus = ![_state.busKind isEqualToString:@"none"] && _state.busObjectCount > 0;
     NSString *effectTitle = nil;
     if (_state.busEffectCount <= 0) {
         effectTitle = @"FX";
@@ -929,36 +986,51 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
     self.knobView.layer.borderColor = [[NSColor whiteColor] colorWithAlphaComponent:(active ? 0.4 : 0.12)].CGColor;
     self.knobAccentView.layer.backgroundColor = [accentColor colorWithAlphaComponent:(signalEnabled ? (playing ? 0.92 : 0.80) : 0.30)].CGColor;
     self.knobView.alphaValue = signalEnabled ? 1.0 : (active ? 0.68 : 0.55);
+}
 
-    BOOL clipped = active ? SKMixerShowsClipping(_state) : NO;
-    double peak = signalEnabled ? _state.meterPeak : 0.0;
-    for (NSInteger idx = 0; idx < self.meterSegments.count; idx++) {
-        NSView *segment = self.meterSegments[idx];
-        double threshold = (idx + 1) / 34.0;
-        if (peak >= threshold) {
-            if (clipped) {
-                segment.layer.backgroundColor = [SKMixerColor(0.96, 0.33, 0.29) CGColor];
-            } else if (threshold > 0.82) {
-                segment.layer.backgroundColor = [SKMixerColor(0.96, 0.45, 0.35) CGColor];
-            } else if (threshold > 0.58) {
-                segment.layer.backgroundColor = [SKMixerColor(0.98, 0.83, 0.38) CGColor];
-            } else {
-                segment.layer.backgroundColor = [[accentColor colorWithAlphaComponent:(playing ? 0.88 : 0.42)] CGColor];
-            }
+- (void)updateMeterWithClipping:(BOOL)clipping styleChanged:(BOOL)styleChanged {
+    BOOL active = _state.isActive;
+    BOOL muted = !_state.isMaster && (_state.isMuted || _state.isSoloMuted);
+    BOOL clipped = active && clipping;
+    double peak = active && !muted ? _state.meterPeak : 0.0;
+    NSUInteger count = _meterSegments.count;
+    NSUInteger lit = 0, high = count;
+    while (lit < high) {
+        NSUInteger mid = lit + (high - lit) / 2;
+        if (peak >= (mid + 1) / 34.0) lit = mid + 1;
+        else high = mid;
+    }
+
+    BOOL recolor = styleChanged || _renderedClipping != clipping;
+    NSUInteger start = recolor ? 0 : MIN(lit, _renderedLitSegments);
+    NSUInteger end = recolor ? count : MAX(lit, _renderedLitSegments);
+    NSColor *offColor = nil, *clipColor = nil, *highColor = nil, *midColor = nil, *lowColor = nil;
+    for (NSUInteger i = start; i < end; i++) {
+        NSColor *color;
+        double threshold = (i + 1) / 34.0;
+        if (i >= lit) {
+            color = offColor ?: (offColor = [[NSColor whiteColor] colorWithAlphaComponent:(active ? 0.08 : 0.04)]);
+        } else if (clipped) {
+            color = clipColor ?: (clipColor = SKMixerColor(0.96, 0.33, 0.29));
+        } else if (threshold > 0.82) {
+            color = highColor ?: (highColor = SKMixerColor(0.96, 0.45, 0.35));
+        } else if (threshold > 0.58) {
+            color = midColor ?: (midColor = SKMixerColor(0.98, 0.83, 0.38));
         } else {
-            segment.layer.backgroundColor = [[NSColor whiteColor] colorWithAlphaComponent:(active ? 0.08 : 0.04)].CGColor;
+            color = lowColor ?: (lowColor = [_renderedAccent colorWithAlphaComponent:(_state.isPlaying ? 0.88 : 0.42)]);
         }
+        _meterSegments[i].layer.backgroundColor = color.CGColor;
     }
+    _renderedLitSegments = lit;
 
-    if (clipped) {
-        self.meterContainer.layer.borderColor = [[NSColor systemRedColor] colorWithAlphaComponent:0.92].CGColor;
-        self.knobView.layer.shadowColor = [NSColor systemRedColor].CGColor;
-    } else {
-        self.meterContainer.layer.borderColor = [[NSColor whiteColor] colorWithAlphaComponent:0.08].CGColor;
-        self.knobView.layer.shadowColor = [[NSColor blackColor] colorWithAlphaComponent:0.55].CGColor;
+    if (recolor) {
+        _meterContainer.layer.borderColor = clipped
+            ? [[NSColor systemRedColor] colorWithAlphaComponent:0.92].CGColor
+            : [[NSColor whiteColor] colorWithAlphaComponent:0.08].CGColor;
+        _knobView.layer.shadowColor = clipped
+            ? [NSColor systemRedColor].CGColor
+            : [[NSColor blackColor] colorWithAlphaComponent:0.55].CGColor;
     }
-
-    [self setNeedsLayout:YES];
 }
 
 - (void)updateDBLabel {
@@ -1372,7 +1444,6 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
     }
 
     [self recordAutomationSamplesIfNeeded];
-    [self updateAutomationUI];
 }
 
 - (void)clearAllFaders {
@@ -1425,7 +1496,6 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
         fv.state.lastMeterSampleTime = 0;
         [fv updateFromState];
     }
-    [self updateAutomationUI];
 }
 
 - (BOOL)isTransportPlayingNow {
@@ -1455,12 +1525,6 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
     return NO;
 }
 
-- (void)updateAutomationUI {
-    for (SpliceKitFaderView *fv in self.faderViews) {
-        [fv updateFromState];
-    }
-}
-
 - (void)toggleAutomationArmForFaderIndex:(NSInteger)faderIndex {
     if (faderIndex < 0 || faderIndex >= (NSInteger)self.faderViews.count) return;
 
@@ -1469,14 +1533,12 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
 
     BOOL shouldArm = !target.state.isAutomationArmed;
     for (SpliceKitFaderView *fv in self.faderViews) {
-        fv.state.isAutomationArmed = NO;
-        if (!fv.state.isRecordingAutomation) {
+        BOOL armed = shouldArm && fv == target;
+        if (fv.state.isAutomationArmed != armed) {
+            fv.state.isAutomationArmed = armed;
             [fv updateFromState];
         }
     }
-    target.state.isAutomationArmed = shouldArm;
-    [target updateFromState];
-    [self updateAutomationUI];
 }
 
 - (void)toggleSoloForFaderIndex:(NSInteger)faderIndex {
@@ -1884,7 +1946,6 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
         fv.state.lastAutomationPlayheadSeconds = self.playheadSeconds;
         fv.state.lastAutomationLinear = linear;
         [fv updateFromState];
-        [self updateAutomationUI];
     }
     return ok;
 }
@@ -1899,7 +1960,6 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
             [fv updateFromState];
         }
     }
-    [self updateAutomationUI];
 }
 
 #pragma mark - Debug
@@ -1984,7 +2044,7 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
     if (![self isTransportPlayingNow]) {
         [self ensureUndoTransactionForFader:fv effectStackHandle:[self currentUndoEffectStackHandleForFader:fv]];
     }
-    [self updateAutomationUI];
+    [fv updateFromState];
 }
 
 - (void)setVolume:(NSInteger)faderIndex db:(double)db {
@@ -2029,7 +2089,6 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
 
     fv.state.isDragging = NO;
     [fv updateFromState];
-    [self updateAutomationUI];
 }
 
 @end

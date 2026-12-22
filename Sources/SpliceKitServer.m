@@ -34,7 +34,7 @@
 #import <fcntl.h>
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
-#import <Accelerate/Accelerate.h>
+#import "SpliceKitSceneDetection.h"
 #import <Security/Security.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
@@ -8122,116 +8122,17 @@ NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
     SpliceKit_log(@"Scene detection starting on: %@ (threshold=%.2f, interval=%.2fs)",
                   mediaURL.path, threshold, sampleInterval);
 
-    // Run scene detection synchronously on this thread (called from background)
-    AVAsset *asset = [AVAsset assetWithURL:mediaURL];
-    NSError *error = nil;
-    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&error];
-    if (error || !reader) {
-        return @{@"error": [NSString stringWithFormat:@"Cannot read media: %@", error.localizedDescription]};
+    double duration;
+    int sampledFrames;
+    NSString *errorMessage = nil;
+    NSArray<NSDictionary *> *sceneChanges = SpliceKit_analyzeSceneChanges(
+        mediaURL, threshold, sampleInterval, &duration, &sampledFrames, &errorMessage);
+    if (!sceneChanges) return @{@"error": errorMessage};
+
+    for (NSDictionary *change in sceneChanges) {
+        SpliceKit_log(@"Scene change at %.2fs (score=%.3f)",
+                      [change[@"time"] doubleValue], [change[@"score"] doubleValue]);
     }
-
-    NSArray<AVAssetTrack *> *videoTracks = [asset tracksWithMediaType:AVMediaTypeVideo];
-    if (videoTracks.count == 0) {
-        return @{@"error": @"No video track in media file"};
-    }
-
-    AVAssetTrack *videoTrack = videoTracks[0];
-    NSDictionary *outputSettings = @{
-        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
-    };
-    AVAssetReaderTrackOutput *output = [AVAssetReaderTrackOutput
-        assetReaderTrackOutputWithTrack:videoTrack outputSettings:outputSettings];
-    output.alwaysCopiesSampleData = NO;
-    [reader addOutput:output];
-
-    if (![reader startReading]) {
-        return @{@"error": [NSString stringWithFormat:@"Cannot start reading: %@", reader.error.localizedDescription]};
-    }
-
-    // Histogram comparison for scene detection
-    double duration = CMTimeGetSeconds(asset.duration);
-    double frameRate = videoTrack.nominalFrameRate;
-    int framesPerSample = (int)(frameRate * sampleInterval);
-    if (framesPerSample < 1) framesPerSample = 1;
-
-    vImagePixelCount prevHistR[256] = {0}, prevHistG[256] = {0}, prevHistB[256] = {0};
-    BOOL hasPrevHist = NO;
-    NSMutableArray *sceneChanges = [NSMutableArray array];
-    int frameIndex = 0;
-    int sampledFrames = 0;
-
-    while (reader.status == AVAssetReaderStatusReading) {
-        @autoreleasepool {
-            CMSampleBufferRef sampleBuffer = [output copyNextSampleBuffer];
-            if (!sampleBuffer) break;
-
-            frameIndex++;
-            // Only analyze every Nth frame
-            if (frameIndex % framesPerSample != 0) {
-                CFRelease(sampleBuffer);
-                continue;
-            }
-            sampledFrames++;
-
-            CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
-            double timeSec = CMTimeGetSeconds(pts);
-
-            CVImageBufferRef imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
-            if (!imageBuffer) {
-                CFRelease(sampleBuffer);
-                continue;
-            }
-
-            CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
-
-            size_t width = CVPixelBufferGetWidth(imageBuffer);
-            size_t height = CVPixelBufferGetHeight(imageBuffer);
-            size_t bytesPerRow = CVPixelBufferGetBytesPerRow(imageBuffer);
-            void *baseAddr = CVPixelBufferGetBaseAddress(imageBuffer);
-
-            vImage_Buffer buf = { baseAddr, (vImagePixelCount)height, (vImagePixelCount)width, bytesPerRow };
-
-            // Compute ARGB histogram (BGRA in memory, but histogram bins are still useful)
-            vImagePixelCount *histPtrs[4];
-            vImagePixelCount histA[256] = {0}, histR[256] = {0}, histG[256] = {0}, histB[256] = {0};
-            histPtrs[0] = histB; // B channel (BGRA byte order)
-            histPtrs[1] = histG;
-            histPtrs[2] = histR;
-            histPtrs[3] = histA;
-            vImageHistogramCalculation_ARGB8888(&buf, histPtrs, kvImageNoFlags);
-
-            if (hasPrevHist) {
-                // Compare histograms: normalized absolute difference
-                double totalPixels = (double)(width * height);
-                double diffR = 0, diffG = 0, diffB = 0;
-                for (int i = 0; i < 256; i++) {
-                    diffR += fabs((double)histR[i] - (double)prevHistR[i]);
-                    diffG += fabs((double)histG[i] - (double)prevHistG[i]);
-                    diffB += fabs((double)histB[i] - (double)prevHistB[i]);
-                }
-                double normalizedDiff = (diffR + diffG + diffB) / (3.0 * totalPixels);
-
-                if (normalizedDiff > threshold) {
-                    [sceneChanges addObject:@{
-                        @"time": @(timeSec),
-                        @"score": @(normalizedDiff),
-                    }];
-                    SpliceKit_log(@"Scene change at %.2fs (score=%.3f)", timeSec, normalizedDiff);
-                }
-            }
-
-            // Store current histogram as previous
-            memcpy(prevHistR, histR, sizeof(prevHistR));
-            memcpy(prevHistG, histG, sizeof(prevHistG));
-            memcpy(prevHistB, histB, sizeof(prevHistB));
-            hasPrevHist = YES;
-
-            CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
-            CFRelease(sampleBuffer);
-        }
-    }
-
-    [reader cancelReading];
 
     SpliceKit_log(@"Scene detection complete: %lu changes found in %.1fs (%d frames sampled)",
                   (unsigned long)sceneChanges.count, duration, sampledFrames);
