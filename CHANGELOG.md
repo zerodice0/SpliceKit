@@ -31,6 +31,13 @@ same page or via `appcast.xml`.
   BRAW as unavailable; decoding BRAW still requires building with the SDK.
 - `make` now also fails on unresolved `SpliceKitBRAW*` and C++-mangled SpliceKit
   symbols instead of producing a dylib that can crash when they are called.
+- `timeline.addMarkers` (including SRT import) now applies the requested marker
+  names instead of leaving FCP's "Marker 1", and reports a name it could not set.
+- `changeMarkerName` now works. Without a marker handle it renames the marker at
+  the playhead.
+- `timeline.addMarkers` and `addTodoMarker` now place markers at the requested
+  timeline time in every clip. The timeline time was stored as clip time, which
+  put markers outside clips whose source does not start at their timeline position.
 
 ## [3.3.9] — 2026-08-29
 

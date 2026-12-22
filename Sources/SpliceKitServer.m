@@ -213,6 +213,9 @@ typedef struct { int64_t value; int32_t timescale; uint32_t flags; int64_t epoch
 typedef struct { SpliceKit_CMTime start; SpliceKit_CMTime duration; } SpliceKit_CMTimeRange;
 
 static SpliceKit_CMTimeRange SpliceKit_clipRangeForItem(id item);
+static double SpliceKit_secondsFromTime(SpliceKit_CMTime t);
+static BOOL SpliceKit_tryReadTimelineRange(id primaryObj, id item, SpliceKit_CMTimeRange *outRange);
+static SpliceKit_CMTime SpliceKit_clipLocalTime(id clip, SpliceKit_CMTime absTime, id container);
 static NSDictionary *SpliceKit_prepareBrowserClipSourceForInsertion(id sourceBrowserClip,
                                                                     SpliceKit_CMTimeRange clipRange,
                                                                     BOOL preferAudio);
@@ -3113,31 +3116,26 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
                     if (fd.timescale > 0) frameDur = fd;
                 }
 
-                // Find the clip at the playhead
+                // Find the clip at the playhead: the last one starting at or before it,
+                // so a playhead on a cut belongs to the incoming clip.
                 id primaryObj = [sequence respondsToSelector:@selector(primaryObject)]
                     ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject)) : nil;
-                id targetClip = primaryObj; // fallback to primary object
+                id targetClip = nil;
                 if (primaryObj && [primaryObj respondsToSelector:@selector(containedItems)]) {
                     id items = ((id (*)(id, SEL))objc_msgSend)(primaryObj, @selector(containedItems));
                     if ([items isKindOfClass:[NSArray class]]) {
-                        SEL erSel = NSSelectorFromString(@"effectiveRangeOfObject:");
-                        if ([primaryObj respondsToSelector:erSel]) {
-                            for (id item in (NSArray *)items) {
-                                @try {
-                                    SpliceKit_CMTimeRange range = ((SpliceKit_CMTimeRange (*)(id, SEL, id))STRET_MSG)(
-                                        primaryObj, erSel, item);
-                                    double clipStart = (range.start.timescale > 0) ? (double)range.start.value / range.start.timescale : 0;
-                                    double clipDur = (range.duration.timescale > 0) ? (double)range.duration.value / range.duration.timescale : 0;
-                                    double ph = (playheadTime.timescale > 0) ? (double)playheadTime.value / playheadTime.timescale : 0;
-                                    if (ph >= clipStart - 0.01 && ph < clipStart + clipDur + 0.01) {
-                                        targetClip = item;
-                                        break;
-                                    }
-                                } @catch (NSException *e) {}
-                            }
+                        Class transitionClass = objc_getClass("FFAnchoredTransition");
+                        double ph = SpliceKit_secondsFromTime(playheadTime);
+                        for (id item in (NSArray *)items) {
+                            SpliceKit_CMTimeRange range;
+                            if (transitionClass && [item isKindOfClass:transitionClass]) continue;
+                            if (!SpliceKit_tryReadTimelineRange(primaryObj, item, &range)) continue;
+                            if (SpliceKit_secondsFromTime(range.start) > ph + 0.0001) break;
+                            targetClip = item;
                         }
                     }
                 }
+                if (!targetClip) { todoResult = @{@"error": @"No clip at the playhead"}; return; }
 
                 SEL addSel = NSSelectorFromString(@"actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:");
                 if (![sequence respondsToSelector:addSel]) {
@@ -3145,7 +3143,9 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
                     return;
                 }
 
-                SpliceKit_CMTimeRange range = {playheadTime, frameDur};
+                // The action expects the time inside the clip, not on the timeline.
+                SpliceKit_CMTimeRange range = {
+                    SpliceKit_clipLocalTime(targetClip, playheadTime, primaryObj), frameDur};
                 NSError *err = nil;
                 typedef BOOL (*AddMarkerFn)(id, SEL, id, BOOL, BOOL, SpliceKit_CMTimeRange, NSError **);
                 BOOL ok = ((AddMarkerFn)objc_msgSend)(sequence, addSel, targetClip, YES, NO, range, &err);
@@ -3185,6 +3185,24 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
 // or pass raw selectors for full control. The friendly names are preferred because
 // they handle parameter marshaling and validation.
 //
+
+// Renames a marker through its sequence, which owns the undoable action.
+// Returns nil on success, otherwise the reason it failed.
+static NSString *SpliceKit_renameMarker(id sequence, id marker, NSString *name) {
+    SEL isMarkerSel = NSSelectorFromString(@"isTimeMarker");
+    if (![marker respondsToSelector:isMarkerSel] ||
+        !((BOOL (*)(id, SEL))objc_msgSend)(marker, isMarkerSel)) {
+        return @"Object is not a marker";
+    }
+    SEL renameSel = NSSelectorFromString(@"actionChangeMarkerDisplayName:marker:error:");
+    if (![sequence respondsToSelector:renameSel]) {
+        return @"Sequence does not support actionChangeMarkerDisplayName:";
+    }
+    NSError *error = nil;
+    BOOL ok = ((BOOL (*)(id, SEL, id, id, NSError **))objc_msgSend)(
+        sequence, renameSel, name, marker, &error);
+    return ok ? nil : (error.localizedDescription ?: @"Failed to rename marker");
+}
 
 NSDictionary *SpliceKit_handleDirectTimelineAction(NSDictionary *params) {
     NSString *action = params[@"action"];
@@ -3246,24 +3264,25 @@ NSDictionary *SpliceKit_handleDirectTimelineAction(NSDictionary *params) {
             }
 
             if ([action isEqualToString:@"changeMarkerName"]) {
-                // Rename a marker: requires marker handle and new name
+                // Without a handle, rename the marker FCP's own Edit Marker command
+                // would open: the active marker, or the one under the playhead.
                 NSString *name = params[@"name"];
                 NSString *markerHandle = params[@"marker"];
                 if (!name) { result = @{@"error": @"name parameter required"}; return; }
-                id marker = markerHandle ? SpliceKit_resolveHandle(markerHandle) : nil;
-                if (!marker) {
-                    // Try to use selected marker
-                    id selected = getSelectedItems();
-                    if ([selected respondsToSelector:@selector(firstObject)]) {
-                        marker = ((id (*)(id, SEL))objc_msgSend)(selected, @selector(firstObject));
+                id marker = nil;
+                if (markerHandle) {
+                    marker = SpliceKit_resolveHandle(markerHandle);
+                    if (!marker) { result = @{@"error": @"Marker handle not found"}; return; }
+                } else {
+                    SEL markerSel = NSSelectorFromString(@"_preferredMarkerForPlayhead");
+                    if ([timeline respondsToSelector:markerSel]) {
+                        marker = ((id (*)(id, SEL))objc_msgSend)(timeline, markerSel);
                     }
                 }
-                if (!marker) { result = @{@"error": @"No marker found. Select a marker or pass marker handle."}; return; }
-                NSError *error = nil;
-                SEL sel = NSSelectorFromString(@"actionChangeMarkerDisplayName:marker:error:");
-                ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(timeline, sel, name, marker, &error);
-                result = error ? @{@"error": error.localizedDescription}
-                               : @{@"action": action, @"name": name, @"status": @"ok"};
+                if (!marker) { result = @{@"error": @"No marker at the playhead. Move the playhead to a marker or pass marker handle."}; return; }
+                NSString *renameError = SpliceKit_renameMarker(sequence, marker, name);
+                result = renameError ? @{@"error": renameError}
+                                     : @{@"action": action, @"name": name, @"status": @"ok"};
                 return;
             }
 
@@ -4756,9 +4775,8 @@ static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
                 if (fd.timescale > 0) frameDur = fd;
             }
 
-            // Build a list of clips with their timeline start/end times so we can
+            // Build a list of clips with their timeline start times so we can
             // target the correct clip for each marker (not just the longest one).
-            // Spine items are sequential, so we compute positions by summing durations.
             id primaryObj = [sequence respondsToSelector:@selector(primaryObject)]
                 ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject)) : nil;
             if (!primaryObj) { result = @{@"error": @"Cannot access primary storyline"}; return; }
@@ -4770,30 +4788,16 @@ static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
             // effective range. Input times are relative to content (0 = first frame), so we
             // add this offset when creating CMTimes for marker placement.
             double timelineStartOffset = 0;
-            SEL erSel = NSSelectorFromString(@"effectiveRangeOfObject:");
-            BOOL canGetRange = [primaryObj respondsToSelector:erSel];
-
             if ([containedItems isKindOfClass:[NSArray class]]) {
-                double cumulativeStart = 0;
-                BOOL firstClip = YES;
+                Class transitionClass = objc_getClass("FFAnchoredTransition");
                 for (id item in (NSArray *)containedItems) {
-                    if (![item respondsToSelector:@selector(duration)]) continue;
-                    SpliceKit_CMTime d = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, @selector(duration));
-                    double dur = (d.timescale > 0) ? (double)d.value / d.timescale : 0;
-
-                    // Get start offset from first clip's absolute position
-                    if (firstClip && canGetRange) {
-                        firstClip = NO;
-                        @try {
-                            SpliceKit_CMTimeRange range = ((SpliceKit_CMTimeRange (*)(id, SEL, id))STRET_MSG)(
-                                primaryObj, erSel, item);
-                            double absStart = (range.start.timescale > 0) ? (double)range.start.value / range.start.timescale : 0;
-                            timelineStartOffset = absStart; // e.g. 3600.0 for 01:00:00:00
-                        } @catch (NSException *e) {}
-                    }
-
-                    [clipInfos addObject:@{@"clip": item, @"start": @(cumulativeStart), @"end": @(cumulativeStart + dur)}];
-                    cumulativeStart += dur;
+                    SpliceKit_CMTimeRange range;
+                    // Transitions overlap their neighbours and cannot own the marker.
+                    if (transitionClass && [item isKindOfClass:transitionClass]) continue;
+                    if (!SpliceKit_tryReadTimelineRange(primaryObj, item, &range)) continue;
+                    double absStart = SpliceKit_secondsFromTime(range.start);
+                    if (clipInfos.count == 0) timelineStartOffset = absStart; // e.g. 3600.0 for 01:00:00:00
+                    [clipInfos addObject:@{@"clip": item, @"start": @(absStart - timelineStartOffset)}];
                 }
             }
             if (clipInfos.count == 0) { result = @{@"error": @"No clips found in timeline"}; return; }
@@ -4804,9 +4808,7 @@ static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
                 return;
             }
 
-            // For renaming markers after creation
-            SEL renameSel = NSSelectorFromString(@"actionChangeMarkerDisplayName:marker:error:");
-            BOOL canRename = [timeline respondsToSelector:renameSel];
+            SEL clipMarkersSel = NSSelectorFromString(@"markerAnchoredItems");
 
             typedef BOOL (*AddMarkerFn)(id, SEL, id, BOOL, BOOL, SpliceKit_CMTimeRange, NSError **);
             AddMarkerFn addMarker = (AddMarkerFn)objc_msgSend;
@@ -4817,56 +4819,56 @@ static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
 
             for (NSDictionary *m in markers) {
                 double t = [m[@"time"] doubleValue];
-                NSString *name = m[@"name"];
+                NSString *name = [m[@"name"] isKindOfClass:[NSString class]] ? m[@"name"] : nil;
                 NSString *kind = m[@"kind"] ?: @"standard";
                 BOOL isToDo = [kind isEqualToString:@"todo"];
                 BOOL isChapter = [kind isEqualToString:@"chapter"];
 
-                // Find the clip that contains this time
-                id targetClip = nil;
+                // Find the last clip starting at or before this time, so a time on a
+                // cut belongs to the incoming clip. Times past the end use the last clip.
+                id targetClip = clipInfos.firstObject[@"clip"];
                 for (NSDictionary *ci in clipInfos) {
-                    double cStart = [ci[@"start"] doubleValue];
-                    double cEnd = [ci[@"end"] doubleValue];
-                    if (t >= cStart - 0.01 && t < cEnd + 0.01) {
-                        targetClip = ci[@"clip"];
-                        break;
-                    }
+                    if ([ci[@"start"] doubleValue] > t + 0.5 / ts) break;
+                    targetClip = ci[@"clip"];
                 }
-                // Fallback: use the last clip if marker time is past all clips
-                if (!targetClip) targetClip = [clipInfos lastObject][@"clip"];
 
                 // Add timeline start offset so relative times map to absolute FCP positions
                 double absoluteTime = t + timelineStartOffset;
                 SpliceKit_CMTime markerTime = {(int64_t)round(absoluteTime * ts), ts, 1, 0};
-                SpliceKit_CMTimeRange range = {markerTime, frameDur};
+                // The action expects the time inside the clip, not on the timeline.
+                SpliceKit_CMTimeRange range = {
+                    SpliceKit_clipLocalTime(targetClip, markerTime, primaryObj), frameDur};
                 NSError *err = nil;
+
+                // The add action does not return the marker, so remember the clip's
+                // current ones to recognize the new one afterwards.
+                NSHashTable *existing = nil;
+                if (name.length > 0 && [targetClip respondsToSelector:clipMarkersSel]) {
+                    existing = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+                    for (id marker in ((id (*)(id, SEL))objc_msgSend)(targetClip, clipMarkersSel)) {
+                        [existing addObject:marker];
+                    }
+                }
+
                 BOOL ok = addMarker(sequence, addSel, targetClip, isToDo, isChapter, range, &err);
                 if (ok) {
                     applied++;
+                    NSMutableDictionary *entry = [@{@"time": @(t), @"success": @YES} mutableCopy];
 
-                    // Rename the marker if a name was provided
-                    if (name.length > 0 && canRename) {
-                        // Find the marker we just added on this clip by looking for a marker
-                        // at the exact time we placed it
-                        SEL markersSel = NSSelectorFromString(@"markersInTimeRange:");
-                        if ([sequence respondsToSelector:markersSel]) {
-                            SpliceKit_CMTime searchEnd = markerTime;
-                            searchEnd.value += frameDur.value;
-                            SpliceKit_CMTimeRange searchRange = {markerTime, frameDur};
-                            id foundMarkers = ((id (*)(id, SEL, SpliceKit_CMTimeRange))objc_msgSend)(
-                                sequence, markersSel, searchRange);
-                            if ([foundMarkers respondsToSelector:@selector(lastObject)]) {
-                                id marker = ((id (*)(id, SEL))objc_msgSend)(foundMarkers, @selector(lastObject));
-                                if (marker) {
-                                    NSError *renameErr = nil;
-                                    ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(
-                                        timeline, renameSel, name, marker, &renameErr);
-                                }
+                    if (name.length > 0) {
+                        id added = nil;
+                        if (existing) {
+                            for (id marker in ((id (*)(id, SEL))objc_msgSend)(targetClip, clipMarkersSel)) {
+                                if (![existing containsObject:marker]) { added = marker; break; }
                             }
                         }
+                        NSString *renameError = added
+                            ? SpliceKit_renameMarker(sequence, added, name) : @"Added marker not found on clip";
+                        if (renameError) entry[@"nameError"] = renameError;
+                        else entry[@"name"] = name;
                     }
 
-                    [results addObject:@{@"time": @(t), @"success": @YES}];
+                    [results addObject:entry];
                 } else {
                     [results addObject:@{@"time": @(t), @"success": @NO,
                         @"error": err ? [err localizedDescription] : @"unknown"}];

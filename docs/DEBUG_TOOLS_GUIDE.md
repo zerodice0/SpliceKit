@@ -683,6 +683,7 @@ timeline.directAction(action="retimeSetInterpolation", interpolation="optical")
 timeline.directAction(action="changeMarkerType", type="chapter")  # or "todo", "note"
 
 # Rename a marker
+timeline.directAction(action="changeMarkerName", name="New Name")   # marker at the playhead
 timeline.directAction(action="changeMarkerName", name="New Name", marker="obj_5")
 
 # Mark todo marker as completed

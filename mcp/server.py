@@ -1943,6 +1943,8 @@ def add_markers_at_times(markers: str) -> str:
     lines = [f"Added {r.get('applied', 0)}/{r.get('count', 0)} markers"]
     for m in r.get("markers", []):
         status = "OK" if m.get("success") else f"FAILED: {m.get('error', '?')}"
+        if m.get("nameError"):
+            status += f" (name not set: {m['nameError']})"
         lines.append(f"  {m['time']:.2f}s -> {status}")
     return "\n".join(lines)
 
@@ -2454,6 +2456,11 @@ def import_srt_as_markers(srt_content: str) -> str:
         result += f"\nFailed: {len(failed)}"
         for m in failed[:5]:
             result += f"\n  - {m['time']:.1f}s: {m.get('error', '?')}"
+    unnamed = [m for m in r.get("markers", []) if m.get("nameError")]
+    if unnamed:
+        result += f"\nText not set: {len(unnamed)}"
+        for m in unnamed[:5]:
+            result += f"\n  - {m['time']:.1f}s: {m['nameError']}"
     return result
 
 
