@@ -13893,8 +13893,9 @@ static NSDictionary *SpliceKit_handleBrowserInsertClip(NSDictionary *params) {
 
 #pragma mark - Media Import
 
-// Find an event by name across all open libraries. If name is nil or empty,
-// picks the first event of the first library. Returns nil if nothing matches.
+// Find an event by name across all open libraries. An event with exactly this
+// name wins over one that only contains it. If name is nil or empty, picks the
+// first event of the first library. Returns nil if nothing matches.
 // Optional library name filters the library too.
 static id SpliceKit_resolveMediaImportEvent(NSString *libraryName, NSString *eventName) {
     id libs = SpliceKit_activeLibraries();
@@ -13904,6 +13905,7 @@ static id SpliceKit_resolveMediaImportEvent(NSString *libraryName, NSString *eve
 
     NSString *libLower = libraryName.length ? [libraryName lowercaseString] : nil;
     NSString *evtLower = eventName.length ? [eventName lowercaseString] : nil;
+    id partialMatch = nil;
 
     for (id library in (NSArray *)libs) {
         if (libLower) {
@@ -13920,16 +13922,14 @@ static id SpliceKit_resolveMediaImportEvent(NSString *libraryName, NSString *eve
         if (![events isKindOfClass:[NSArray class]]) continue;
 
         for (id eventRecord in (NSArray *)events) {
-            if (evtLower) {
-                NSString *ename = nil;
-                if ([eventRecord respondsToSelector:@selector(name)]) {
-                    ename = ((id (*)(id, SEL))objc_msgSend)(eventRecord, @selector(name));
-                }
-                if (!ename || ![[ename lowercaseString] containsString:evtLower]) continue;
-            }
+            NSString *ename = evtLower ? [SpliceKit_displayNameForItem(eventRecord) lowercaseString] : nil;
+            if (evtLower && ![ename containsString:evtLower]) continue;
+            BOOL exact = !evtLower || [ename isEqualToString:evtLower];
+            if (!exact && partialMatch) continue;
             if (![eventRecord respondsToSelector:@selector(project)]) continue;
             id project = ((id (*)(id, SEL))objc_msgSend)(eventRecord, @selector(project));
-            if (project) return project;
+            if (project && exact) return project;
+            if (project) partialMatch = project;
         }
 
         // If event name wasn't specified, return first event of this library.
@@ -13940,7 +13940,7 @@ static id SpliceKit_resolveMediaImportEvent(NSString *libraryName, NSString *eve
             }
         }
     }
-    return nil;
+    return partialMatch;
 }
 
 // media.importFile — import one or more local files into an event's browser.
@@ -13949,7 +13949,7 @@ static id SpliceKit_resolveMediaImportEvent(NSString *libraryName, NSString *eve
 //
 // Params:
 //   paths       : [str]  — absolute file paths (required)
-//   event?      : str    — case-insensitive substring match for event name
+//   event?      : str    — event name, case-insensitive; exact match wins over partial
 //   library?    : str    — case-insensitive substring match for library display name
 //   manageFileType? : int — 0 = leave in place (default), other values per FCP
 //                          (e.g. 1 = copy to managed media location).

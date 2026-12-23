@@ -6854,7 +6854,8 @@ def import_media(paths: list[str] | None = None,
     Args:
         paths: List of absolute paths to import
         path: Single absolute path (alternative to paths)
-        event: Substring match for event name (case-insensitive). Empty = first event.
+        event: Event name (case-insensitive). An exact match wins over a partial one.
+            Empty = first event.
         library: Substring match for library display name. Empty = any library.
         manage_file_type: 0 = leave in place (default), 1 = copy into managed media.
 
