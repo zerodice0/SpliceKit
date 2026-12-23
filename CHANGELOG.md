@@ -43,6 +43,8 @@ same page or via `appcast.xml`.
 - SpliceKit and its bundled codec plugins are now built with compiler optimizations.
 
 ### Fixed
+- **Appending a clip to an empty project works again.** The placement check
+  rejected a timeline whose playhead had not been committed yet.
 - **Final Cut Pro no longer keeps every MP4 on a connected camera card open.**
   This could use several gigabytes shortly after launch, even without opening
   the Media Import window.
