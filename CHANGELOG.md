@@ -60,11 +60,35 @@ same page or via `appcast.xml`.
 - Command palette commands run as soon as you press Return.
 - Beat-based trimming and assembly, and transcript updates after moving words, are
   much faster on long projects.
+- **Captions, structure captions and structure blocks are added directly to the
+  timeline** instead of through a temporary project. They appear almost at once,
+  one Undo removes them, and the playhead, selection and clipboard stay unchanged.
+- **Moving transcript words is a single edit with one undo step,** and it takes less
+  than a tenth of a second instead of about one. The clipboard is no longer
+  replaced. A transition at a cut point is removed; others move with their clips.
+- **Pasting FCPXML no longer opens a temporary project.** The first paste takes
+  about a tenth of a second instead of more than two, and one Undo reverses it.
+- **Projects with new styled captions reopen without a pause.** The text and position
+  are saved in the project, so SpliceKit no longer reloads every caption after a
+  relaunch. Captions made by earlier versions are still repaired when opened.
+- Cutting at every scene change is one edit with one undo step, and adding
+  transitions to all edits no longer waits for a fixed time.
 - **Assembling clips to beats adds all segments in one edit.** Songs with hundreds
   of segments now finish in seconds instead of timing out, and an assembly that
   Final Cut Pro rejects returns an error instead of reporting success.
 
 ### Fixed
+- **Generating hundreds of styled captions no longer crashes Final Cut Pro,** and
+  the first captions after launch no longer show the placeholder text "Title".
+- **Native and structure captions start at their word and section times.** They were
+  shifted by the playhead position.
+- **`generate_native_captions` uses the requested `format`.** SRT and CEA608 were
+  ignored, and an unknown format is now an error.
+- `verify_native_captions` finds the captions on the timeline. It always reported none.
+- Pasting FCPXML and generating captions no longer leave `_SKPaste_…` and caption
+  projects in the library. Projects left by earlier versions can be deleted.
+- Moving transcript words places them exactly at the requested frame, moves the right
+  words next to a transition, and no longer adds a gap when moved to the end.
 - **Appending a clip to an empty project works again.** The placement check
   rejected a timeline whose playhead had not been committed yet.
 - **Applying an effect by name no longer picks a different effect.** `Gaussian Blur`

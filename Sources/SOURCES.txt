@@ -26,6 +26,7 @@ SpliceKitBridgeMetadata.m
 SpliceKitAsync.m
 SpliceKitLogPanel.m
 SpliceKitSentry.m
+SpliceKitTimelineEdit.m
 SpliceKitTranscriptPanel.m
 SpliceKitTranscriptDiagnostics.m
 SpliceKitCaptionPanel.m

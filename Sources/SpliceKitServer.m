@@ -25,6 +25,7 @@
 #import "SpliceKitBRAWExports.h"
 #import "SpliceKitImmersivePreviewPanel.h"
 #import "SpliceKitPluginV2.h"
+#import "SpliceKitTimelineEdit.h"
 #import <sys/socket.h>
 #import <sys/un.h>
 #import <sys/stat.h>
@@ -244,6 +245,7 @@ typedef struct { int64_t value; int32_t timescale; uint32_t flags; int64_t epoch
 typedef struct { SpliceKit_CMTime start; SpliceKit_CMTime duration; } SpliceKit_CMTimeRange;
 
 static SpliceKit_CMTimeRange SpliceKit_clipRangeForItem(id item);
+static id SpliceKit_mediaRangeObject(id clip, SpliceKit_CMTimeRange range);
 
 static NSDictionary *SpliceKit_serializeCMTime(SpliceKit_CMTime t) {
     double seconds = (t.timescale > 0) ? (double)t.value / t.timescale : 0;
@@ -2943,10 +2945,6 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
                     [[NSApplication sharedApplication] sendAction:selectAllSel to:nil from:nil];
                 }
 
-                // Let selection register
-                [[NSRunLoop currentRunLoop] runUntilDate:
-                    [NSDate dateWithTimeIntervalSinceNow:0.15]];
-
                 // Add transition — FCP adds to all edit points when all clips selected
                 SEL addSel = @selector(addTransition:);
                 if ([timelineModule respondsToSelector:addSel]) {
@@ -2955,11 +2953,14 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
                     [[NSApplication sharedApplication] sendAction:addSel to:nil from:nil];
                 }
 
-                // Wait for transitions to appear
-                [[NSRunLoop currentRunLoop] runUntilDate:
-                    [NSDate dateWithTimeIntervalSinceNow:0.5]];
-
-                NSUInteger after = SpliceKit_transitionCount(timelineModule);
+                __block NSUInteger after = SpliceKit_transitionCount(timelineModule);
+                if (after == before) {
+                    // FCP may be asking whether to overlap clips with no media handles.
+                    SpliceKit_spinUntil(0.5, ^BOOL{
+                        after = SpliceKit_transitionCount(timelineModule);
+                        return after > before;
+                    });
+                }
                 NSUInteger added = (after > before) ? (after - before) : 0;
 
                 SpliceKit_log(@"[Transition] Added %lu transitions to all edit points (total: %lu)",
@@ -2998,8 +2999,6 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
                         [[NSApplication sharedApplication] sendAction:selectAtPlayhead to:nil from:nil];
                     }
                     autoSelected = YES;
-                    [[NSRunLoop currentRunLoop] runUntilDate:
-                        [NSDate dateWithTimeIntervalSinceNow:0.05]];
                     clip = SpliceKit_getSelectedTimelineItem(timelineModule);
                 }
 
@@ -3084,9 +3083,6 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
                         [[NSApplication sharedApplication] sendAction:selectAtPlayhead to:nil from:nil];
                         autoSelected = YES;
                     }
-                    // Let selection register
-                    [[NSRunLoop currentRunLoop] runUntilDate:
-                        [NSDate dateWithTimeIntervalSinceNow:0.05]];
                     // Re-read selection
                     if ([timelineModule respondsToSelector:selectedSel]) {
                         selectedItems = ((id (*)(id, SEL))objc_msgSend)(timelineModule, selectedSel);
@@ -7756,7 +7752,6 @@ static NSDictionary *SpliceKit_handleNativeCaptionsGenerate(NSDictionary *params
 }
 
 static NSDictionary *SpliceKit_handleNativeCaptionsVerify(NSDictionary *params) {
-    // Use FCP's allCaptions method on the sequence to find FFAnchoredCaption objects
     __block NSDictionary *result = nil;
 
     SpliceKit_executeOnMainThread(^{
@@ -7773,60 +7768,60 @@ static NSDictionary *SpliceKit_handleNativeCaptionsVerify(NSDictionary *params) 
                 return;
             }
 
-            NSMutableArray *captionInfos = [NSMutableArray array];
+            NSMutableArray<NSDictionary *> *captionInfos = [NSMutableArray array];
             Class captionClass = NSClassFromString(@"FFAnchoredCaption");
+            id primaryObject = ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject));
+            NSArray *items = ((id (*)(id, SEL))objc_msgSend)(primaryObject, @selector(containedItems));
+            SEL anchoredSel = @selector(anchoredItems);
+            SEL rangeSel = @selector(clippedRangeInContainerSpace:);
+            SEL textSel = @selector(text);
+            SEL displayNameSel = @selector(displayName);
 
-            // Try FFAnchoredSequence.allCaptions or captionsWithRoleUID:includingDisabled:
-            SEL allCaptionsSel = NSSelectorFromString(@"allCaptions");
-            id allCaptions = nil;
-            if ([sequence respondsToSelector:allCaptionsSel]) {
-                allCaptions = ((id (*)(id, SEL))objc_msgSend)(sequence, allCaptionsSel);
-            }
+            for (id item in items) {
+                if (![item respondsToSelector:anchoredSel]) continue;
+                id anchoredItems = ((id (*)(id, SEL))objc_msgSend)(item, anchoredSel);
+                for (id caption in anchoredItems) {
+                    if (![caption isKindOfClass:captionClass]) continue;
 
-            if (!allCaptions) {
-                // Fallback: check primaryObject's direct anchored items (non-recursive)
-                id primaryObject = ((id (*)(id, SEL))objc_msgSend)(sequence,
-                    NSSelectorFromString(@"primaryObject"));
-                if (primaryObject) {
-                    SEL anchoredSel = NSSelectorFromString(@"anchoredItems");
-                    if ([primaryObject respondsToSelector:anchoredSel]) {
-                        allCaptions = ((id (*)(id, SEL))objc_msgSend)(primaryObject, anchoredSel);
-                    }
-                }
-            }
-
-            // Process found items
-            if (allCaptions) {
-                NSArray *items = nil;
-                if ([allCaptions isKindOfClass:[NSArray class]]) {
-                    items = allCaptions;
-                } else if ([allCaptions isKindOfClass:[NSSet class]]) {
-                    items = [(NSSet *)allCaptions allObjects];
-                }
-
-                SEL textSel = NSSelectorFromString(@"text");
-                SEL displayNameSel = NSSelectorFromString(@"displayName");
-
-                for (id item in items) {
                     @try {
-                        BOOL isCaption = captionClass && [item isKindOfClass:captionClass];
-                        if (!isCaption) continue;
-
-                        NSString *text = [item respondsToSelector:textSel]
-                            ? ((id (*)(id, SEL))objc_msgSend)(item, textSel) : nil;
-                        NSString *name = [item respondsToSelector:displayNameSel]
-                            ? ((id (*)(id, SEL))objc_msgSend)(item, displayNameSel) : nil;
+                        NSString *text = [caption respondsToSelector:textSel]
+                            ? ((id (*)(id, SEL))objc_msgSend)(caption, textSel) : nil;
+                        NSString *name = [caption respondsToSelector:displayNameSel]
+                            ? ((id (*)(id, SEL))objc_msgSend)(caption, displayNameSel) : nil;
 
                         NSMutableDictionary *info = [NSMutableDictionary dictionary];
                         if (text) info[@"text"] = text;
                         if (name) info[@"displayName"] = name;
-                        info[@"class"] = NSStringFromClass([item class]);
+                        info[@"class"] = NSStringFromClass([caption class]);
+
+                        if ([caption respondsToSelector:rangeSel]) {
+                            @try {
+                                CMTimeRange range = ((CMTimeRange (*)(id, SEL, id))STRET_MSG)(
+                                    caption, rangeSel, primaryObject);
+                                if (CMTIME_IS_NUMERIC(range.start)) {
+                                    info[@"start"] = @(CMTimeGetSeconds(range.start));
+                                }
+                                if (CMTIME_IS_NUMERIC(range.duration)) {
+                                    info[@"duration"] = @(CMTimeGetSeconds(range.duration));
+                                }
+                            } @catch (NSException *e) {
+                                // Keep captions whose timing cannot be read in the primary storyline.
+                            }
+                        }
+
                         [captionInfos addObject:info];
                     } @catch (NSException *e) {
                         // Skip problematic items
                     }
                 }
             }
+
+            [captionInfos sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(
+                    NSDictionary *left, NSDictionary *right) {
+                NSNumber *leftStart = left[@"start"], *rightStart = right[@"start"];
+                if (!leftStart) return rightStart ? NSOrderedDescending : NSOrderedSame;
+                return rightStart ? [leftStart compare:rightStart] : NSOrderedAscending;
+            }];
 
             result = @{
                 @"status": @"ok",
@@ -7937,8 +7932,26 @@ NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
     SpliceKit_log(@"Scene detection complete: %lu changes found in %.1fs (%d frames sampled)",
                   (unsigned long)sceneChanges.count, duration, sampledFrames);
 
-    // If action is "markers" or "blade", apply them programmatically (no playhead movement)
-    if (([action isEqualToString:@"markers"] || [action isEqualToString:@"blade"]) && sceneChanges.count > 0) {
+    NSMutableDictionary *result = [@{
+        @"sceneChanges": sceneChanges,
+        @"count": @(sceneChanges.count),
+        @"duration": @(duration),
+        @"threshold": @(threshold),
+        @"action": action,
+        @"mediaFile": mediaURL.lastPathComponent ?: @"",
+    } mutableCopy];
+
+    if ([action isEqualToString:@"blade"]) {
+        NSMutableArray *times = [NSMutableArray arrayWithCapacity:sceneChanges.count];
+        for (NSDictionary *change in sceneChanges) [times addObject:change[@"time"]];
+        NSDictionary *blade = SpliceKit_handleBladeAtTimes(@{@"times": times});
+        result[@"applied"] = blade[@"applied"] ?: @0;
+        if (blade[@"undoSteps"]) result[@"undoSteps"] = blade[@"undoSteps"];
+        if (blade[@"error"]) {
+            // A string error would replace the whole result in the RPC wrapper.
+            result[@"error"] = @{@"code": @(-32000), @"message": blade[@"error"]};
+        }
+    } else if ([action isEqualToString:@"markers"] && sceneChanges.count > 0) {
         __block NSInteger applied = 0;
         SpliceKit_executeOnMainThread(^{
             @try {
@@ -7947,70 +7960,40 @@ NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
                 id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
                 if (!sequence) return;
 
-                if ([action isEqualToString:@"markers"]) {
-                    id root = [timeline respondsToSelector:@selector(rootItem)]
-                        ? ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(rootItem)) : nil;
-                    if (!root) return;
-                    CMTime timelineStart = SpliceKit_markerTimelineStart(root);
-                    CMTime frameDur = SpliceKit_readEditTime(sequence, @selector(frameDuration));
-                    if (!CMTIME_IS_NUMERIC(frameDur) || frameDur.value <= 0) frameDur = CMTimeMake(1, 24);
-                    SEL addSel = @selector(actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:);
-                    if (![sequence respondsToSelector:addSel]) {
-                        SpliceKit_log(@"Scene detection: sequence does not respond to actionAddMarkerToAnchoredObject:");
-                        return;
-                    }
+                id root = [timeline respondsToSelector:@selector(rootItem)]
+                    ? ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(rootItem)) : nil;
+                if (!root) return;
+                CMTime timelineStart = SpliceKit_markerTimelineStart(root);
+                CMTime frameDur = SpliceKit_readEditTime(sequence, @selector(frameDuration));
+                if (!CMTIME_IS_NUMERIC(frameDur) || frameDur.value <= 0) frameDur = CMTimeMake(1, 24);
+                SEL addSel = @selector(actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:);
+                if (![sequence respondsToSelector:addSel]) {
+                    SpliceKit_log(@"Scene detection: sequence does not respond to actionAddMarkerToAnchoredObject:");
+                    return;
+                }
 
-                    typedef BOOL (*AddMarkerFn)(id, SEL, id, BOOL, BOOL, CMTimeRange, NSError **);
-                    AddMarkerFn addMarker = (AddMarkerFn)objc_msgSend;
+                typedef BOOL (*AddMarkerFn)(id, SEL, id, BOOL, BOOL, CMTimeRange, NSError **);
+                AddMarkerFn addMarker = (AddMarkerFn)objc_msgSend;
 
-                    for (NSDictionary *sc in sceneChanges) {
-                        double t = [sc[@"time"] doubleValue];
-                        CMTime time = CMTimeAdd(timelineStart, CMTimeMakeWithSeconds(t, frameDur.timescale));
-                        id targetClip = nil;
-                        CMTimeRange range = SpliceKit_projectMarkerRange(root, time, frameDur, &targetClip);
-                        if (!CMTIMERANGE_IS_VALID(range)) continue;
-                        NSError *err = nil;
-                        BOOL ok = addMarker(sequence, addSel, targetClip, NO, NO, range, &err);
-                        if (ok) applied++;
-                        else SpliceKit_log(@"Scene marker failed at %.2fs: %@", t, err);
-                    }
-                } else {
-                    // Blade: seek + blade (still needs playhead for blade action)
-                    for (NSDictionary *sc in sceneChanges) {
-                        double t = [sc[@"time"] doubleValue];
-                        SpliceKit_handlePlaybackSeek(@{@"seconds": @(t)});
-                        [NSThread sleepForTimeInterval:0.03];
-                        SpliceKit_handleTimelineAction(@{@"action": @"blade"});
-                        applied++;
-                    }
+                for (NSDictionary *sc in sceneChanges) {
+                    double t = [sc[@"time"] doubleValue];
+                    CMTime time = CMTimeAdd(timelineStart, CMTimeMakeWithSeconds(t, frameDur.timescale));
+                    id targetClip = nil;
+                    CMTimeRange range = SpliceKit_projectMarkerRange(root, time, frameDur, &targetClip);
+                    if (!CMTIMERANGE_IS_VALID(range)) continue;
+                    NSError *err = nil;
+                    BOOL ok = addMarker(sequence, addSel, targetClip, NO, NO, range, &err);
+                    if (ok) applied++;
+                    else SpliceKit_log(@"Scene marker failed at %.2fs: %@", t, err);
                 }
             } @catch (NSException *e) {
                 SpliceKit_log(@"Scene action error: %@", e.reason);
             }
         });
-        // Update count with actually applied
-        if (applied > 0) {
-            NSMutableDictionary *mutableResult = [NSMutableDictionary dictionaryWithDictionary:@{
-                @"sceneChanges": sceneChanges,
-                @"count": @(sceneChanges.count),
-                @"applied": @(applied),
-                @"duration": @(duration),
-                @"threshold": @(threshold),
-                @"action": action,
-                @"mediaFile": mediaURL.lastPathComponent ?: @"",
-            }];
-            return mutableResult;
-        }
+        if (applied > 0) result[@"applied"] = @(applied);
     }
 
-    return @{
-        @"sceneChanges": sceneChanges,
-        @"count": @(sceneChanges.count),
-        @"duration": @(duration),
-        @"threshold": @(threshold),
-        @"action": action,
-        @"mediaFile": mediaURL.lastPathComponent ?: @"",
-    };
+    return result;
 }
 
 #pragma mark - Effects Browse & Apply Handlers
@@ -11978,292 +11961,219 @@ void SpliceKit_installEffectDragAsAdjustmentClip(void) {
 // on the pasteboard (from generate_captions, paste_fcpxml, etc.), paste actions
 // silently ignore it because hasEdits: returns NO for FCPXML.
 //
-// This swizzle intercepts paste actions and transparently converts FCPXML to
-// native clipboard format:
-//
-// 1. Check if pasteboard has FCPXML but no native edits
-// 2. Check cache — if we've converted this exact FCPXML before, use cached data
-// 3. Freeze screen updates to hide the project switch
-// 4. Import FCPXML via FFXMLTranslationTask (creates temp project)
-// 5. Load temp project, selectAll + copy (creates native clipboard data)
-// 6. Cache the native data for future pastes
-// 7. Restore playhead position, switch back to user's project
-// 8. Unfreeze screen, call original paste (now finds native data)
-// 9. Clean up temp project
-//
-// The shared conversion function SpliceKit_convertFCPXMLToNativeClipboard() can
-// also be called directly by the caption system to avoid duplicating the pipeline.
+// For an XML-only paste, reuse cached native data or import a temporary project
+// into the active sequence's library. Copy its items directly without opening
+// the project, then trash it and call the original paste in the same undo group.
 
 static IMP sOrigPasteAnchored = NULL;
 static IMP sOrigPaste = NULL;
 static NSCache *sFCPXMLNativeCache = nil;
 
-// --- Shared FCPXML-to-native conversion function ---
-// Returns YES if native clipboard data is now on the pasteboard.
-// Can be called from the paste swizzle or directly from the caption pipeline.
-// Must be called on the main thread.
-BOOL SpliceKit_convertFCPXMLToNativeClipboard(void) {
-    NSPasteboard *pb = [NSPasteboard generalPasteboard];
-    Class ffpbClass = objc_getClass("FFPasteboard");
+static BOOL SpliceKit_convertFCPXMLToNativeClipboard(NSPasteboard *pb, id ffPasteboard, id sequence) {
+    NSString *nativeType = @"com.apple.flexo.proFFPasteboardUTI";
+    NSString *genericType = nil, *currentType = nil;
+    NSData *originalGeneric = nil, *originalCurrent = nil;
+    NSPasteboard *importPasteboard = nil;
+    id library = nil, project = nil;
+    BOOL changedPasteboard = NO, success = NO;
 
-    // --- Already have native data? Nothing to do. ---
-    if (ffpbClass) {
-        id ffpb = ((SpliceKitInitSend1)objc_msgSend)([ffpbClass alloc],
-            NSSelectorFromString(@"initWithName:"), NSPasteboardNameGeneral);
-        if (((BOOL (*)(id, SEL, BOOL))objc_msgSend)(ffpb, NSSelectorFromString(@"hasEdits:"), NO))
-            return YES; // native data already present
-    }
+    @try {
+        if (((BOOL (*)(id, SEL, BOOL))objc_msgSend)(ffPasteboard, @selector(hasEdits:), NO)) return YES;
+        SEL containsXMLSel = @selector(containsXML);
+        if (![pb respondsToSelector:containsXMLSel] ||
+            !((BOOL (*)(id, SEL))objc_msgSend)(pb, containsXMLSel)) return NO;
 
-    // --- Check for FCPXML ---
-    SEL containsXMLSel = NSSelectorFromString(@"containsXML");
-    if (![pb respondsToSelector:containsXMLSel]) return NO;
-    if (!((BOOL (*)(id, SEL))objc_msgSend)(pb, containsXMLSel)) return NO;
-
-    NSString *xmlString = [pb stringForType:
-        ((id (*)(id, SEL))objc_msgSend)(objc_getClass("IXXMLPasteboardType"),
-            NSSelectorFromString(@"generic"))];
-    if (!xmlString || xmlString.length == 0) return NO;
-
-    SpliceKit_log(@"[FCPXMLPaste] FCPXML detected — converting to native format");
-
-    // --- Improvement #6: Check cache by content hash ---
-    // Key = libraryUUID + SHA256(xml) to avoid stale cross-library entries
-    NSString *cacheKey = nil;
-    if (sFCPXMLNativeCache) {
-        // Get current library UUID for cache key
-        NSString *libUUID = @"";
-        id activeLibs = SpliceKit_activeLibraries();
-        if (activeLibs && [(NSArray *)activeLibs count] > 0) {
-            id lib = [(NSArray *)activeLibs objectAtIndex:0];
-            SEL pidSel = NSSelectorFromString(@"persistentID");
-            if ([lib respondsToSelector:pidSel])
-                libUUID = ((id (*)(id, SEL))objc_msgSend)(lib, pidSel) ?: @"";
+        library = ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(library));
+        if (!library) {
+            SpliceKit_log(@"[FCPXMLPaste] No active sequence library");
+            return NO;
         }
-        // Simple hash — FNV-1a on the XML bytes
-        const char *utf8 = xmlString.UTF8String;
-        uint64_t hash = 14695981039346656037ULL;
-        while (*utf8) { hash ^= (uint8_t)*utf8++; hash *= 1099511628211ULL; }
-        cacheKey = [NSString stringWithFormat:@"%@_%llx", libUUID, hash];
 
-        NSData *cached = [sFCPXMLNativeCache objectForKey:cacheKey];
-        if (cached) {
-            SpliceKit_log(@"[FCPXMLPaste] Cache hit — writing %lu bytes to pasteboard",
-                (unsigned long)cached.length);
-            [pb clearContents];
-            [pb setData:cached forType:@"com.apple.flexo.proFFPasteboardUTI"];
-            return YES;
-        }
-    }
+        Class xmlType = objc_getClass("IXXMLPasteboardType");
+        genericType = ((id (*)(id, SEL))objc_msgSend)(xmlType, @selector(generic));
+        currentType = ((id (*)(id, SEL))objc_msgSend)(xmlType, @selector(current));
+        NSString *xml = genericType ? [pb stringForType:genericType] : nil;
+        if (!xml.length && currentType) xml = [pb stringForType:currentType];
+        if (!xml.length) return NO;
+        originalGeneric = genericType ? [pb dataForType:genericType] : nil;
+        originalCurrent = currentType ? [pb dataForType:currentType] : nil;
 
-    // --- Save user's current state ---
-    id userSequence = nil;
-    NSString *userSequenceName = nil;
-    SpliceKit_CMTime savedPlayhead = {0, 600, 1, 0}; // default: 0s
-    {
-        id tm = SpliceKit_getActiveTimelineModule();
-        if (tm) {
-            userSequence = ((id (*)(id, SEL))objc_msgSend)(tm, NSSelectorFromString(@"sequence"));
-            if (userSequence) {
-                userSequenceName = ((id (*)(id, SEL))objc_msgSend)(userSequence,
-                    NSSelectorFromString(@"displayName"));
-            }
-            // Improvement #10: Save playhead position for restore after switch-back
-            SEL playheadSel = NSSelectorFromString(@"playheadTime");
-            if ([tm respondsToSelector:playheadSel]) {
-                savedPlayhead = ((SpliceKit_CMTime (*)(id, SEL))objc_msgSend)(tm, playheadSel);
+        NSString *cacheKey = nil;
+        if (sFCPXMLNativeCache) {
+            id libraryID = ((id (*)(id, SEL))objc_msgSend)(library, @selector(persistentID));
+            const char *utf8 = xml.UTF8String;
+            uint64_t hash = 14695981039346656037ULL;
+            while (*utf8) { hash ^= (uint8_t)*utf8++; hash *= 1099511628211ULL; }
+            cacheKey = [NSString stringWithFormat:@"%@_%llx", libraryID, (unsigned long long)hash];
+            NSData *cached = [sFCPXMLNativeCache objectForKey:cacheKey];
+            if (cached) {
+                changedPasteboard = YES;
+                [pb clearContents];
+                success = [pb setData:cached forType:nativeType];
+                return success;
             }
         }
-    }
-    if (!userSequence) {
-        SpliceKit_log(@"[FCPXMLPaste] No active timeline");
-        return NO;
-    }
 
-    // --- Inject unique project name for reliable lookup ---
-    NSString *tempProjectName = [NSString stringWithFormat:@"_SKPaste_%u",
-        arc4random() % 100000];
-    NSRegularExpression *projRegex = [NSRegularExpression
-        regularExpressionWithPattern:@"<project\\s+name=\"[^\"]*\""
-        options:0 error:nil];
-    xmlString = [projRegex stringByReplacingMatchesInString:xmlString
-        options:0 range:NSMakeRange(0, xmlString.length)
-        withTemplate:[NSString stringWithFormat:@"<project name=\"%@\"", tempProjectName]];
+        uint64_t projectID;
+        arc4random_buf(&projectID, sizeof(projectID));
+        NSString *projectName = [NSString stringWithFormat:@"_SKPaste_%llu", (unsigned long long)projectID];
+        NSRegularExpression *projRegex = [NSRegularExpression
+            regularExpressionWithPattern:@"<project\\s+name=\"[^\"]*\"" options:0 error:nil];
+        xml = [projRegex stringByReplacingMatchesInString:xml options:0
+            range:NSMakeRange(0, xml.length)
+            withTemplate:[NSString stringWithFormat:@"<project name=\"%@\"", projectName]];
 
-    SpliceKit_log(@"[FCPXMLPaste] Importing as: %@", tempProjectName);
+        importPasteboard = [NSPasteboard pasteboardWithUniqueName];
+        NSData *xmlData = [xml dataUsingEncoding:NSUTF8StringEncoding];
+        if (genericType) [importPasteboard setData:xmlData forType:genericType];
+        if (currentType) [importPasteboard setData:xmlData forType:currentType];
 
-    // --- Improvement #3: Freeze screen updates to hide project switch ---
-    // NSDisableScreenUpdates() is deprecated but functional. Safety timeout
-    // ensures screen unfreezes even if the pipeline hangs.
-    NSDisableScreenUpdates();
-    __block BOOL screenFrozen = YES;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC),
-        dispatch_get_main_queue(), ^{
-        if (screenFrozen) {
-            NSEnableScreenUpdates();
-            SpliceKit_log(@"[FCPXMLPaste] Safety: unfroze screen after timeout");
+        Class taskClass = objc_getClass("FFXMLTranslationTask");
+        Class optionsClass = objc_getClass("FFXMLImportOptions");
+        id task = ((SpliceKitInitSend1)objc_msgSend)([taskClass alloc],
+            @selector(initForPasteboard:), importPasteboard);
+        id options = [[optionsClass alloc] init];
+        if (!task || !options) {
+            SpliceKit_log(@"[FCPXMLPaste] Could not initialize FCPXML import");
+            return NO;
         }
-    });
+        NSError *parseError = ((id (*)(id, SEL))objc_msgSend)(task, @selector(error));
+        if (parseError) {
+            SpliceKit_log(@"[FCPXMLPaste] FCPXML parse error: %@", parseError.localizedDescription);
+            return NO;
+        }
 
-    BOOL success = NO;
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(options, @selector(setIncrementalImport:), YES);
+        ((void (*)(id, SEL, int))objc_msgSend)(options, @selector(setConflictResolutionType:), 3);
+        ((void (*)(id, SEL, id))objc_msgSend)(options, @selector(setLibrary:), library);
 
-    // --- Import FCPXML ---
-    NSDictionary *importResult = SpliceKit_handlePasteboardImportXML(@{@"xml": xmlString});
-    if (importResult[@"error"]) {
-        SpliceKit_log(@"[FCPXMLPaste] Import failed: %@", importResult[@"error"]);
-        goto cleanup;
-    }
-
-    // --- Find temp project by unique name ---
-    {
-        __block id tempSeq = nil;
-        for (int attempt = 0; attempt < 30 && !tempSeq; attempt++) {
-            [[NSRunLoop currentRunLoop] runUntilDate:
-                [NSDate dateWithTimeIntervalSinceNow:0.2]];
-            id libs = SpliceKit_activeLibraries();
-            if (!libs || ![(NSArray *)libs count]) continue;
-            id lib = [(NSArray *)libs objectAtIndex:0];
-            id seqs = ((id (*)(id, SEL))objc_msgSend)(lib,
-                NSSelectorFromString(@"_deepLoadedSequences"));
-            if (!seqs) continue;
-            for (id seq in (NSSet *)seqs) {
-                NSString *name = ((id (*)(id, SEL))objc_msgSend)(seq,
-                    NSSelectorFromString(@"displayName"));
-                if (name && [name isEqualToString:tempProjectName]) {
-                    tempSeq = seq;
+        @try {
+            // A nil delegate skips the animated progress sheet.
+            BOOL imported = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(
+                task, @selector(importClipsWithOptions:taskDelegate:), options, nil);
+            if (!imported) {
+                // The dialog-capable importer only targets the first active library.
+                if (library != [SpliceKit_activeLibraries() firstObject]) {
+                    SpliceKit_log(@"[FCPXMLPaste] Fallback would import into another library");
+                    return NO;
+                }
+                changedPasteboard = YES;
+                NSDictionary *result = SpliceKit_handlePasteboardImportXML(@{@"xml": xml});
+                if (result[@"error"]) {
+                    SpliceKit_log(@"[FCPXMLPaste] Import failed: %@", result[@"error"]);
+                    return NO;
+                }
+            }
+        } @finally {
+            // An unsuccessful import may still have created the project.
+            id sequences = ((id (*)(id, SEL))objc_msgSend)(library, @selector(_deepLoadedSequences));
+            for (id match in sequences) {
+                NSString *name = ((id (*)(id, SEL))objc_msgSend)(match, @selector(displayName));
+                if ([name isEqualToString:projectName]) {
+                    project = SpliceKit_projectSequence(match);
                     break;
                 }
             }
         }
-        if (!tempSeq) {
-            SpliceKit_log(@"[FCPXMLPaste] Temp project '%@' not found", tempProjectName);
-            goto cleanup;
+        if (!project) {
+            SpliceKit_log(@"[FCPXMLPaste] Temporary project '%@' not found", projectName);
+            return NO;
         }
 
-        SpliceKit_log(@"[FCPXMLPaste] Found temp project: %@", tempProjectName);
-
-        // --- Load temp project ---
-        id appDelegate = [NSApp delegate];
-        id editorContainer = ((id (*)(id, SEL))objc_msgSend)(appDelegate,
-            NSSelectorFromString(@"activeEditorContainer"));
-        if (!editorContainer) goto cleanup;
-
-        ((void (*)(id, SEL, id))objc_msgSend)(editorContainer,
-            NSSelectorFromString(@"loadEditorForSequence:"), tempSeq);
-
-        BOOL tempLoaded = NO;
-        for (int i = 0; i < 50 && !tempLoaded; i++) {
-            [[NSRunLoop currentRunLoop] runUntilDate:
-                [NSDate dateWithTimeIntervalSinceNow:0.2]];
-            id tm = SpliceKit_getActiveTimelineModule();
-            if (!tm) continue;
-            id seq = ((id (*)(id, SEL))objc_msgSend)(tm, NSSelectorFromString(@"sequence"));
-            if (!seq) continue;
-            NSString *name = ((id (*)(id, SEL))objc_msgSend)(seq, NSSelectorFromString(@"displayName"));
-            if (name && [name isEqualToString:tempProjectName]) tempLoaded = YES;
-        }
-        if (!tempLoaded) {
-            SpliceKit_log(@"[FCPXMLPaste] Failed to load temp project");
-            ((void (*)(id, SEL, id))objc_msgSend)(editorContainer,
-                NSSelectorFromString(@"loadEditorForSequence:"), userSequence);
-            [[NSRunLoop currentRunLoop] runUntilDate:
-                [NSDate dateWithTimeIntervalSinceNow:0.5]];
-            goto cleanup;
-        }
-
-        [[NSRunLoop currentRunLoop] runUntilDate:
-            [NSDate dateWithTimeIntervalSinceNow:0.5]];
-
-        // --- Copy to native clipboard format ---
-        [[NSApplication sharedApplication] sendAction:NSSelectorFromString(@"selectAll:")
-                                                   to:nil from:nil];
-        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
-        [[NSApplication sharedApplication] sendAction:NSSelectorFromString(@"copy:")
-                                                   to:nil from:nil];
-        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
-        SpliceKit_log(@"[FCPXMLPaste] Copied items to native clipboard");
-
-        // --- Improvement #6: Cache the native data ---
-        if (sFCPXMLNativeCache && cacheKey) {
-            NSData *nativeData = [pb dataForType:@"com.apple.flexo.proFFPasteboardUTI"];
-            if (nativeData) {
-                [sFCPXMLNativeCache setObject:nativeData forKey:cacheKey cost:nativeData.length];
-                SpliceKit_log(@"[FCPXMLPaste] Cached %lu bytes for future use",
-                    (unsigned long)nativeData.length);
+        id primary = ((id (*)(id, SEL))objc_msgSend)(project, @selector(primaryObject));
+        NSArray *items = ((id (*)(id, SEL))objc_msgSend)(primary, @selector(containedItems));
+        NSMutableArray *selection = [NSMutableArray arrayWithCapacity:items.count];
+        for (id item in items) {
+            SpliceKit_CMTimeRange range = ((SpliceKit_CMTimeRange (*)(id, SEL))STRET_MSG)(
+                item, @selector(clippedRange));
+            id rangeObject = SpliceKit_mediaRangeObject(item, range);
+            if (!rangeObject) {
+                SpliceKit_log(@"[FCPXMLPaste] Could not prepare a clip for copying");
+                return NO;
             }
+            [selection addObject:rangeObject];
+        }
+        if (selection.count == 0) {
+            SpliceKit_log(@"[FCPXMLPaste] Temporary project contains no clips to copy");
+            return NO;
         }
 
-        // --- Switch back to user's project ---
-        ((void (*)(id, SEL, id))objc_msgSend)(editorContainer,
-            NSSelectorFromString(@"loadEditorForSequence:"), userSequence);
-
-        BOOL userLoaded = NO;
-        for (int i = 0; i < 50 && !userLoaded; i++) {
-            [[NSRunLoop currentRunLoop] runUntilDate:
-                [NSDate dateWithTimeIntervalSinceNow:0.2]];
-            id tm = SpliceKit_getActiveTimelineModule();
-            if (!tm) continue;
-            id seq = ((id (*)(id, SEL))objc_msgSend)(tm, NSSelectorFromString(@"sequence"));
-            if (!seq) continue;
-            NSString *name = ((id (*)(id, SEL))objc_msgSend)(seq, NSSelectorFromString(@"displayName"));
-            if (name && [name isEqualToString:userSequenceName]) userLoaded = YES;
+        changedPasteboard = YES;
+        BOOL copied = ((BOOL (*)(id, SEL, id, CMTimeRange, id))objc_msgSend)(
+            project, @selector(copyWithSelection:selectedRange:toPasteboard:),
+            selection, kCMTimeRangeInvalid, ffPasteboard);
+        NSData *nativeData = copied ? [pb dataForType:nativeType] : nil;
+        if (!nativeData.length) {
+            SpliceKit_log(@"[FCPXMLPaste] Could not copy clips to the native pasteboard");
+            return NO;
         }
-
-        [[NSRunLoop currentRunLoop] runUntilDate:
-            [NSDate dateWithTimeIntervalSinceNow:0.2]];
-
-        // --- Improvement #10: Restore playhead position ---
-        {
-            id tm = SpliceKit_getActiveTimelineModule();
-            if (tm) {
-                SEL setSel = NSSelectorFromString(@"setPlayheadTime:");
-                if ([tm respondsToSelector:setSel]) {
-                    ((void (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(tm, setSel, savedPlayhead);
-                }
-            }
-        }
-
-        // --- Clean up temp project ---
+        if (cacheKey) [sFCPXMLNativeCache setObject:nativeData forKey:cacheKey cost:nativeData.length];
+        success = YES;
+    } @catch (NSException *e) {
+        SpliceKit_log(@"[FCPXMLPaste] Conversion failed: %@", e.reason);
+    } @finally {
         @try {
-            SEL delSel = NSSelectorFromString(@"deleteSequence:");
-            id tm = SpliceKit_getActiveTimelineModule();
-            if (tm && [tm respondsToSelector:delSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(tm, delSel, tempSeq);
+            @try {
+                if (project) {
+                    id record = ((id (*)(id, SEL))objc_msgSend)(project, @selector(targetSequenceRecord));
+                    NSError *error = nil;
+                    BOOL trashed = ((BOOL (*)(id, SEL, id, id, NSError **))objc_msgSend)(
+                        library, @selector(actionMoveLibraryItemToTrash:actionName:error:),
+                        record, @"Paste", &error);
+                    if (!trashed) SpliceKit_log(@"[FCPXMLPaste] Could not trash temporary project: %@", error);
+                }
+            } @finally {
+                [importPasteboard releaseGlobally];
             }
         } @catch (NSException *e) {
-            SpliceKit_log(@"[FCPXMLPaste] Cleanup error: %@", e);
+            success = NO;
+            SpliceKit_log(@"[FCPXMLPaste] Cleanup failed: %@", e.reason);
         }
-
-        success = YES;
-        SpliceKit_log(@"[FCPXMLPaste] Conversion complete — native data on pasteboard");
-    }
-
-cleanup:
-    // --- Improvement #3: Unfreeze screen ---
-    if (screenFrozen) {
-        screenFrozen = NO;
-        NSEnableScreenUpdates();
+        if (!success && changedPasteboard) {
+            @try {
+                [pb clearContents];
+                if (originalGeneric) [pb setData:originalGeneric forType:genericType];
+                if (originalCurrent) [pb setData:originalCurrent forType:currentType];
+            } @catch (NSException *e) {
+                SpliceKit_log(@"[FCPXMLPaste] Could not restore original FCPXML: %@", e.reason);
+            }
+        }
     }
 
     return success;
 }
 
-// --- Generic paste swizzle handler (shared by pasteAnchored: and paste:) ---
 static void SpliceKit_handleFCPXMLPaste(id self, SEL _cmd, id sender, IMP original) {
-    SpliceKit_log(@"[FCPXMLPaste] Swizzle ENTERED for %@", NSStringFromSelector(_cmd));
-    // Check if FCPXML needs conversion
-    Class ffpbClass = objc_getClass("FFPasteboard");
-    if (ffpbClass) {
-        id ffpb = ((SpliceKitInitSend1)objc_msgSend)([ffpbClass alloc],
-            NSSelectorFromString(@"initWithName:"), NSPasteboardNameGeneral);
-        if (!((BOOL (*)(id, SEL, BOOL))objc_msgSend)(ffpb, NSSelectorFromString(@"hasEdits:"), NO)) {
-            // No native data — try FCPXML conversion
-            SpliceKit_convertFCPXMLToNativeClipboard();
-        }
+    Class pasteboardClass = objc_getClass("FFPasteboard");
+    id ffPasteboard = ((SpliceKitInitSend1)objc_msgSend)([pasteboardClass alloc],
+        @selector(initWithName:), NSPasteboardNameGeneral);
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    SEL containsXMLSel = @selector(containsXML);
+    if (!ffPasteboard ||
+        ((BOOL (*)(id, SEL, BOOL))objc_msgSend)(ffPasteboard, @selector(hasEdits:), NO) ||
+        ![pb respondsToSelector:containsXMLSel] ||
+        !((BOOL (*)(id, SEL))objc_msgSend)(pb, containsXMLSel)) {
+        ((void (*)(id, SEL, id))original)(self, _cmd, sender);
+        return;
     }
-    ((void (*)(id, SEL, id))original)(self, _cmd, sender);
+
+    id timeline = SpliceKit_getActiveTimelineModule();
+    id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
+    id undoHandler = [sequence respondsToSelector:@selector(undoHandler)]
+        ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(undoHandler)) : nil;
+    NSUndoManager *undo = [undoHandler respondsToSelector:@selector(undoManager)]
+        ? ((id (*)(id, SEL))objc_msgSend)(undoHandler, @selector(undoManager)) : nil;
+
+    [undo beginUndoGrouping];
+    @try {
+        SpliceKit_convertFCPXMLToNativeClipboard(pb, ffPasteboard, sequence);
+        ((void (*)(id, SEL, id))original)(self, _cmd, sender);
+        [undo setActionName:@"Paste"];
+    } @finally {
+        [undo endUndoGrouping];
+    }
 }
 
-// --- Improvement #8: Swizzle both pasteAnchored: and paste: ---
 static void SpliceKit_swizzled_pasteAnchored(id self, SEL _cmd, id sender) {
     SpliceKit_handleFCPXMLPaste(self, _cmd, sender, sOrigPasteAnchored);
 }
@@ -12279,7 +12189,6 @@ void SpliceKit_installFCPXMLPasteSwizzle(void) {
         return;
     }
 
-    // Improvement #6: Initialize cache (50MB limit)
     sFCPXMLNativeCache = [[NSCache alloc] init];
     sFCPXMLNativeCache.totalCostLimit = 50 * 1024 * 1024;
 
@@ -12292,7 +12201,7 @@ void SpliceKit_installFCPXMLPasteSwizzle(void) {
         SpliceKit_log(@"[FCPXMLPaste] Swizzled -[FFAnchoredTimelineModule pasteAnchored:]");
     }
 
-    // Improvement #8: Swizzle paste: (insert paste)
+    // Swizzle paste: (insert paste)
     SEL pasteSel = NSSelectorFromString(@"paste:");
     Method pasteMethod = class_getInstanceMethod(tlClass, pasteSel);
     if (pasteMethod) {

@@ -142,6 +142,8 @@ void SpliceKit_executeOnMainThread(dispatch_block_t block) {
                 // still be writing. The dispatcher also checks the sticky status.
                 SpliceKit_raiseRPCWaitTimeout();
             }
+            // Other callers have no error path and read what the running block writes.
+            if (!cancelled) dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
             return;
         }
         // The block finished at the deadline; the atomic read already observed

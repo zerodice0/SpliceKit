@@ -325,7 +325,7 @@ Panel features:
 - Result count with prev/next navigation (Cmd+F to focus search)
 
 Deleting words or silences performs: one ripple delete of all their ranges, undone by a single undo
-Moving words performs: blade + cut at source -> move playhead -> paste at destination
+Moving words performs: one edit that reorders their clips, undone by a single undo
 
 ## Transitions
 ```
@@ -883,15 +883,13 @@ export_captions_srt(path="/tmp/captions.srt")      # export SRT subtitles
 export_captions_txt(path="/tmp/captions.txt")      # export plain text
 ```
 
-Generates word-by-word highlighted, animated caption titles as FCPXML. The pipeline:
-1. Imports FCPXML into a temp project (resolves Motion template)
-2. Copies titles from temp project to clipboard (native format)
-3. Pastes as connected storyline onto the user's actual timeline
-4. Applies position offset via ObjC transform (not FCPXML adjust-transform)
-5. Self-verifies: inspects first title's CHChannelText for text/font/size
-6. Cleans up the temp project
+Generates word-by-word highlighted caption titles. The pipeline:
+1. Loads the Motion title template once and sets the position
+2. Sets each caption's text on it and adds a copy to a connected storyline
+3. Connects the storyline to the user's timeline, replacing earlier captions
+4. Self-verifies: reads the first title's text/font/size back
 
-No drag-and-drop, no dialogs, captions land directly on the user's timeline.
+This is one edit with one undo step. The playhead and clipboard stay unchanged.
 
 **Style presets** (13 built-in): `bold_pop`, `neon_glow`, `clean_minimal`, `handwritten`,
 `gradient_fire`, `outline_bold`, `shadow_deep`, `karaoke`, `typewriter`, `bounce_fun`,

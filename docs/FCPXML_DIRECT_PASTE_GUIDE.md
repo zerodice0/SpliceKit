@@ -1,9 +1,7 @@
 # FCPXML Direct Paste — Technical Guide
 
-> **Status**: WIP (pipeline working end-to-end in logs, visual paste verification pending)
+> **Status**: Working, verified on FCP 13.0.1
 > **Added**: April 2026, FCP 12.0, macOS Sequoia 15.4
-> **Improvements**: Screen freeze (#3), caching (#6), consolidated function (#7),
-> paste: support (#8), playhead restore (#10) — all implemented
 
 ---
 
@@ -42,58 +40,51 @@ User calls paste_fcpxml() or timeline_action("pasteAsConnected") / ("paste")
         → Check cache (FNV-1a hash of XML + library UUID)
           → HIT: write cached native data to pasteboard, return YES
           → MISS: continue with import pipeline
-        → Save playhead position
-        → Freeze screen (NSDisableScreenUpdates + 8s safety timeout)
         → Inject unique project name (_SKPaste_XXXXX)
-        → Import via FFXMLTranslationTask
-        → Poll _deepLoadedSequences for new project (by name)
-        → loadEditorForSequence: → switch to temp project
-        → selectAll: + copy: → native data on pasteboard
+        → Import via FFXMLTranslationTask from a private pasteboard
+        → Find the new project in _deepLoadedSequences (by name)
+        → copyWithSelection:selectedRange:toPasteboard: → native data on pasteboard
         → Cache the native data for future pastes
-        → Switch back to user project, restore playhead
-        → Clean up temp project
-        → Unfreeze screen
+        → Move the temp project to the library's trash
       → Call original paste (now finds native data)
 ```
 
+The conversion and the paste share one undo group, so one Undo reverses both.
+
 ### Key Design Decisions
 
-**Shared conversion function** (`SpliceKit_convertFCPXMLToNativeClipboard`)
-
-The core conversion logic is a standalone function callable from both the
-paste swizzles and the caption system. Declared in `SpliceKit.h` for use
-by `SpliceKitCaptionPanel.m`. Returns YES if native data is on the pasteboard.
-
-**Both paste modes swizzled** (Improvement #8)
+**Both paste modes swizzled**
 
 `pasteAnchored:` (paste as connected) and `paste:` (insert paste) are both
 swizzled through a shared handler `SpliceKit_handleFCPXMLPaste()`. Both go
 through the same `_addItemsWithPasteboard:` internal path with different
 `pasteMode` values.
 
-**Screen freeze** (Improvement #3)
+**The temporary project is never opened**
 
-`NSDisableScreenUpdates()` hides the brief project switch flicker. A
-`dispatch_after` safety timeout of 8 seconds ensures the screen unfreezes
-even if the pipeline hangs.
+`copyWithSelection:selectedRange:toPasteboard:` works on a project that is not in
+the timeline, so there is no project switch, screen flicker or playhead change.
+`_deepLoadedSequences` returns two objects with the project's name: the project
+and an empty reference clip to it. `SpliceKit_projectSequence()` resolves either
+one to the project. Copying from the reference clip gives an empty result.
 
-**Caching** (Improvement #6)
+**No progress sheet**
+
+`importClipsWithOptions:taskDelegate:` with a nil delegate skips the animated
+progress sheet, which takes longer than the import. If that import is refused, the
+conversion retries through the normal path, where FCP can ask its questions.
+
+**Caching**
 
 Native clipboard data is cached in an `NSCache` keyed by `libraryUUID_hash`.
 The FNV-1a hash of the FCPXML string provides fast, collision-resistant
 lookup. Cache has a 50MB cost limit (~3,000 typical clips). Repeat pastes
 of the same FCPXML skip the entire import pipeline.
 
-**Playhead restoration** (Improvement #10)
-
-The playhead position is saved before the project switch and restored after
-switching back, ensuring pastes land at the expected timeline position.
-
 **Swizzle point: `pasteAnchored:`/`paste:` not `editsFromPasteboard:`**
 
 `editsFromPasteboard:` is called while holding FFModelLock's write lock.
-Switching projects while holding that lock would deadlock. The paste methods
-are called before the lock, giving us freedom to switch projects.
+The paste methods run before the lock is taken, so they can import.
 
 **Unique project name injection**
 
@@ -102,19 +93,8 @@ regex before import. This ensures we find our exact temp project in
 `_deepLoadedSequences`, even when the library contains dozens of old
 temp projects from previous caption runs.
 
-**Run loop pumping instead of sleep**
-
-The swizzle runs on the main thread. Using `[NSThread sleep:]` would block
-the run loop and prevent FCP from processing the import. We use
-`[[NSRunLoop currentRunLoop] runUntilDate:]` to pump events between polls.
-
-### Consolidation with Caption System (Improvement #7)
-
-`addCaptionTitlesDirectlyToTimeline` in `SpliceKitCaptionPanel.m` has its own
-import-switch-copy-paste pipeline. It can be refactored to use the shared
-`SpliceKit_convertFCPXMLToNativeClipboard()`, keeping only the caption-specific
-post-processing (position offset, text verification). See the NOTE comment
-at the top of that method for the refactoring plan.
+Captions do not use this path. They are created in place through
+`Sources/SpliceKitTimelineEdit.h`.
 
 ## FCP Internal Architecture (from decompilation)
 

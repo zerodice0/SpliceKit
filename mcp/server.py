@@ -2939,11 +2939,9 @@ def delete_transcript_words(start_index: int, count: int) -> str:
 def move_transcript_words(start_index: int, count: int, dest_index: int) -> str:
     """Move words in the transcript to a new position, which reorders clips on the timeline.
 
-    This performs a cut-and-paste on the timeline:
-    1. Blades at source start/end to isolate the segment
-    2. Cuts the segment
-    3. Moves playhead to the destination position
-    4. Pastes the segment
+    The video for the words is cut out and inserted at the destination in one
+    edit with one undo step. Connected clips move with it, and the playhead,
+    selection and clipboard stay unchanged.
 
     Args:
         start_index: Index of the first word to move
@@ -5603,14 +5601,7 @@ def beat_sync_blade(file_path: str, cut_on: str = "bar",
 # Song Structure Blocks (Color-Coded Timeline Sections)
 # ============================================================
 # Places song structure labels in FCP's native caption lane — the
-# thin dedicated area above the timeline clips. Uses FCPXML <caption>
-# elements with a custom role so they appear in their own lane.
-
-def _structure_caption_role():
-    """Role string for structure block captions. Uses SRT format with a
-    'structure' language so they get their own caption lane."""
-    return "SRT.structure"
-
+# thin dedicated area above the timeline clips.
 
 @mcp.tool(annotations=_tool_annotations("song_structure_blocks"))
 def song_structure_blocks(file_path: str, sensitivity: float = 0.5,
@@ -5639,60 +5630,6 @@ def song_structure_blocks(file_path: str, sensitivity: float = 0.5,
     if not structure:
         return "Error: no song structure detected"
 
-    # Get timeline properties for rational time arithmetic
-    pos = bridge.call("playback.getPosition")
-    if _err(pos):
-        return f"Error: {pos.get('error', pos)}"
-    fd = pos.get("frameDuration", {})
-    fd_num = fd.get("value", 100)
-    fd_den = fd.get("timescale", 2400)
-
-    def dur_rational(seconds):
-        frames = round(seconds * fd_den / fd_num)
-        return f"{frames * fd_num}/{fd_den}s"
-
-    # Compute total duration (end of last section + 1s padding)
-    total_dur = max(s["end"] for s in structure) + 1.0
-    total_dur_str = dur_rational(total_dur)
-    caption_role = _structure_caption_role()
-
-    # Build FCPXML with <caption> elements inside a gap
-    # These appear in FCP's native caption lane
-    caption_xml = ""
-    for s in structure:
-        label = s["label"].upper()
-        offset_str = dur_rational(s["start"])
-        dur_str = dur_rational(s["duration"])
-        caption_xml += (
-            f'                            <caption lane="1" offset="{offset_str}" '
-            f'name="{label}" duration="{dur_str}" role="{caption_role}">\n'
-            f'                                <text>{label}</text>\n'
-            f'                            </caption>\n'
-        )
-
-    xml = f'''<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE fcpxml>
-
-<fcpxml version="1.11">
-    <resources>
-        <format id="r1" frameDuration="{fd_num}/{fd_den}s" width="1920" height="1080"/>
-    </resources>
-    <library>
-        <event name="SpliceKit Structure">
-            <project name="SpliceKit Structure Blocks">
-                <sequence format="r1" duration="{total_dur_str}" tcStart="0s" tcFormat="NDF" audioLayout="stereo" audioRate="48k">
-                    <spine>
-                        <gap name="placeholder" duration="{total_dur_str}" start="0s">
-{caption_xml}                        </gap>
-                    </spine>
-                </sequence>
-            </project>
-        </event>
-    </library>
-</fcpxml>'''
-
-    # Use the ObjC bridge to create native captions in the caption lane.
-    # This does: FCPXML import → load temp project → selectAll → copy → switch back → paste
     r = bridge.call("structure.generateCaptions", sections=structure)
     if _err(r):
         return f"Error: {r.get('error', r)}"
@@ -7180,13 +7117,9 @@ def generate_captions(style: str = "", position: str = "center",
     """Generate social-media-style captions and add them to the USER's timeline.
 
     One-shot tool: uses the current transcription (or existing words),
-    applies the style, generates FCPXML title clips, imports them into a
-    temp project, then copies and pastes them as a connected storyline
-    onto the user's actual timeline. The temp project is deleted after.
-
-    Position offset (bottom/center/top) is applied via ObjC transform
-    after paste, not via FCPXML adjust-transform (which breaks with
-    Motion templates).
+    applies the style, and connects a storyline of title clips to the
+    user's timeline. Captions from an earlier run are replaced. This is one
+    edit with one undo step; the playhead and clipboard stay unchanged.
 
     After insertion, the pipeline self-verifies by inspecting the first
     title's text channel — returns verified text, font size, and font

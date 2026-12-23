@@ -20,6 +20,7 @@
 #import "SpliceKitTranscriptPanel.h"
 #import "SpliceKitAnalysisCache.h"
 #import "SpliceKitTranscriptDiagnostics.h"
+#import "SpliceKitTimelineEdit.h"
 #import "SpliceKit.h"
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
@@ -4720,6 +4721,123 @@ static NSString *SpliceKitTranscript_rippleDeleteRanges(id timeline, NSArray<NSV
     return lastError;
 }
 
+static NSString *SpliceKitTranscript_moveStorylineItems(id sequence, id root, CMTimeRange source, CMTime destination) {
+    SEL splitSel = @selector(operationSplitItem:atTime:forContainer:shouldBladeSplitAudio:newObjectsCreated:error:);
+    SEL removeSel = @selector(removeObjectFromContainedItems:);
+    SEL insertSel = @selector(insertObject:inContainedItemsAtIndex:);
+    if (![sequence respondsToSelector:splitSel] || ![root respondsToSelector:removeSel] ||
+        ![root respondsToSelector:insertSel]) return @"Direct storyline moves are unavailable";
+
+    CMTime sourceEnd = CMTimeRangeGetEnd(source);
+    CMTime cuts[] = {source.start, sourceEnd, destination};
+    SEL itemsSel = @selector(containedItems);
+    SEL rangeSel = @selector(effectiveRangeOfObject:);
+    // A transition cannot be split. Remove one at a cut; others move with their clips.
+    for (id item in [((id (*)(id, SEL))objc_msgSend)(root, itemsSel) copy]) {
+        if (!((BOOL (*)(id, SEL))objc_msgSend)(item, @selector(isTransition))) continue;
+        CMTimeRange range = ((CMTimeRange (*)(id, SEL, id))STRET_MSG)(root, rangeSel, item);
+        for (NSUInteger i = 0; i < 3; i++) {
+            if (CMTimeCompare(range.start, cuts[i]) > 0 ||
+                CMTimeCompare(cuts[i], CMTimeRangeGetEnd(range)) > 0) continue;
+            ((BOOL (*)(id, SEL, id))objc_msgSend)(root, removeSel, item);
+            break;
+        }
+    }
+    for (NSUInteger i = 0; i < 3; i++) {
+        for (id item in ((id (*)(id, SEL))objc_msgSend)(root, itemsSel)) {
+            CMTimeRange range = ((CMTimeRange (*)(id, SEL, id))STRET_MSG)(root, rangeSel, item);
+            if (CMTimeCompare(range.start, cuts[i]) >= 0 ||
+                CMTimeCompare(cuts[i], CMTimeRangeGetEnd(range)) >= 0) continue;
+            NSError *error = nil;
+            if (!((BOOL (*)(id, SEL, id, CMTime, id, BOOL, id, NSError **))objc_msgSend)(
+                    sequence, splitSel, item, cuts[i], root, YES, [NSMutableArray array], &error)) {
+                return error.localizedDescription ?: @"Final Cut Pro could not split a storyline item";
+            }
+            break;
+        }
+    }
+
+    NSArray *items = ((id (*)(id, SEL))objc_msgSend)(root, itemsSel);
+    NSMutableArray *moved = [NSMutableArray array];
+    NSUInteger itemCount = items.count, destinationIndex = itemCount;
+    CMTime covered = source.start;
+    for (NSUInteger i = 0; i < itemCount; i++) {
+        id item = items[i];
+        CMTimeRange range = ((CMTimeRange (*)(id, SEL, id))STRET_MSG)(root, rangeSel, item);
+        if (destinationIndex == itemCount && CMTimeCompare(range.start, destination) >= 0) destinationIndex = i;
+        if (CMTimeCompare(range.start, source.start) >= 0 && CMTimeCompare(range.start, sourceEnd) < 0) {
+            CMTime end = CMTimeRangeGetEnd(range);
+            if (!CMTIME_IS_NUMERIC(end) || CMTimeCompare(range.start, covered) > 0 || CMTimeCompare(end, sourceEnd) > 0) {
+                return @"The source range does not map continuously to the primary storyline";
+            }
+            covered = CMTimeMaximum(covered, end);
+            [moved addObject:item];
+        }
+    }
+    if (CMTimeCompare(covered, sourceEnd) != 0) {
+        return @"The source range does not map continuously to the primary storyline";
+    }
+
+    if (CMTimeCompare(destination, sourceEnd) > 0) destinationIndex -= moved.count;
+    for (id item in moved) {
+        ((BOOL (*)(id, SEL, id))objc_msgSend)(root, removeSel, item);
+    }
+    if ([((id (*)(id, SEL))objc_msgSend)(root, itemsSel) count] != itemCount - moved.count) {
+        return @"Final Cut Pro could not remove the storyline items for the move";
+    }
+    for (id item in moved) {
+        ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(root, insertSel, item, destinationIndex++);
+    }
+    return nil;
+}
+
+static NSString *SpliceKitTranscript_moveRange(id timeline, double start, double end, double destination, BOOL *moved) {
+    if (!timeline) return @"No active timeline";
+    SEL frameSel = @selector(sequenceFrameDuration);
+    id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
+    id root = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(rootItem));
+    if (!root || root != ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject)) ||
+        ((BOOL (*)(id, SEL))objc_msgSend)(root, @selector(isMultiAngle))) {
+        return @"Open a project’s primary storyline to move transcript ranges";
+    }
+    if (![timeline respondsToSelector:frameSel] || ![root respondsToSelector:@selector(effectiveRangeOfObject:)] ||
+        ![root respondsToSelector:@selector(containedItems)]) return @"Timeline range moves are unavailable";
+
+    CMTimeRange bounds = ((CMTimeRange (*)(id, SEL))STRET_MSG)(root, @selector(clippedRange));
+    CMTime frame = ((CMTime (*)(id, SEL))STRET_MSG)(timeline, frameSel);
+    CMTime limit = CMTimeRangeGetEnd(bounds);
+    if (!CMTIMERANGE_IS_VALID(bounds) || !CMTIME_IS_NUMERIC(bounds.start) ||
+        !CMTIME_IS_NUMERIC(limit) || !CMTIME_IS_NUMERIC(frame) || frame.value <= 0) {
+        return @"Cannot read the storyline bounds or frame duration";
+    }
+    CMTimeRange source = SpliceKitTranscript_alignRange(SpliceKitTranscript_timeRange(start, end).CMTimeRangeValue,
+                                                        bounds, frame, NO);
+    if (!CMTIMERANGE_IS_VALID(source) || CMTimeCompare(source.duration, frame) < 0) {
+        return @"The source range is outside the timeline or contains no complete frame";
+    }
+    CMTime target = SpliceKitTranscript_snapTime(CMTimeMakeWithSeconds(destination, 1000000000), bounds.start, frame, 0);
+    if (!CMTIME_IS_NUMERIC(target)) return @"Cannot read the destination time";
+    target = CMTimeMaximum(bounds.start, CMTimeMinimum(limit, target));
+    if (CMTimeCompare(target, source.start) >= 0 && CMTimeCompare(target, CMTimeRangeGetEnd(source)) <= 0) return nil;
+
+    if (timeline != SpliceKit_getActiveTimelineModule()) return @"Focus the transcript’s timeline before moving words";
+    id undoHandler = ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(undoHandler));
+    NSUndoManager *undo = ((id (*)(id, SEL))objc_msgSend)(undoHandler, @selector(undoManager));
+    if (!undo.isUndoRegistrationEnabled) return @"The timeline is not ready for undoable editing";
+
+    NSString *error = SpliceKit_performTimelineEdit(@"Move Words",
+        ^NSString *(__unused id editTimeline, id editSequence, id editRoot) {
+            return SpliceKitTranscript_moveStorylineItems(editSequence, editRoot, source, target);
+        });
+    if (!error) {
+        *moved = YES;
+        if ([timeline respondsToSelector:@selector(reloadTimelineView:)]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(timeline, @selector(reloadTimelineView:), nil);
+        }
+    }
+    return error;
+}
+
 static NSString *SpliceKitTranscript_applyRangeDeletion(id timeline, NSArray<NSValue *> *ranges,
         BOOL preserveSpeech, NSMutableIndexSet *deletedRequests, NSMutableArray<NSValue *> *appliedRanges,
         CMTime *timeRemoved) {
@@ -4889,10 +5007,7 @@ NSDictionary *SpliceKitTranscript_deleteTimelineSilenceRanges(id timeline, NSArr
 
 #pragma mark - Move Words (Drag to Reorder)
 
-/// Moves a range of words to a new position in the timeline. The operation is:
-/// blade at source boundaries, cut the segment, seek to destination, paste.
-/// The destination time is adjusted if it's after the source (since cutting
-/// the source shifts everything after it earlier by the source duration).
+/// Moves a frame-aligned range on the primary storyline in a single undo step.
 - (NSDictionary *)moveWordsFromIndex:(NSUInteger)startIndex count:(NSUInteger)count toIndex:(NSUInteger)destIndex {
     [self ensurePersistedStateLoaded];
     if (self.status != SpliceKitTranscriptStatusReady) {
@@ -4914,7 +5029,6 @@ NSDictionary *SpliceKitTranscript_deleteTimelineSilenceRanges(id timeline, NSArr
     SpliceKitTranscriptWord *lastWord = self.mutableWords[startIndex + count - 1];
     double sourceStart = firstWord.startTime;
     double sourceEnd = lastWord.endTime;
-    double sourceDuration = sourceEnd - sourceStart;
 
     double destTime;
     if (destIndex == 0) {
@@ -4930,65 +5044,25 @@ NSDictionary *SpliceKitTranscript_deleteTimelineSilenceRanges(id timeline, NSArr
                   (unsigned long)startIndex, (unsigned long)(startIndex + count - 1),
                   sourceStart, sourceEnd, (unsigned long)destIndex, destTime);
 
-    __block NSDictionary *result = nil;
+    __block NSString *error = nil;
+    __block BOOL moved = NO;
     SpliceKit_executeOnMainThread(^{
         @try {
-            id timeline = [self getActiveTimelineModule];
-            if (!timeline) {
-                result = @{@"error": @"No active timeline"};
-                return;
-            }
-
-            // Step 1: Blade at source start
-            [self setPlayheadToTime:sourceStart];
-            [NSThread sleepForTimeInterval:0.05];
-            SEL bladeSel = NSSelectorFromString(@"blade:");
-            ((void (*)(id, SEL, id))objc_msgSend)(timeline, bladeSel, nil);
-            [NSThread sleepForTimeInterval:0.05];
-
-            // Step 2: Blade at source end
-            [self setPlayheadToTime:sourceEnd];
-            [NSThread sleepForTimeInterval:0.05];
-            ((void (*)(id, SEL, id))objc_msgSend)(timeline, bladeSel, nil);
-            [NSThread sleepForTimeInterval:0.05];
-
-            // Step 3: Select the source segment
-            double midPoint = (sourceStart + sourceEnd) / 2.0;
-            [self setPlayheadToTime:midPoint];
-            [NSThread sleepForTimeInterval:0.05];
-
-            SEL selectSel = NSSelectorFromString(@"selectClipAtPlayhead:");
-            ((void (*)(id, SEL, id))objc_msgSend)(timeline, selectSel, nil);
-            [NSThread sleepForTimeInterval:0.05];
-
-            // Step 4: Cut
-            SEL cutSel = NSSelectorFromString(@"cut:");
-            ((void (*)(id, SEL, id))objc_msgSend)(timeline, cutSel, nil);
-            [NSThread sleepForTimeInterval:0.1];
-
-            // Step 5: Move playhead to destination (adjust for position shift)
-            double adjustedDestTime = destTime;
-            if (destTime > sourceStart) {
-                adjustedDestTime -= sourceDuration;
-            }
-            [self setPlayheadToTime:adjustedDestTime];
-            [NSThread sleepForTimeInterval:0.05];
-
-            // Step 6: Paste
-            SEL pasteSel = NSSelectorFromString(@"paste:");
-            ((void (*)(id, SEL, id))objc_msgSend)(timeline, pasteSel, nil);
-
-            result = @{@"status": @"ok",
-                       @"movedWords": @(count),
-                       @"from": @{@"start": @(sourceStart), @"end": @(sourceEnd)},
-                       @"to": @(destTime)};
-
+            error = SpliceKitTranscript_moveRange([self getActiveTimelineModule], sourceStart, sourceEnd, destTime, &moved);
         } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
+            error = [NSString stringWithFormat:@"Exception: %@", e.reason];
         }
     });
 
-    if (result[@"error"]) return result;
+    if (error) return @{@"error": error};
+    NSDictionary *result = @{@"status": @"ok",
+                             @"movedWords": @(moved ? count : 0),
+                             @"from": @{@"start": @(sourceStart), @"end": @(sourceEnd)},
+                             @"to": @(destTime)};
+    if (!moved) {
+        [self updateStatusUI:@"Words are already at the destination"];
+        return result;
+    }
 
     // Update data model locally: reorder words in the array
     @synchronized (self.mutableWords) {
@@ -5232,11 +5306,8 @@ static BOOL SpliceKitTranscript_resyncAfterDeletion(NSArray<SpliceKitTranscriptW
         [self.mutableSilences removeAllObjects];
         return nil;
     }
-    BOOL directEdit = deletedRanges != nil;
+    BOOL isDeletion = deletedRanges != nil;
     SpliceKit_log(@"[Transcript] Resyncing timestamps from timeline...");
-
-    // The responder-chain move has no commit result. The range action has already committed.
-    if (!directEdit) [NSThread sleepForTimeInterval:0.3];
 
     __block NSArray *clipInfos = nil;
     __block double frame = 0;
@@ -5262,14 +5333,14 @@ static BOOL SpliceKitTranscript_resyncAfterDeletion(NSArray<SpliceKitTranscriptW
         }
     });
 
-    if (!directEdit && clipInfos.count == 0) return nil;
+    if (!isDeletion && clipInfos.count == 0) return nil;
 
     SpliceKitTranscriptSourceIndex *sources = SpliceKitTranscript_indexSources(clipInfos);
     SpliceKit_log(@"[Transcript] Resync: found %lu clips on timeline",
         (unsigned long)(sources[@""].length / sizeof(SpliceKitTranscriptSourceRange)));
 
     @synchronized (self.mutableWords) {
-        if (directEdit) {
+        if (isDeletion) {
             if (!SpliceKitTranscript_resyncAfterDeletion(self.mutableWords, sources, deletedRanges, frame, wordsDeleted)) {
                 return @"Some remaining words could not be matched to the timeline. Refresh the transcript before editing again.";
             }
