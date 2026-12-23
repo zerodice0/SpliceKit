@@ -89,6 +89,8 @@ same page or via `appcast.xml`.
   manages file bookmarks stops responding.
 - Finding a browser clip by name or index works in every event and uses the same
   numbering as `browser_list_clips`.
+- The repository's `.mcp.json` works on any Mac after `make mcp-setup`. It pointed
+  to a path that exists only on the original author's computer.
 - `changeMarkerName` now works. Without a marker handle it renames the marker at
   the playhead.
 - **Bridge requests larger than 64 KB now work,** and an edit that times out
