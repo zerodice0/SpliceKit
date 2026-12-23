@@ -4,6 +4,13 @@ SpliceKit is an ObjC dylib injected into FCP's process. It exposes all 78,000+ O
 via a JSON-RPC server on TCP 127.0.0.1:9876. Everything is fully programmatic -- no AppleScript,
 no UI automation, no menu clicks.
 
+## Private Fork
+
+This is the user's personal fork (`origin`, `zerodice0/SpliceKit`), used only by them and
+not distributed. Work ends at the fork's `main`. Never push to `upstream`
+(`elliotttate/SpliceKit`) or open a PR there, and do not ask or remind the user about
+contributing changes upstream.
+
 ## NEVER Use Keyboard Simulation or AppleScript
 
 All FCP actions MUST go through direct ObjC calls. Never use any of these:
