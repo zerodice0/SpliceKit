@@ -1,7 +1,10 @@
 # FCP Pasteboard & Media Linking: Restoring Clips with Attributes
 
-> **Tested**: April 2026, FCP 11.1, macOS Sequoia 15.4. Findings from programmatic
+> **Paste tests**: April 2026, FCP 11.1, macOS Sequoia 15.4. Findings from programmatic
 > testing via NSPasteboard (Swift) + AppleScript automation against a live FCP instance.
+>
+> **Full project import (FCP 12.4)**: The native XML importer preserves per-clip
+> `adjust-volume` and `adjust-blend`. See [FCPXML Project Import](#recommended-approach-fcpxml-project-import).
 
 ---
 
@@ -14,14 +17,12 @@
 | FCPXML on `com.apple.finalcutpro.xml` (generic UTI) | **Works** — media imported, project created |
 | FCPXML on generic + versioned UTIs (recommended) | **Works** |
 | FCPXML version 1.14 with `v1-14` UTI | **Works** |
-| FCPXML audio clip with `adjust-volume` | **Works** — volume restored via bridge post-import |
-| FCPXML video clip with `adjust-volume` | **Works** — video + audio imported correctly |
+| FCPXML audio and video clips with `adjust-volume` | **Works** — media imported; see the FCP 12.4 project import results for adjustment preservation |
 | FCPXML with `audioRole="effects"` | **Works** |
 | FCPXML with multiple clips (3 different assets) | **Works** — all clips imported |
 | FCPXML with `<marker>` and `<chapter-marker>` | **Works** — markers preserved at correct times (verified via nextMarker navigation) |
 | FCPXML with connected clips (`lane="1"`) | **Works** — primary + connected clip imported |
 | FCPXML with `<timeMap>` (retiming/speed) | **Works** — clip imported (speed verification pending) |
-| Volume restore via `inspector.set` after import | **Works** — `inspector.set("volume", -8)` confirmed |
 
 ### What Doesn't Work
 
@@ -33,8 +34,6 @@
 | `adjust-blend` on video clip | **Import fails** — same error (even with valid video asset) |
 | File URL paste via bridge `paste:` | **Does not add clips** — bridge paste: ignores URLs |
 | `newEditsWithProject:mediaByReferenceOnly:` | **Crashes FCP** — causes TLKMarkerLayer exception |
-| Multi-clip per-clip volume (different volumes each) | **Partial** — all clips imported but bridge applies last volume to all selected |
-| `adjust-volume` preserved by import itself | **No** — always defaults to 0dB, must use post-import `inspector.set` |
 
 ### Crashes Found
 
@@ -74,18 +73,14 @@ The NSKeyedArchiver data contains 265 objects including these classes:
   on timeline state and whether a project was active.
 - **Generic UTI is required**: The versioned UTI (e.g., `com.apple.finalcutpro.xml.v1-11`) alone
   is NOT sufficient — FCP's paste handler requires the generic `com.apple.finalcutpro.xml`.
-- **Attribute preservation FAILED**: Inspector verification (via flexo bridge) confirms that
-  `adjust-volume amount="-10dB"` in FCPXML is **NOT applied** after import. The clip's volume
-  reads as 1.0 (0dB) — default. The import creates the project/clip correctly but ignores
-  per-clip adjustments like volume. This means Solution 1's FCPXML attributes require
-  post-import restoration via `set_inspector_property()` (same as Solution 3).
-- **Bridge `paste:` doesn't handle FCPXML**: The bridge's `timeline.action("paste")` sends `paste:`
-  to the editor container, which only handles native `FFPasteboardItem` data. FCPXML on the pasteboard
-  is silently ignored. **Fix added**: The bridge now detects FCPXML on the pasteboard and routes
-  through `FFXMLTranslationTask.initForPasteboard:` + `importClipsWithOptions:` instead.
-- **`fcpxml.import` triggers library dialog**: The `openXMLDocumentWithURL:` path shows a blocking
-  "Which library?" dialog. The new `fcpxml.pasteImport` method bypasses this by importing directly
-  into the current project's event.
+- The older clip-only paste tests did not verify per-clip adjustments in an exported project.
+  For full project documents, the FCP 12.4 export comparison confirms that the native
+  importer preserves volume and opacity adjustments.
+- **Bridge `paste:` doesn't handle FCPXML natively**: The editor container's `paste:` expects
+  native `FFPasteboardItem` data. The bridge detects FCPXML on the pasteboard and routes it
+  to the native XML importer instead.
+- **File-based `fcpxml.import` may show a library dialog**: `fcpxml.pasteImport` and
+  `fcpxml.import` with `internal: true` use the native pasteboard import path instead.
 - **FFPasteboard readable types (FCP 11.1)**: v1-12, v1-13, v1-14 only. v1-11 and earlier are NOT
   in the readable types list. Use v1-14 for current FCP versions.
 - **`containsXML` confirmed working**: NSPasteboard extension from Interchange framework correctly
@@ -209,7 +204,9 @@ If pasteboard does NOT contain FFPasteboardItem
 
 ## Solution 1: FCPXML Pasteboard (Recommended) ✅ TESTED
 
-Write FCPXML data directly to `NSPasteboard` using `IXXMLPasteboardType` UTI strings. FCP's XML paste path will import the media and preserve all attributes declared in the XML.
+Write FCPXML data directly to `NSPasteboard` using `IXXMLPasteboardType` UTI strings.
+For full project documents, use the bridge's project import path to preserve volume and
+opacity adjustments.
 
 > **Tested April 2026**: This approach works. FCPXML on the generic pasteboard UTI
 > `com.apple.finalcutpro.xml` enables FCP's paste command and triggers the "Append to Storyline"
@@ -392,11 +389,8 @@ How FCP handles FCPXML content depends on what the XML describes:
 
 ### Limitations
 
-- **Tested**: Per-clip attributes (`adjust-volume`, `adjust-blend`, etc.) are **NOT preserved** by the import.
-  Inspector shows default values (volume=1.0, opacity=1.0) after import despite FCPXML containing adjustments.
-  Attributes must be restored programmatically after import via `set_inspector_property()`.
-- **Tested**: Import creates a **new project/sequence** — it does NOT insert clips into the current timeline.
-  Each import creates a new project entry in the library sidebar.
+- **Tested**: `fcpxml.pasteImport` with a full project document creates a **new project/sequence**.
+  It does not insert clips into the current timeline.
 - **Tested**: The generic UTI `com.apple.finalcutpro.xml` must always be included. Versioned UTI alone doesn't work.
 - Very complex custom effect parameters may require additional FCPXML authoring.
 
@@ -596,7 +590,7 @@ This path activates when the pasteboard has **file URLs** alongside other data. 
 
 | Approach | Media Import | Attributes Preserved | Complexity | Reliability | Tested |
 |----------|-------------|---------------------|------------|-------------|--------|
-| **1. FCPXML Pasteboard** | Automatic | ❌ NOT preserved (defaults) | Medium | High | ✅ Import works, attributes lost |
+| **1. FCPXML Pasteboard** | Automatic | Volume and opacity preserved in full project imports | Medium | High | ✅ Confirmed in FCP 12.4 |
 | **2. Import + Native Paste** | Manual first step | All (native format) | High | Low (NSKeyedArchiver) | ❌ Not tested |
 | **3. URL + Attribute Restore** | Automatic | Manual per-property | Low | High | ⚠️ Partial |
 | **4. mediaByReferenceOnly** | URL-dependent | Depends on source | High | Medium | ❌ Not tested |
@@ -879,26 +873,18 @@ When writing, use both the generic type and the version-specific type matching y
 
 ---
 
-## Recommended Approach: FCPXML Import + Automatic Attribute Restore ✅ TESTED
+## Recommended Approach: FCPXML Project Import
 
-FCP's `importClipsWithOptions:` does not preserve per-clip attributes (`adjust-volume`,
-`adjust-blend`, effects). The import code exists in FCP's `FFXMLImporter` but the
-`importClipsWithOptions:` path skips audio parameter application.
+`fcpxml.pasteImport` and `fcpxml.import` with `internal: true` import full project
+documents through Final Cut Pro's native `importWithOptions:`. In FCP 12.4, all 14
+tested `adjust-volume` and `adjust-blend` values matched the source after exporting the
+imported project. The bridge does not reopen or edit the currently open timeline to
+apply these adjustments.
 
-**SpliceKit solves this automatically**: the `fcpxml.pasteImport` method parses attributes
-from the FCPXML before import, imports the media, then applies the attributes via the
-inspector. This is a single API call — the two-step process is handled internally.
-
-### From SpliceKit — Single Call (tested, working):
+### From SpliceKit — Single Call
 
 ```python
-# fcpxml.pasteImport handles everything:
-# 1. Parses adjust-volume, adjust-blend from the FCPXML
-# 2. Imports the clip via FFXMLTranslationTask (media linking)
-# 3. Loads the new project, selects clips
-# 4. Applies parsed attributes via inspector.set
-#
-# Returns: {"status": "ok", "importOK": true, "restoredAttributes": ["volume=-8dB"]}
+# Success includes {"status": "ok", "importOK": true}.
 
 fcpxml.pasteImport(xml='''<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE fcpxml>
@@ -937,15 +923,9 @@ The `SpliceKit_handlePasteboardImportXML` function in `SpliceKitServer.m`:
    - `setIncrementalImport:YES` — merge into existing library
    - `setConflictResolutionType:3` — merge, don't replace
    - `setLibrary:` — targets the active library (prevents "Which library?" dialog)
-   - `setTargetEvent:` — targets the current timeline's event
-4. **Calls `importClipsWithOptions:`** — imports media, creates project
-5. **Parses the original FCPXML** with `NSXMLDocument`:
-   - Extracts `adjust-volume amount=` → dB value
-   - Extracts `adjust-blend amount=` → opacity value
-6. **Finds and loads the new project** by matching the `<project name=...>` from the FCPXML
-7. **Selects all clips** in the new timeline
-8. **Calls `inspector.set`** for each parsed attribute (volume, opacity)
-9. **Returns** `{"status":"ok", "restoredAttributes": ["volume=-8dB"]}`
+   - `setEvent:` and `setTarget:` — target the current timeline's event
+4. **Calls `importWithOptions:`** for full documents, with `importClipsWithOptions:` as a clip-only fallback.
+5. **Returns** `status` and `importOK`, with `hasResults` and `resultClass` if the importer reports results.
 
 ### Building a Workflow Extension That Uses This
 
@@ -973,7 +953,7 @@ class SFXViewModel: ObservableObject {
         // Build FCPXML with attributes embedded
         let fcpxml = buildFCPXML(item: item)
         
-        // Send to SpliceKit — it handles import + attribute restoration
+        // Import the project with its embedded adjustments.
         SpliceKitClient.shared.pasteImport(xml: fcpxml) { result in
             print("Import result: \(result)")
         }
@@ -1032,9 +1012,7 @@ class SpliceKitClient {
     private let port: UInt16 = 9876
     private var requestID = 0
     
-    /// Import FCPXML with automatic attribute restoration.
-    /// The bridge parses adjust-volume/adjust-blend from the XML,
-    /// imports the clip, then applies the attributes via inspector.
+    /// Import a project with volume and opacity adjustments embedded in the FCPXML.
     func pasteImport(xml: String, completion: @escaping ([String: Any]) -> Void) {
         call(method: "fcpxml.pasteImport", params: ["xml": xml], completion: completion)
     }
@@ -1128,8 +1106,8 @@ class SpliceKitClient {
 
 #### 3. Drag-and-Drop Alternative (for timeline insertion)
 
-If you prefer drag-and-drop over the `fcpxml.pasteImport` API call, provide FCPXML
-via `NSPasteboardItemDataProvider` and restore attributes after the drop:
+Drag-and-drop uses a separate timeline insertion path. Provide FCPXML via
+`NSPasteboardItemDataProvider`; only set attributes manually if the drop omitted them:
 
 ```swift
 class SFXDragProvider: NSObject, NSPasteboardItemDataProvider {

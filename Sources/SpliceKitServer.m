@@ -77,9 +77,6 @@ static id SpliceKit_getSelectedTimelineItem(id timeline);
 static id SpliceKit_getClipEffectStack(id clip);
 static id SpliceKit_getSelectedClipEffectStack(id timeline, id *outClip);
 static id SpliceKit_getClipAudioEffectStack(id clip);
-static NSDictionary *SpliceKit_resolveEffectDescriptor(NSString *effectID,
-                                                       NSString *name,
-                                                       NSString *requiredType);
 static void SpliceKit_addInspectableKeyframeTargets(id owner,
                                                     NSMutableArray *targets,
                                                     NSMutableSet<NSString *> *seenTargets,
@@ -247,10 +244,6 @@ typedef struct { int64_t value; int32_t timescale; uint32_t flags; int64_t epoch
 typedef struct { SpliceKit_CMTime start; SpliceKit_CMTime duration; } SpliceKit_CMTimeRange;
 
 static SpliceKit_CMTimeRange SpliceKit_clipRangeForItem(id item);
-static NSDictionary *SpliceKit_prepareBrowserClipSourceForInsertion(id sourceBrowserClip,
-                                                                    SpliceKit_CMTimeRange clipRange,
-                                                                    BOOL preferAudio);
-static id SpliceKit_normalizeSourceObjectForInsertion(id sourceObject);
 
 static NSDictionary *SpliceKit_serializeCMTime(SpliceKit_CMTime t) {
     double seconds = (t.timescale > 0) ? (double)t.value / t.timescale : 0;
@@ -1872,7 +1865,6 @@ NSDictionary *SpliceKit_handleTimelineEndEdit(NSDictionary *params) {
 //
 
 NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params);
-static NSDictionary *SpliceKit_handleInspectorSet(NSDictionary *params);
 static void SpliceKit_collectTitleText(id folder, NSMutableArray *results, int depth);
 extern NSString *SpliceKit_otioToFCPXML(NSString *otioPath);
 
@@ -1960,11 +1952,6 @@ NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params) {
 // that same mechanism: write our XML to the pasteboard using FCP's custom
 // pasteboard types (IXXMLPasteboardType), then tell FFXMLTranslationTask
 // to import it. Result: clean import, no dialogs, no temp files.
-//
-// After import, we also try to restore attributes (volume, opacity) that
-// the import process strips out — FCPXML supports them but FCP's importer
-// doesn't always apply them to the imported clips.
-//
 
 NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
     NSString *xml = params[@"xml"];
@@ -2126,138 +2113,12 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
             id importResults = [task respondsToSelector:resultsSel] ?
                 ((id (*)(id, SEL))objc_msgSend)(task, resultsSel) : nil;
 
-            // ---------------------------------------------------------------
-            // Step 2: Parse attributes from the FCPXML that import stripped,
-            // then apply them to the imported clips via the inspector path.
-            // ---------------------------------------------------------------
-            NSMutableArray *appliedAttrs = [NSMutableArray array];
-            NSString *sourceXML = xml ?: ({
-                // Read back from pasteboard if xml wasn't provided as param
-                NSData *pbData = [pb dataForType:
-                    ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("IXXMLPasteboardType"),
-                        NSSelectorFromString(@"generic"))];
-                pbData ? [[NSString alloc] initWithData:pbData encoding:NSUTF8StringEncoding] : nil;
-            });
-
-            if (sourceXML && importOK) {
-                @try {
-                    NSData *xmlData = [sourceXML dataUsingEncoding:NSUTF8StringEncoding];
-                    NSXMLDocument *doc = [[NSXMLDocument alloc] initWithData:xmlData options:0 error:nil];
-                    if (doc) {
-                        // Find all asset-clips and extract their attributes
-                        NSArray *clips = [doc nodesForXPath:@"//asset-clip" error:nil];
-                        for (NSXMLElement *clip in clips) {
-                            NSString *clipName = [[clip attributeForName:@"name"] stringValue];
-                            NSMutableDictionary *attrs = [NSMutableDictionary dictionary];
-                            if (clipName) attrs[@"name"] = clipName;
-
-                            // Extract adjust-volume
-                            NSArray *volNodes = [clip nodesForXPath:@"adjust-volume" error:nil];
-                            if (volNodes.count > 0) {
-                                NSString *amount = [[(NSXMLElement *)volNodes[0] attributeForName:@"amount"] stringValue];
-                                if (amount) {
-                                    // Parse dB value: "-10dB" -> -10.0
-                                    NSString *numStr = [amount stringByReplacingOccurrencesOfString:@"dB" withString:@""];
-                                    attrs[@"volume"] = @([numStr doubleValue]);
-                                }
-                            }
-
-                            // Extract adjust-blend (opacity)
-                            NSArray *blendNodes = [clip nodesForXPath:@"adjust-blend" error:nil];
-                            if (blendNodes.count > 0) {
-                                NSString *amount = [[(NSXMLElement *)blendNodes[0] attributeForName:@"amount"] stringValue];
-                                if (amount) {
-                                    attrs[@"opacity"] = @([amount doubleValue]);
-                                }
-                            }
-
-                            // Only process if we found attributes to restore
-                            if (attrs[@"volume"] || attrs[@"opacity"]) {
-                                // Find the imported clip by loading the new sequence and selecting
-                                // For now, we apply to the most recently created sequence's clips
-                                id activeModule = SpliceKit_getActiveTimelineModule();
-                                if (!activeModule) {
-                                    // The import created a new project; we need to find and load it.
-                                    // Look for a sequence matching the project name in the FCPXML.
-                                    NSArray *projNodes = [doc nodesForXPath:@"//project" error:nil];
-                                    NSString *projName = projNodes.count > 0 ?
-                                        [[(NSXMLElement *)projNodes[0] attributeForName:@"name"] stringValue] : nil;
-
-                                    if (projName) {
-                                        id libs2 = SpliceKit_activeLibraries();
-                                        if (libs2 && [(NSArray *)libs2 count] > 0) {
-                                            id lib2 = [(NSArray *)libs2 objectAtIndex:0];
-                                            id seqSet = ((id (*)(id, SEL))objc_msgSend)(
-                                                lib2, NSSelectorFromString(@"_deepLoadedSequences"));
-                                            id allSeqs = ((id (*)(id, SEL))objc_msgSend)(
-                                                seqSet, @selector(allObjects));
-                                            for (id seq in (NSArray *)allSeqs) {
-                                                NSString *seqName = ((id (*)(id, SEL))objc_msgSend)(
-                                                    seq, @selector(displayName));
-                                                if ([seqName isEqualToString:projName]) {
-                                                    // Load this sequence
-                                                    id app = ((id (*)(id, SEL))objc_msgSend)(
-                                                        objc_getClass("NSApplication"), @selector(sharedApplication));
-                                                    id del = ((id (*)(id, SEL))objc_msgSend)(app, @selector(delegate));
-                                                    id ec = ((id (*)(id, SEL))objc_msgSend)(
-                                                        del, NSSelectorFromString(@"activeEditorContainer"));
-                                                    if (ec) {
-                                                        ((void (*)(id, SEL, id))objc_msgSend)(
-                                                            ec, NSSelectorFromString(@"loadEditorForSequence:"), seq);
-                                                    }
-                                                    // Brief pause for the sequence to load
-                                                    [NSThread sleepForTimeInterval:0.5];
-                                                    activeModule = SpliceKit_getActiveTimelineModule();
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if (activeModule) {
-                                    // Select all clips in the timeline
-                                    SEL selAllSel = NSSelectorFromString(@"selectAll:");
-                                    if ([activeModule respondsToSelector:selAllSel]) {
-                                        ((void (*)(id, SEL, id))objc_msgSend)(activeModule, selAllSel, nil);
-                                    }
-                                    [NSThread sleepForTimeInterval:0.2];
-
-                                    // Apply volume via inspector path
-                                    if (attrs[@"volume"]) {
-                                        NSDictionary *volResult = SpliceKit_handleInspectorSet(
-                                            @{@"property": @"volume", @"value": attrs[@"volume"]});
-                                        if (!volResult[@"error"]) {
-                                            [appliedAttrs addObject:
-                                                [NSString stringWithFormat:@"volume=%@dB", attrs[@"volume"]]];
-                                        }
-                                    }
-                                    if (attrs[@"opacity"]) {
-                                        NSDictionary *opaResult = SpliceKit_handleInspectorSet(
-                                            @{@"property": @"opacity", @"value": attrs[@"opacity"]});
-                                        if (!opaResult[@"error"]) {
-                                            [appliedAttrs addObject:
-                                                [NSString stringWithFormat:@"opacity=%@", attrs[@"opacity"]]];
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } @catch (NSException *e) {
-                    SpliceKit_log(@"[PasteImport] Attribute restore error: %@", e.reason);
-                }
-            }
-
             NSMutableDictionary *info = [NSMutableDictionary dictionary];
             info[@"status"] = @"ok";
             info[@"importOK"] = @(importOK);
             if (importResults) {
                 info[@"hasResults"] = @YES;
                 info[@"resultClass"] = NSStringFromClass([importResults class]);
-            }
-            if (appliedAttrs.count > 0) {
-                info[@"restoredAttributes"] = appliedAttrs;
             }
 
             result = info;
@@ -2554,6 +2415,22 @@ static BOOL SpliceKit_spinUntil(NSTimeInterval maxWait, BOOL (^condition)(void))
     }
 }
 
+static NSString *SpliceKit_colorCorrectionSelectorName(NSString *action) {
+    static NSDictionary<NSString *, NSString *> *selectors;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        selectors = @{
+            @"addColorBoard":           @"addColorBoardEffect:",
+            @"addColorWheels":          @"addColorWheelsEffect:",
+            @"addColorCurves":          @"addColorCurvesEffect:",
+            @"addColorAdjustment":      @"addColorAdjustmentEffect:",
+            @"addHueSaturation":        @"addHueSaturationEffect:",
+            @"addEnhanceLightAndColor": @"addEnhanceLightAndColorEffect:",
+        };
+    });
+    return action ? selectors[action] : nil;
+}
+
 NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
     SpliceKit_installEffectDragSwizzlesNow();
 
@@ -2635,14 +2512,6 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
         // Insert
         @"insertPlaceholder": @"insertPlaceholderStoryline:",
         @"insertGap":        @"insertGapAtPlayhead:",
-
-        // Color Correction (add to selected clips)
-        @"addColorBoard":          @"addColorBoardEffect:",
-        @"addColorWheels":         @"addColorWheelsEffect:",
-        @"addColorCurves":         @"addColorCurvesEffect:",
-        @"addColorAdjustment":     @"addColorAdjustmentEffect:",
-        @"addHueSaturation":       @"addHueSaturationEffect:",
-        @"addEnhanceLightAndColor":@"addEnhanceLightAndColorEffect:",
 
         // Volume
         @"adjustVolumeUp":         @"adjustVolumeRelative:",
@@ -3295,7 +3164,7 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
         return muteResult ?: @{@"error": @"Failed to toggle audio mute"};
     }
 
-    NSString *selector = actionMap[action];
+    NSString *selector = actionMap[action] ?: SpliceKit_colorCorrectionSelectorName(action);
     if (!selector) {
         // Allow passing raw selector names too
         selector = action;
@@ -5930,6 +5799,16 @@ static NSDictionary *SpliceKit_findVisibleEntryContextNamed(NSString *projectNam
 
 static double SpliceKit_quantizeSecondsToFrameGrid(double seconds, double frameSeconds);
 
+static NSUInteger SpliceKit_beatGridPartition(NSArray<NSNumber *> *grid, NSUInteger first, NSUInteger end,
+                                               BOOL (^beforeBoundary)(double)) {
+    while (first < end) {
+        NSUInteger mid = first + (end - first) / 2;
+        if (beforeBoundary([grid[mid] doubleValue])) first = mid + 1;
+        else end = mid;
+    }
+    return first;
+}
+
 static NSDictionary *SpliceKit_handleTrimClipsToBeats(NSDictionary *params) {
     NSString *sourceHandle = [params[@"sourceHandle"] isKindOfClass:[NSString class]] ? params[@"sourceHandle"] : nil;
     NSArray *targetHandles = [params[@"targetHandles"] isKindOfClass:[NSArray class]] ? params[@"targetHandles"] : nil;
@@ -6096,8 +5975,9 @@ static NSDictionary *SpliceKit_handleTrimClipsToBeats(NSDictionary *params) {
                 double markerSec = SpliceKit_quantizeSecondsToFrameGrid([markerNum doubleValue], frameSeconds);
                 if (markerSec > 0.0) [quantizedTimelineGrid addObject:@(markerSec)];
             }
+            double alignmentTolerance = frameSeconds * 0.25;
             NSArray<NSNumber *> *timelineGrid = SpliceKit_sortedUniqueSeconds(
-                quantizedTimelineGrid, frameSeconds * 0.25);
+                quantizedTimelineGrid, alignmentTolerance);
             if (timelineGrid.count == 0) {
                 result = @{@"error": @"Source clip has no frame-quantized timing metadata for the requested grid"};
                 return;
@@ -6161,6 +6041,7 @@ static NSDictionary *SpliceKit_handleTrimClipsToBeats(NSDictionary *params) {
             NSMutableArray<NSDictionary *> *plan = [NSMutableArray array];
             uint64_t rngState = (uint64_t)randomSeed;
             NSUInteger planned = 0;
+            NSUInteger beatCount = timelineGrid.count;
 
             for (NSDictionary *entry in targetEntries) {
                 double clipStart = [entry[@"start"] doubleValue];
@@ -6169,14 +6050,12 @@ static NSDictionary *SpliceKit_handleTrimClipsToBeats(NSDictionary *params) {
                 NSString *name = entry[@"name"] ?: @"";
                 NSString *handle = SpliceKit_storeHandle(entry[@"item"]);
 
-                BOOL alreadyAligned = NO;
-                for (NSNumber *markerNum in timelineGrid) {
-                    double markerSec = [markerNum doubleValue];
-                    if (fabs(markerSec - clipEnd) <= (frameSeconds * 0.25)) {
-                        alreadyAligned = YES;
-                        break;
-                    }
-                }
+                NSUInteger endBeat = SpliceKit_beatGridPartition(timelineGrid, 0, beatCount, ^BOOL(double marker) {
+                    return marker < clipEnd;
+                });
+                BOOL alreadyAligned =
+                    (endBeat < beatCount && fabs([timelineGrid[endBeat] doubleValue] - clipEnd) <= alignmentTolerance) ||
+                    (endBeat > 0 && fabs([timelineGrid[endBeat - 1] doubleValue] - clipEnd) <= alignmentTolerance);
                 if (alreadyAligned) {
                     [plan addObject:[NSMutableDictionary dictionaryWithDictionary:@{
                         @"handle": handle,
@@ -6189,18 +6068,17 @@ static NSDictionary *SpliceKit_handleTrimClipsToBeats(NSDictionary *params) {
                     continue;
                 }
 
-                NSMutableArray<NSNumber *> *futureMarkers = [NSMutableArray array];
-                for (NSNumber *markerNum in timelineGrid) {
-                    double markerSec = [markerNum doubleValue];
-                    if (markerSec > clipStart + 0.0001 && markerSec < clipEnd - effectiveMinTrimSeconds + 0.0001) {
-                        NSNumber *last = [futureMarkers lastObject];
-                        if (!last || fabs([last doubleValue] - markerSec) > (frameSeconds * 0.25)) {
-                            [futureMarkers addObject:@(markerSec)];
-                        }
-                    }
-                }
+                // The sorted grid is already deduplicated at the same tolerance.
+                double minMarker = clipStart + 0.0001;
+                double maxMarker = clipEnd - effectiveMinTrimSeconds + 0.0001;
+                NSUInteger first = SpliceKit_beatGridPartition(timelineGrid, 0, beatCount, ^BOOL(double marker) {
+                    return marker <= minMarker;
+                });
+                NSUInteger end = SpliceKit_beatGridPartition(timelineGrid, first, beatCount, ^BOOL(double marker) {
+                    return marker < maxMarker;
+                });
 
-                if (futureMarkers.count == 0) {
+                if (first == end) {
                     [plan addObject:[NSMutableDictionary dictionaryWithDictionary:@{
                         @"handle": handle,
                         @"name": name,
@@ -6212,62 +6090,40 @@ static NSDictionary *SpliceKit_handleTrimClipsToBeats(NSDictionary *params) {
                     continue;
                 }
 
-                double targetSec = 0.0;
                 if (randomize) {
-                    NSInteger lastIndex = (NSInteger)futureMarkers.count - 1;
+                    NSInteger lastIndex = (NSInteger)(end - first) - 1;
                     NSInteger minDistanceFromEnd = MAX(1, randomMinStep);
                     NSInteger maxDistanceFromEnd = MAX(minDistanceFromEnd, randomMaxStep);
                     NSInteger minIndex = MAX(0, lastIndex - maxDistanceFromEnd + 1);
-                    NSInteger maxIndex = MAX(0, lastIndex - minDistanceFromEnd + 1);
-                    if (maxIndex < minIndex) maxIndex = minIndex;
-                    NSMutableArray<NSNumber *> *eligible = [NSMutableArray array];
-                    for (NSInteger idx = minIndex; idx <= maxIndex; idx++) {
-                        double candidate = [futureMarkers[idx] doubleValue];
-                        double newDuration = candidate - clipStart;
-                        double trimAmount = clipEnd - candidate;
-                        if (newDuration >= effectiveMinResultDuration && trimAmount >= effectiveMinTrimSeconds) {
-                            [eligible addObject:@(candidate)];
-                        }
-                    }
-                    if (eligible.count == 0) {
-                        [plan addObject:[NSMutableDictionary dictionaryWithDictionary:@{
-                            @"handle": handle,
-                            @"name": name,
-                            @"start": @(clipStart),
-                            @"end": @(clipEnd),
-                            @"status": @"skipped",
-                            @"reason": @"No random beat candidate satisfied the duration constraints",
-                        }]];
-                        continue;
-                    }
-                    uint64_t next = SpliceKit_nextRandom(&rngState);
-                    targetSec = [eligible[(NSUInteger)(next % eligible.count)] doubleValue];
-                } else {
-                    BOOL found = NO;
-                    for (NSInteger idx = (NSInteger)futureMarkers.count - 1; idx >= 0; idx--) {
-                        NSNumber *candidateNum = futureMarkers[(NSUInteger)idx];
-                        double candidate = [candidateNum doubleValue];
-                        double newDuration = candidate - clipStart;
-                        double trimAmount = clipEnd - candidate;
-                        if (newDuration >= effectiveMinResultDuration && trimAmount >= effectiveMinTrimSeconds) {
-                            targetSec = candidate;
-                            found = YES;
-                            break;
-                        }
-                    }
-                    if (!found) {
-                        [plan addObject:[NSMutableDictionary dictionaryWithDictionary:@{
-                            @"handle": handle,
-                            @"name": name,
-                            @"start": @(clipStart),
-                            @"end": @(clipEnd),
-                            @"status": @"skipped",
-                            @"reason": @"The available beat boundaries would create a clip that is too short",
-                        }]];
-                        continue;
-                    }
+                    NSInteger maxIndex = MAX(minIndex, lastIndex - minDistanceFromEnd + 1);
+                    end = first + (NSUInteger)maxIndex + 1;
+                    first += (NSUInteger)minIndex;
                 }
 
+                // Apply the exact duration checks after selecting the random step window.
+                first = SpliceKit_beatGridPartition(timelineGrid, first, end, ^BOOL(double marker) {
+                    return !(marker - clipStart >= effectiveMinResultDuration);
+                });
+                end = SpliceKit_beatGridPartition(timelineGrid, first, end, ^BOOL(double marker) {
+                    return clipEnd - marker >= effectiveMinTrimSeconds;
+                });
+                if (first == end) {
+                    [plan addObject:[NSMutableDictionary dictionaryWithDictionary:@{
+                        @"handle": handle,
+                        @"name": name,
+                        @"start": @(clipStart),
+                        @"end": @(clipEnd),
+                        @"status": @"skipped",
+                        @"reason": randomize ? @"No random beat candidate satisfied the duration constraints"
+                                             : @"The available beat boundaries would create a clip that is too short",
+                    }]];
+                    continue;
+                }
+
+                NSUInteger targetIndex = randomize
+                    ? first + (NSUInteger)(SpliceKit_nextRandom(&rngState) % (end - first))
+                    : end - 1;
+                double targetSec = [timelineGrid[targetIndex] doubleValue];
                 double trimAmount = clipEnd - targetSec;
                 [plan addObject:[NSMutableDictionary dictionaryWithDictionary:@{
                     @"handle": handle,
@@ -8255,90 +8111,181 @@ NSDictionary *SpliceKit_handleEffectsListAvailable(NSDictionary *params) {
 }
 
 static NSString *SpliceKit_normalizedEffectName(NSString *name) {
-    if (![name isKindOfClass:[NSString class]]) return @"";
+    static NSRegularExpression *separators;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        separators = [NSRegularExpression regularExpressionWithPattern:@"[^\\p{L}\\p{M}\\p{N}]+"
+                                                               options:0 error:NULL];
+    });
+    NSString *lower = [name.lowercaseString stringByReplacingOccurrencesOfString:@"&" withString:@"and"];
+    return [separators stringByReplacingMatchesInString:lower options:0
+                                                 range:NSMakeRange(0, lower.length) withTemplate:@""];
+}
 
-    NSString *lower = [[name lowercaseString] stringByReplacingOccurrencesOfString:@"&" withString:@"and"];
-    NSMutableString *out = [NSMutableString stringWithCapacity:lower.length];
-    for (NSUInteger i = 0; i < lower.length; i++) {
-        unichar c = [lower characterAtIndex:i];
-        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
-            [out appendFormat:@"%C", c];
-        }
+static BOOL SpliceKit_effectNameMatchesCategory(NSString *name, NSString *displayName, NSString *category) {
+    if ([category.lowercaseString hasSuffix:@".localized"]) {
+        category = [category substringToIndex:category.length - @".localized".length];
     }
-    return out;
+    NSString *normalizedCategory = SpliceKit_normalizedEffectName(category);
+    return normalizedCategory.length && name.length == displayName.length + normalizedCategory.length &&
+        (([name hasPrefix:displayName] && [name hasSuffix:normalizedCategory]) ||
+         ([name hasPrefix:normalizedCategory] && [name hasSuffix:displayName]));
 }
 
 static NSDictionary *SpliceKit_effectDescriptorForID(Class ffEffect,
                                                      NSString *effectID,
                                                      NSString *requiredType) {
-    if (effectID.length == 0) return @{@"error": @"effectID is empty"};
-
-    SEL typeSel = @selector(effectTypeForEffectID:);
-    SEL nameSel = @selector(displayNameForEffectID:);
-    SEL catSel = @selector(categoryForEffectID:);
-
-    id typeObj = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, typeSel, effectID);
+    id typeObj = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, @selector(effectTypeForEffectID:), effectID);
     NSString *type = [typeObj isKindOfClass:[NSString class]] ? typeObj : @"";
-    if (requiredType.length > 0 && ![type isEqualToString:requiredType]) {
+    if (requiredType && ![type isEqualToString:requiredType]) {
         return @{@"error": [NSString stringWithFormat:@"Effect '%@' is type '%@', expected '%@'",
-                            effectID, type.length > 0 ? type : @"unknown", requiredType]};
+                            effectID, type.length ? type : @"unknown", requiredType]};
     }
 
-    id nameObj = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, nameSel, effectID);
-    id categoryObj = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, catSel, effectID);
-
+    id name = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, @selector(displayNameForEffectID:), effectID);
+    id category = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, @selector(categoryForEffectID:), effectID);
     return @{
         @"effectID": effectID,
-        @"name": [nameObj isKindOfClass:[NSString class]] ? nameObj : effectID,
-        @"category": [categoryObj isKindOfClass:[NSString class]] ? categoryObj : @"",
+        @"name": [name isKindOfClass:[NSString class]] ? name : effectID,
+        @"category": [category isKindOfClass:[NSString class]] ? category : @"",
         @"type": type,
     };
 }
 
+typedef NS_ENUM(NSUInteger, SpliceKitEffectScope) {
+    SpliceKitEffectScopeClip,
+    SpliceKitEffectScopeTransition,
+    SpliceKitEffectScopeAudioBus,
+};
+
 static NSDictionary *SpliceKit_resolveEffectDescriptor(NSString *effectID,
                                                        NSString *name,
-                                                       NSString *requiredType) {
-    Class ffEffect = objc_getClass("FFEffect");
-    if (!ffEffect) return @{@"error": @"FFEffect class not found"};
-
-    if (effectID.length > 0) {
-        return SpliceKit_effectDescriptorForID(ffEffect, effectID, requiredType);
+                                                       SpliceKitEffectScope scope) {
+    if ((effectID && ![effectID isKindOfClass:[NSString class]]) ||
+        (!effectID && name && ![name isKindOfClass:[NSString class]])) {
+        return @{@"error": @"effectID or name must be a string"};
     }
-    if (name.length == 0) {
+    if (!effectID && !name.length) {
         return @{@"error": @"effectID or name parameter required"};
     }
+
+    Class ffEffect = objc_getClass("FFEffect");
+    if (!ffEffect) return @{@"error": @"FFEffect class not found"};
+    NSString *audioType = @"effect.audio.effect";
+    NSString *requiredType = scope == SpliceKitEffectScopeTransition ? @"effect.video.transition" :
+                             scope == SpliceKitEffectScopeAudioBus ? audioType : nil;
+    if (effectID) return SpliceKit_effectDescriptorForID(ffEffect, effectID,
+        scope == SpliceKitEffectScopeAudioBus ? requiredType : nil);
 
     id allIDs = ((id (*)(id, SEL))objc_msgSend)((id)ffEffect, @selector(userVisibleEffectIDs));
     if (!allIDs) return @{@"error": @"No effect IDs returned"};
 
-    SEL typeSel = @selector(effectTypeForEffectID:);
-    SEL nameSel = @selector(displayNameForEffectID:);
-    NSString *lowerName = [name lowercaseString];
+    NSString *lowerName = name.lowercaseString;
     NSString *normalizedName = SpliceKit_normalizedEffectName(name);
-
-    NSString *fallbackContains = nil;
+    BOOL include360 = [lowerName containsString:@"360"];
+    enum SpliceKitEffectMatchRank { Exact, Normalized, WithCategory, Substring, NoMatch };
+    enum SpliceKitEffectMatchRank bestRank = NoMatch;
+    BOOL bestBuiltIn = NO;
+    BOOL bestVideo = NO;
+    NSString *bestID = nil;
+    NSString *matchedTemplateKind = nil;
+    NSMutableArray<NSString *> *partialNames = nil;
+    NSUInteger partialCount = 0;
     for (NSString *eid in allIDs) {
-        id typeObj = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, typeSel, eid);
-        NSString *type = [typeObj isKindOfClass:[NSString class]] ? typeObj : @"";
-        if (requiredType.length > 0 && ![type isEqualToString:requiredType]) continue;
+        @autoreleasepool {
+            id type = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, @selector(effectTypeForEffectID:), eid);
+            BOOL video = [@"effect.video.filter" isEqual:type];
+            BOOL allowed = requiredType ? [requiredType isEqual:type] : video || [audioType isEqual:type];
+            NSString *templateKind = nil;
+            if (!allowed) {
+                if (scope != SpliceKitEffectScopeClip || bestID || matchedTemplateKind) continue;
+                if ([@"effect.video.title" isEqual:type]) templateKind = @"title";
+                else if ([@"effect.video.generator" isEqual:type]) templateKind = @"generator";
+                else continue;
+            }
 
-        id displayObj = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, nameSel, eid);
-        if (![displayObj isKindOfClass:[NSString class]]) continue;
-        NSString *display = displayObj;
-        if ([[display lowercaseString] isEqualToString:lowerName] ||
-            [SpliceKit_normalizedEffectName(display) isEqualToString:normalizedName]) {
-            return SpliceKit_effectDescriptorForID(ffEffect, eid, requiredType);
-        }
-        if (!fallbackContains && [[display lowercaseString] containsString:lowerName]) {
-            fallbackContains = eid;
+            id display = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, @selector(displayNameForEffectID:), eid);
+            if (![display isKindOfClass:[NSString class]]) continue;
+            NSString *lowerDisplay = [display lowercaseString];
+            BOOL exact = [lowerDisplay isEqualToString:lowerName];
+            if (templateKind) {
+                if (exact) matchedTemplateKind = templateKind;
+                continue;
+            }
+
+            BOOL builtIn = [eid hasPrefix:@"..."] || [eid hasPrefix:@"/"];
+            enum SpliceKitEffectMatchRank rank = NoMatch;
+            if (exact) {
+                if (builtIn && (video || requiredType)) {
+                    return SpliceKit_effectDescriptorForID(ffEffect, eid, requiredType);
+                }
+                rank = Exact;
+            } else {
+                if (bestRank == Exact || !normalizedName.length) continue;
+                NSString *normalizedDisplay = SpliceKit_normalizedEffectName(display);
+                if ([normalizedDisplay isEqualToString:normalizedName]) {
+                    rank = Normalized;
+                } else if (bestRank >= WithCategory && normalizedDisplay.length &&
+                           normalizedDisplay.length < normalizedName.length &&
+                           ([normalizedName hasPrefix:normalizedDisplay] || [normalizedName hasSuffix:normalizedDisplay])) {
+                    id category = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, @selector(categoryForEffectID:), eid);
+                    if ([category isKindOfClass:[NSString class]] &&
+                        SpliceKit_effectNameMatchesCategory(normalizedName, normalizedDisplay, category)) {
+                        rank = WithCategory;
+                    }
+                }
+                if (rank == NoMatch && bestRank >= Substring && [lowerDisplay containsString:lowerName] &&
+                    (include360 || ![lowerDisplay containsString:@"360"])) {
+                    if (bestRank == Substring && video != bestVideo) {
+                        if (!video) continue;
+                        partialCount = 0;
+                        [partialNames removeAllObjects];
+                    }
+                    rank = Substring;
+                    partialCount++;
+                    if (!partialNames) partialNames = [NSMutableArray arrayWithCapacity:10];
+                    if (partialNames.count < 10) [partialNames addObject:display];
+                }
+            }
+
+            BOOL preferred = video != bestVideo ? video : builtIn && !bestBuiltIn;
+            if (rank != NoMatch && (rank < bestRank || (rank == bestRank && preferred))) {
+                bestRank = rank;
+                bestBuiltIn = builtIn;
+                bestVideo = video;
+                bestID = eid;
+            }
         }
     }
 
-    if (fallbackContains.length > 0) {
-        return SpliceKit_effectDescriptorForID(ffEffect, fallbackContains, requiredType);
+    if (bestRank == Substring && partialCount > 1) {
+        return @{@"error": [NSString stringWithFormat:@"Ambiguous effect name '%@': %@%@",
+            name, [partialNames componentsJoinedByString:@", "], partialCount > partialNames.count ? @", …" : @""]};
+    }
+    if (bestID) return SpliceKit_effectDescriptorForID(ffEffect, bestID, requiredType);
+    if (matchedTemplateKind) {
+        return @{@"error": [NSString stringWithFormat:@"'%@' is a %@, not a clip effect. Use titles.insert.",
+                            name, matchedTemplateKind]};
+    }
+    NSString *kind = scope == SpliceKitEffectScopeTransition ? @"transition" : @"effect";
+    return @{@"error": [NSString stringWithFormat:@"No %@ found matching '%@'", kind, name]};
+}
+
+static BOOL SpliceKit_executeAddEffectCommand(NSString *effectID, NSArray *items, NSString **error) {
+    Class commandClass = objc_getClass("FFAddEffectCommand");
+    Class managerClass = objc_getClass("PESelectionManager");
+    if (!commandClass || !managerClass) {
+        *error = @"FFAddEffectCommand or PESelectionManager not found";
+        return NO;
     }
 
-    return @{@"error": [NSString stringWithFormat:@"No effect found matching '%@'", name]};
+    typedef id (*InitSend)(id NS_RELEASES_ARGUMENT, SEL, id, id) NS_RETURNS_RETAINED;
+    id command = ((InitSend)objc_msgSend)([commandClass alloc], NSSelectorFromString(@"initWithEffectID:items:"),
+                                         effectID, items);
+    id manager = ((id (*)(id, SEL))objc_msgSend)((id)managerClass, @selector(defaultSelectionManager));
+    id context = ((id (*)(id, SEL))objc_msgSend)(manager, @selector(timelineContext));
+    if (context) ((void (*)(id, SEL, id))objc_msgSend)(command, @selector(setContext:), context);
+    return ((BOOL (*)(id, SEL))objc_msgSend)(command, @selector(execute));
 }
 
 NSDictionary *SpliceKit_handleEffectsApply(NSDictionary *params) {
@@ -8350,116 +8297,13 @@ NSDictionary *SpliceKit_handleEffectsApply(NSDictionary *params) {
     }
 
     __block NSDictionary *result = nil;
-    __block NSString *resolvedID = effectID;
 
     SpliceKit_executeOnMainThread(^{
         @try {
+            NSDictionary *effect = SpliceKit_resolveEffectDescriptor(effectID, name, SpliceKitEffectScopeClip);
+            if (effect[@"error"]) { result = effect; return; }
+            NSString *resolvedID = effect[@"effectID"];
             Class ffEffect = objc_getClass("FFEffect");
-            if (!ffEffect) { result = @{@"error": @"FFEffect class not found"}; return; }
-
-            // Resolve name -> effectID if needed
-            if (!resolvedID && name) {
-                id allIDs = ((id (*)(id, SEL))objc_msgSend)((id)ffEffect, @selector(userVisibleEffectIDs));
-                SEL typeSel = @selector(effectTypeForEffectID:);
-                SEL nameSel = @selector(displayNameForEffectID:);
-                NSString *lowerName = [name lowercaseString];
-
-                // Normalize: strip non-alphanumeric, replace "&" with "and" for fuzzy comparison
-                // so "Black and White" matches "Black & White" and vice versa
-                NSString *(^normalize)(NSString *) = ^NSString *(NSString *s) {
-                    NSString *lower = [[s lowercaseString] stringByReplacingOccurrencesOfString:@"&" withString:@"and"];
-                    NSMutableString *out = [NSMutableString stringWithCapacity:lower.length];
-                    for (NSUInteger i = 0; i < lower.length; i++) {
-                        unichar c = [lower characterAtIndex:i];
-                        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
-                            [out appendFormat:@"%C", c];
-                    }
-                    return out;
-                };
-                NSString *normalizedName = normalize(name);
-
-                // Helper: check if effectID is a built-in FCP effect (not third-party)
-                BOOL (^isBuiltIn)(NSString *) = ^BOOL(NSString *eid) {
-                    return [eid hasPrefix:@"..."] || [eid hasPrefix:@"/"];
-                };
-
-                // Search in three phases: exact, normalized, partial.
-                // Always prefer built-in over third-party across ALL phases.
-                NSString *thirdPartyFallback = nil;
-
-                // Phase 1: Exact match (case-insensitive)
-                for (NSString *eid in allIDs) {
-                    id type = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, typeSel, eid);
-                    if ([type isKindOfClass:[NSString class]] &&
-                        [(NSString *)type isEqualToString:@"effect.video.transition"]) continue;
-
-                    id dn = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, nameSel, eid);
-                    if ([dn isKindOfClass:[NSString class]] &&
-                        [[(NSString *)dn lowercaseString] isEqualToString:lowerName]) {
-                        if (isBuiltIn(eid)) {
-                            resolvedID = eid;
-                            break;
-                        } else if (!thirdPartyFallback) {
-                            thirdPartyFallback = eid;
-                        }
-                    }
-                }
-
-                // Phase 2: Normalized match (handles &/and, underscores, punctuation)
-                if (!resolvedID) {
-                    for (NSString *eid in allIDs) {
-                        id type = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, typeSel, eid);
-                        if ([type isKindOfClass:[NSString class]] &&
-                            [(NSString *)type isEqualToString:@"effect.video.transition"]) continue;
-
-                        id dn = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, nameSel, eid);
-                        if ([dn isKindOfClass:[NSString class]] &&
-                            [normalize((NSString *)dn) isEqualToString:normalizedName]) {
-                            if (isBuiltIn(eid)) {
-                                resolvedID = eid;
-                                break;
-                            } else if (!thirdPartyFallback) {
-                                thirdPartyFallback = eid;
-                            }
-                        }
-                    }
-                }
-
-                // Phase 3: Partial/substring match
-                if (!resolvedID) {
-                    for (NSString *eid in allIDs) {
-                        id type = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, typeSel, eid);
-                        if ([type isKindOfClass:[NSString class]] &&
-                            [(NSString *)type isEqualToString:@"effect.video.transition"]) continue;
-
-                        id dn = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, nameSel, eid);
-                        if ([dn isKindOfClass:[NSString class]] &&
-                            [[(NSString *)dn lowercaseString] containsString:lowerName]) {
-                            if (isBuiltIn(eid)) {
-                                resolvedID = eid;
-                                break;
-                            } else if (!thirdPartyFallback) {
-                                thirdPartyFallback = eid;
-                            }
-                        }
-                    }
-                }
-
-                // Only use third-party if no built-in match was found in any phase
-                if (!resolvedID) resolvedID = thirdPartyFallback;
-                if (!resolvedID) {
-                    result = @{@"error": [NSString stringWithFormat:@"No effect found matching '%@'", name]};
-                    return;
-                }
-            }
-
-            // Use FFAddEffectCommand to apply the effect to selected items
-            Class cmdClass = objc_getClass("FFAddEffectCommand");
-            Class selMgr = objc_getClass("PESelectionManager");
-            if (!cmdClass || !selMgr) {
-                result = @{@"error": @"FFAddEffectCommand or PESelectionManager not found"};
-                return;
-            }
 
             // Get effect class for selected items lookup
             id effectClass = ((id (*)(id, SEL, id))objc_msgSend)(
@@ -8502,34 +8346,11 @@ NSDictionary *SpliceKit_handleEffectsApply(NSDictionary *params) {
                 return;
             }
 
-            // Create and execute FFAddEffectCommand
-            id cmd = ((id (*)(id, SEL))objc_msgSend)((id)cmdClass, @selector(alloc));
-            SEL initSel = NSSelectorFromString(@"initWithEffectID:items:");
-            cmd = ((id (*)(id, SEL, id, id))objc_msgSend)(cmd, initSel, resolvedID, items);
-
-            // Set timeline context
-            id mgr = ((id (*)(id, SEL))objc_msgSend)((id)selMgr, @selector(defaultSelectionManager));
-            if (mgr) {
-                id ctx = ((id (*)(id, SEL))objc_msgSend)(mgr, @selector(timelineContext));
-                if (ctx) {
-                    ((void (*)(id, SEL, id))objc_msgSend)(cmd, @selector(setContext:), ctx);
-                }
-            }
-
-            BOOL success = ((BOOL (*)(id, SEL))objc_msgSend)(cmd, @selector(execute));
-
-            id appliedName = ((id (*)(id, SEL, id))objc_msgSend)(
-                (id)ffEffect, @selector(displayNameForEffectID:), resolvedID);
-
-            if (success) {
-                result = @{
-                    @"status": @"ok",
-                    @"effect": [appliedName isKindOfClass:[NSString class]] ? appliedName : @"Unknown",
-                    @"effectID": resolvedID,
-                };
+            NSString *error = nil;
+            if (SpliceKit_executeAddEffectCommand(resolvedID, items, &error)) {
+                result = @{@"status": @"ok", @"effect": effect[@"name"], @"effectID": resolvedID};
             } else {
-                result = @{@"error": [NSString stringWithFormat:@"Failed to apply effect '%@'",
-                           [appliedName isKindOfClass:[NSString class]] ? appliedName : resolvedID]};
+                result = @{@"error": error ?: [NSString stringWithFormat:@"Failed to apply effect '%@'", effect[@"name"]]};
             }
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
@@ -13302,84 +13123,13 @@ NSDictionary *SpliceKit_handleTransitionsApply(NSDictionary *params) {
     NSString *name = params[@"name"];
     BOOL freezeExtend = params[@"freezeExtend"] ? [params[@"freezeExtend"] boolValue] : YES;
 
-    if (!effectID && !name) {
-        return @{@"error": @"effectID or name parameter required"};
-    }
-
     __block NSDictionary *result = nil;
-    __block NSString *resolvedID = effectID;
-
     SpliceKit_executeOnMainThread(^{
         @try {
+            NSDictionary *effect = SpliceKit_resolveEffectDescriptor(effectID, name, SpliceKitEffectScopeTransition);
+            if (effect[@"error"]) { result = effect; return; }
+            NSString *resolvedID = effect[@"effectID"];
             Class ffEffect = objc_getClass("FFEffect");
-            if (!ffEffect) { result = @{@"error": @"FFEffect class not found"}; return; }
-
-            // Resolve name -> effectID if needed
-            if (!resolvedID && name) {
-                id allIDs = ((id (*)(id, SEL))objc_msgSend)((id)ffEffect, @selector(userVisibleEffectIDs));
-                SEL typeSel = @selector(effectTypeForEffectID:);
-                SEL nameSel = @selector(displayNameForEffectID:);
-                NSString *transitionType = @"effect.video.transition";
-                NSString *lowerName = [name lowercaseString];
-
-                // Normalize: strip non-alphanumeric chars for fuzzy comparison
-                NSString *(^normalize)(NSString *) = ^NSString *(NSString *s) {
-                    NSMutableString *out = [NSMutableString stringWithCapacity:s.length];
-                    NSString *lower = [s lowercaseString];
-                    for (NSUInteger i = 0; i < lower.length; i++) {
-                        unichar c = [lower characterAtIndex:i];
-                        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
-                            [out appendFormat:@"%C", c];
-                    }
-                    return out;
-                };
-                NSString *normalizedName = normalize(name);
-
-                // Exact match first
-                for (NSString *eid in allIDs) {
-                    id type = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, typeSel, eid);
-                    if (![type isKindOfClass:[NSString class]] ||
-                        ![(NSString *)type isEqualToString:transitionType]) continue;
-                    id dn = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, nameSel, eid);
-                    if ([dn isKindOfClass:[NSString class]] &&
-                        [[(NSString *)dn lowercaseString] isEqualToString:lowerName]) {
-                        resolvedID = eid;
-                        break;
-                    }
-                }
-                // Normalized match
-                if (!resolvedID) {
-                    for (NSString *eid in allIDs) {
-                        id type = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, typeSel, eid);
-                        if (![type isKindOfClass:[NSString class]] ||
-                            ![(NSString *)type isEqualToString:transitionType]) continue;
-                        id dn = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, nameSel, eid);
-                        if ([dn isKindOfClass:[NSString class]] &&
-                            [normalize((NSString *)dn) isEqualToString:normalizedName]) {
-                            resolvedID = eid;
-                            break;
-                        }
-                    }
-                }
-                // Partial match fallback
-                if (!resolvedID) {
-                    for (NSString *eid in allIDs) {
-                        id type = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, typeSel, eid);
-                        if (![type isKindOfClass:[NSString class]] ||
-                            ![(NSString *)type isEqualToString:transitionType]) continue;
-                        id dn = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, nameSel, eid);
-                        if ([dn isKindOfClass:[NSString class]] &&
-                            [[(NSString *)dn lowercaseString] containsString:lowerName]) {
-                            resolvedID = eid;
-                            break;
-                        }
-                    }
-                }
-                if (!resolvedID) {
-                    result = @{@"error": [NSString stringWithFormat:@"No transition found matching '%@'", name]};
-                    return;
-                }
-            }
 
             // Save the current default transition
             id originalDefault = ((id (*)(id, SEL))objc_msgSend)((id)ffEffect,
@@ -13549,13 +13299,9 @@ NSDictionary *SpliceKit_handleTransitionsApply(NSDictionary *params) {
                 return;
             }
 
-            // Get the display name of what we applied
-            id appliedName = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect,
-                @selector(displayNameForEffectID:), resolvedID);
-
             result = @{
                 @"status": @"ok",
-                @"transition": [appliedName isKindOfClass:[NSString class]] ? appliedName : @"Unknown",
+                @"transition": effect[@"name"],
                 @"effectID": resolvedID,
                 @"freezeExtended": @(freezeExtended),
             };
@@ -16591,6 +16337,217 @@ static NSArray *SpliceKit_mixerEffectsInStack(id effectStack) {
     return @[];
 }
 
+static NSUInteger SpliceKit_batchClipEffectCount(id clip, BOOL audio) {
+    id stack = audio ? SpliceKit_mixerBusEffectStackForObject(clip) : SpliceKit_effectDragVideoEffectsTarget(clip);
+    if (!audio && !stack && [clip respondsToSelector:@selector(effectStack)]) {
+        stack = ((id (*)(id, SEL))objc_msgSend)(clip, @selector(effectStack));
+    }
+    id effects = [stack respondsToSelector:@selector(effects)]
+        ? ((id (*)(id, SEL))objc_msgSend)(stack, @selector(effects)) : nil;
+    if (![effects respondsToSelector:@selector(count)] &&
+        [stack respondsToSelector:@selector(visibleEffects)]) {
+        effects = ((id (*)(id, SEL))objc_msgSend)(stack, @selector(visibleEffects));
+    }
+    if (!audio && ![effects respondsToSelector:@selector(count)] && [clip respondsToSelector:@selector(effects)]) {
+        effects = ((id (*)(id, SEL))objc_msgSend)(clip, @selector(effects));
+    }
+    return [effects respondsToSelector:@selector(count)] ? [effects count] : 0;
+}
+
+static CMTimeRange SpliceKit_batchClipRange(id item, id root) {
+    SEL clippedSel = @selector(clippedRangeInContainerSpace:);
+    if ([item respondsToSelector:clippedSel]) {
+        // Clip and playhead coordinates must both be relative to the active
+        // root item, including its nonzero timeline start.
+        return ((CMTimeRange (*)(id, SEL, id))STRET_MSG)(item, clippedSel, root);
+    }
+    SEL effectiveSel = @selector(effectiveRangeOfObject:);
+    return [root respondsToSelector:effectiveSel]
+        ? ((CMTimeRange (*)(id, SEL, id))STRET_MSG)(root, effectiveSel, item)
+        : kCMTimeRangeInvalid;
+}
+
+static NSArray *SpliceKit_batchClipSelection(id timeline) {
+    SEL sel = @selector(selectedItems:includeItemBeforePlayheadIfLast:);
+    if ([timeline respondsToSelector:sel]) {
+        return ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)(timeline, sel, NO, NO);
+    }
+    return [timeline respondsToSelector:@selector(selectedItems)]
+        ? ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(selectedItems)) : nil;
+}
+
+static NSDictionary *SpliceKit_handleBatchClipEdit(NSDictionary *params) {
+    NSNumber *clipCount = params[@"clipCount"];
+    if (![clipCount isKindOfClass:[NSNumber class]] || CFGetTypeID((__bridge CFTypeRef)clipCount) == CFBooleanGetTypeID()) {
+        return @{@"error": @"clipCount must be a nonnegative integer"};
+    }
+    double count = clipCount.doubleValue;
+    if (!(count >= 0 && count < 0x1p63 && floor(count) == count)) {
+        return @{@"error": @"clipCount must be a nonnegative integer"};
+    }
+    NSUInteger limit = clipCount.unsignedIntegerValue ?: NSUIntegerMax;
+    NSString *effectID = params[@"effectID"];
+    NSString *name = params[@"name"];
+    NSString *action = params[@"action"];
+    if ((effectID != nil) + (name != nil) + (action != nil) != 1) {
+        return @{@"error": @"Specify exactly one of effectID, name, or action"};
+    }
+    if ([@"" isEqual:effectID]) return @{@"error": @"effectID must not be empty"};
+    NSString *selectorName = nil;
+    if ([action isKindOfClass:[NSString class]]) selectorName = SpliceKit_colorCorrectionSelectorName(action);
+    if (action && !selectorName) return @{@"error": @"Unsupported color correction action"};
+    SEL correctionSelector = selectorName ? NSSelectorFromString(selectorName) : NULL;
+
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{
+        @try {
+            id timeline = SpliceKit_getActiveTimelineModule();
+            if (!timeline) { result = @{@"error": @"No active timeline module"}; return; }
+            id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
+            id spine = [sequence respondsToSelector:@selector(primaryObject)]
+                ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject)) : nil;
+            id root = [timeline respondsToSelector:@selector(rootItem)]
+                ? ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(rootItem)) : spine;
+            if (root != spine) {
+                result = @{@"error": @"The opened clip has no primary storyline to edit. Go back to the project."};
+                return;
+            }
+            NSArray *items = [spine respondsToSelector:@selector(containedItems)]
+                ? ((id (*)(id, SEL))objc_msgSend)(spine, @selector(containedItems)) : nil;
+            CMTime playhead = SpliceKit_readEditTime(timeline, @selector(playheadTime));
+            if (!root || ![items isKindOfClass:[NSArray class]] || !CMTIME_IS_NUMERIC(playhead)) {
+                result = @{@"error": @"Cannot read primary storyline or playhead"};
+                return;
+            }
+
+            Class gapClass = objc_getClass("FFAnchoredGapGeneratorComponent");
+            Class transitionClass = objc_getClass("FFAnchoredTransition");
+            NSUInteger itemCount = items.count;
+            id itemAtPlayhead = nil;
+            NSUInteger first = 0;
+            for (; first < itemCount; first++) {
+                id item = items[first];
+                CMTimeRange range = SpliceKit_batchClipRange(item, root);
+                CMTime end = CMTimeRangeGetEnd(range);
+                if (!CMTIME_IS_NUMERIC(end)) {
+                    result = @{@"error": @"Cannot read primary-storyline item range"};
+                    return;
+                }
+                if (CMTimeCompare(playhead, end) >= 0) continue;
+
+                BOOL isGap = [item isKindOfClass:gapClass];
+                BOOL isTransition = [item isKindOfClass:transitionClass];
+                if (CMTimeRangeContainsTime(range, playhead) && (!itemAtPlayhead || isGap || isTransition)) {
+                    itemAtPlayhead = item;
+                }
+                if (isGap || isTransition) continue;
+
+                // A transition can overlap the outgoing clip's range.
+                if (first + 1 < itemCount && [items[first + 1] isKindOfClass:transitionClass] &&
+                    CMTimeRangeContainsTime(SpliceKit_batchClipRange(items[first + 1], root), playhead)) {
+                    continue;
+                }
+                break;
+            }
+            if (first == itemCount) {
+                result = @{@"error": @"No primary-storyline clip at or after the playhead"};
+                return;
+            }
+
+            NSMutableArray *targets = [NSMutableArray arrayWithCapacity:MIN(limit, itemCount - first)];
+            NSUInteger last = first;
+            for (NSUInteger i = first; i < itemCount && targets.count < limit; i++) {
+                id item = items[i];
+                if ([item isKindOfClass:gapClass] || [item isKindOfClass:transitionClass]) continue;
+                [targets addObject:item];
+                last = i;
+            }
+
+            id nextItem = last + 1 < itemCount ? items[last + 1] : nil;
+            CMTime nextTime = nextItem ? SpliceKit_batchClipRange(nextItem, root).start : kCMTimeInvalid;
+            if (nextItem && (!CMTIME_IS_NUMERIC(nextTime) || ![timeline respondsToSelector:@selector(setPlayheadTime:)])) {
+                result = @{@"error": @"Cannot move the playhead to the next storyline item"};
+                return;
+            }
+            SEL setSelection = NSSelectorFromString(@"setSelectedItems:");
+            if (![timeline respondsToSelector:setSelection]) setSelection = NSSelectorFromString(@"_setSelectedItems:");
+            if (![timeline respondsToSelector:setSelection]) {
+                result = @{@"error": @"Cannot set timeline selection"};
+                return;
+            }
+
+            NSDictionary *effect = nil;
+            if (!correctionSelector) {
+                effect = SpliceKit_resolveEffectDescriptor(effectID, name, SpliceKitEffectScopeClip);
+                if (effect[@"error"]) { result = effect; return; }
+                if ([effect[@"type"] isEqualToString:@"effect.video.transition"]) {
+                    result = @{@"error": @"A transition is not a clip effect"};
+                    return;
+                }
+            }
+            BOOL audio = [effect[@"type"] isEqualToString:@"effect.audio.effect"];
+            __attribute__((objc_precise_lifetime)) NSMutableData *beforeCounts =
+                [NSMutableData dataWithLength:targets.count * sizeof(NSUInteger)];
+            NSUInteger *before = beforeCounts.mutableBytes;
+            for (NSUInteger i = 0; i < targets.count; i++) {
+                before[i] = SpliceKit_batchClipEffectCount(targets[i], audio);
+            }
+
+            BOOL handled = NO;
+            NSString *applyError = nil;
+            if (correctionSelector) {
+                NSArray *previousSelection = SpliceKit_batchClipSelection(timeline);
+                @try {
+                    ((void (*)(id, SEL, id))objc_msgSend)(timeline, setSelection, targets);
+                    NSArray *selection = SpliceKit_batchClipSelection(timeline);
+                    if (selection.count != targets.count ||
+                        (![selection isEqualToArray:targets] &&
+                         ![[NSSet setWithArray:selection] isEqualToSet:[NSSet setWithArray:targets]])) {
+                        result = @{@"error": @"Could not select exactly the target clips"};
+                        return;
+                    }
+                    handled = [NSApp sendAction:correctionSelector to:timeline from:nil];
+                } @finally {
+                    if (!handled) {
+                        ((void (*)(id, SEL, id))objc_msgSend)(timeline, setSelection, previousSelection ?: @[]);
+                    }
+                }
+                if (!handled) { result = @{@"error": @"Color correction action was not handled"}; return; }
+            } else {
+                handled = SpliceKit_executeAddEffectCommand(effect[@"effectID"], targets, &applyError);
+            }
+
+            NSString *labelKey = action ? @"correction" : @"effect";
+            NSString *label = action ?: effect[@"name"];
+            NSMutableArray *results = [NSMutableArray arrayWithCapacity:targets.count];
+            NSUInteger applied = 0;
+            for (NSUInteger i = 0; i < targets.count; i++) {
+                BOOL success = SpliceKit_batchClipEffectCount(targets[i], audio) > before[i];
+                if (success) applied++;
+                [results addObject:@{@"clip": @(i), @"success": @(success), labelKey: label}];
+            }
+            if (!handled && applied == 0) {
+                result = @{@"error": applyError ?: [NSString stringWithFormat:@"Failed to apply effect '%@'", label]};
+                return;
+            }
+
+            if (nextItem) SpliceKit_setEditPlayhead(timeline, nextTime);
+            id finalSelection = nextItem ?: itemAtPlayhead;
+            ((void (*)(id, SEL, id))objc_msgSend)(timeline, setSelection, finalSelection ? @[finalSelection] : @[]);
+
+            NSMutableDictionary *summary = [@{
+                @"applied": @(applied), @"errors": @(targets.count - applied), @"total": @(targets.count),
+                @"results": results, labelKey: label,
+            } mutableCopy];
+            if (effect) summary[@"effectID"] = effect[@"effectID"];
+            result = summary;
+        } @catch (NSException *e) {
+            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
+        }
+    });
+    return result ?: @{@"error": @"Failed to edit timeline clips"};
+}
+
 static NSDictionary *SpliceKit_mixerEffectSummary(id effect, NSUInteger index) {
     NSMutableDictionary *summary = [NSMutableDictionary dictionary];
     summary[@"index"] = @(index);
@@ -18569,7 +18526,8 @@ NSDictionary *SpliceKit_handleMixerApplyBusEffect(NSDictionary *params) {
                 return;
             }
 
-            NSDictionary *effect = SpliceKit_resolveEffectDescriptor(effectID, name, @"effect.audio.effect");
+            NSDictionary *effect = SpliceKit_resolveEffectDescriptor(effectID.length ? effectID : nil,
+                name, SpliceKitEffectScopeAudioBus);
             if (effect[@"error"]) {
                 result = effect;
                 return;
@@ -21419,7 +21377,8 @@ static NSDictionary *SpliceKit_handleBeatsDetect(NSDictionary *params) {
 // NOTE: Many FFAsset/FFMediaRep methods deadlock when called from main thread
 // inside SpliceKit_executeOnMainThread. This helper runs on a background thread
 // with a timeout to avoid hanging the RPC server.
-static NSString *SpliceKit_getMediaURLForClip(id clip) {
+static NSString *SpliceKit_getMediaURLForClipWithTimeoutStatus(id clip, BOOL *timedOut) {
+    if (timedOut) *timedOut = NO;
     if (!clip) return nil;
 
     __block NSString *result = nil;
@@ -21539,8 +21498,15 @@ static NSString *SpliceKit_getMediaURLForClip(id clip) {
 
     // A timeout is not a completed lookup: the background block can still
     // be updating its result. Read it only after the semaphore signals.
-    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0) return nil;
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0) {
+        if (timedOut) *timedOut = YES;
+        return nil;
+    }
     return result;
+}
+
+static NSString *SpliceKit_getMediaURLForClip(id clip) {
+    return SpliceKit_getMediaURLForClipWithTimeoutStatus(clip, NULL);
 }
 
 #pragma mark - FlexMusic & Montage Maker
@@ -21832,41 +21798,104 @@ static SpliceKit_CMTimeRange SpliceKit_clipRangeForItem(id item) {
     return clipRange;
 }
 
-static id SpliceKit_findBrowserClipMatchingMediaURL(NSString *mediaURL, NSString *fallbackName) {
-    id libs = SpliceKit_activeLibraries();
-    if (![libs isKindOfClass:[NSArray class]]) return nil;
+typedef struct {
+    NSArray *clips;
+    NSMapTable<id, NSString *> *urlsByClip;
+    NSMutableDictionary<NSString *, NSNumber *> *firstIndexByURL;
+    NSMutableIndexSet *pendingURLIndexes;
+    NSUInteger nextURLIndex;
+} SpliceKit_BrowserClipLookup;
 
-    BOOL requireURLMatch = (mediaURL.length > 0);
-    NSString *lowerFallback = requireURLMatch ? nil : [fallbackName lowercaseString];
-    for (id library in (NSArray *)libs) {
-        SEL eventsSel = NSSelectorFromString(@"events");
-        if (![library respondsToSelector:eventsSel]) continue;
-        id events = ((id (*)(id, SEL))objc_msgSend)(library, eventsSel);
-        if (![events isKindOfClass:[NSArray class]]) continue;
+static NSString *SpliceKit_assemblyMediaURLForClip(SpliceKit_BrowserClipLookup *lookup, id clip, BOOL *timedOut) {
+    if (timedOut) *timedOut = NO;
+    if (!clip) return @"";
+    if (!lookup->urlsByClip) {
+        lookup->urlsByClip = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsObjectPointerPersonality
+                                                  valueOptions:NSPointerFunctionsStrongMemory];
+    }
 
-        for (id event in (NSArray *)events) {
-            NSArray *clips = SpliceKit_copyBrowserClipsForEvent(event);
-            for (id clip in clips) {
-                NSString *clipURL = SpliceKit_getMediaURLForClip(clip);
-                if (mediaURL.length > 0 && clipURL.length > 0 && [clipURL isEqualToString:mediaURL]) {
-                    return clip;
-                }
+    NSString *mediaURL = [lookup->urlsByClip objectForKey:clip];
+    if (!mediaURL) {
+        BOOL lookupTimedOut = NO;
+        mediaURL = SpliceKit_getMediaURLForClipWithTimeoutStatus(clip, &lookupTimedOut) ?: @"";
+        if (lookupTimedOut) {
+            if (timedOut) *timedOut = YES;
+        } else {
+            [lookup->urlsByClip setObject:mediaURL forKey:clip];
+        }
+    }
+    return mediaURL;
+}
 
-                if (lowerFallback.length > 0) {
-                    NSString *clipName = SpliceKit_displayNameForItem(clip);
-                    if (clipName.length > 0 &&
-                        [[clipName lowercaseString] containsString:lowerFallback]) {
-                        return clip;
-                    }
+static id SpliceKit_findBrowserClipMatchingMediaURL(SpliceKit_BrowserClipLookup *lookup,
+                                                       NSString *mediaURL, NSString *fallbackName) {
+    BOOL requireURLMatch = mediaURL.length > 0;
+    if (!requireURLMatch && fallbackName.length == 0) return nil;
+
+    if (!lookup->clips) {
+        NSMutableArray *clips = [NSMutableArray array];
+        id libs = SpliceKit_activeLibraries();
+        if ([libs isKindOfClass:[NSArray class]]) {
+            SEL eventsSel = NSSelectorFromString(@"events");
+            for (id library in (NSArray *)libs) {
+                if (![library respondsToSelector:eventsSel]) continue;
+                id events = ((id (*)(id, SEL))objc_msgSend)(library, eventsSel);
+                if (![events isKindOfClass:[NSArray class]]) continue;
+                for (id event in (NSArray *)events) {
+                    [clips addObjectsFromArray:SpliceKit_copyBrowserClipsForEvent(event)];
                 }
             }
         }
+        lookup->clips = clips;
     }
 
+    if (requireURLMatch) {
+        if (!lookup->firstIndexByURL) lookup->firstIndexByURL = [NSMutableDictionary dictionary];
+        NSNumber *match = lookup->firstIndexByURL[mediaURL];
+        NSUInteger matchIndex = match ? match.unsignedIntegerValue : NSNotFound;
+        NSUInteger retryIndex = lookup->pendingURLIndexes ? lookup->pendingURLIndexes.firstIndex : NSNotFound;
+
+        // Retry earlier timeouts before returning a known match or extending the index.
+        while (retryIndex < matchIndex ||
+               (matchIndex == NSNotFound && lookup->nextURLIndex < lookup->clips.count)) {
+            BOOL retry = retryIndex < matchIndex;
+            NSUInteger index;
+            if (retry) {
+                index = retryIndex;
+                retryIndex = [lookup->pendingURLIndexes indexGreaterThanIndex:index];
+            } else {
+                index = lookup->nextURLIndex++;
+            }
+
+            id clip = lookup->clips[index];
+            BOOL timedOut = NO;
+            NSString *clipURL = SpliceKit_assemblyMediaURLForClip(lookup, clip, &timedOut);
+            if (timedOut) {
+                if (!retry) {
+                    if (!lookup->pendingURLIndexes) lookup->pendingURLIndexes = [NSMutableIndexSet indexSet];
+                    [lookup->pendingURLIndexes addIndex:index];
+                }
+                continue;
+            }
+
+            if (retry) [lookup->pendingURLIndexes removeIndex:index];
+            if (clipURL.length == 0) continue;
+            NSNumber *firstIndex = lookup->firstIndexByURL[clipURL];
+            if (!firstIndex || index < firstIndex.unsignedIntegerValue) lookup->firstIndexByURL[clipURL] = @(index);
+            if ([clipURL isEqualToString:mediaURL]) return clip;
+        }
+        return match ? lookup->clips[matchIndex] : nil;
+    }
+
+    NSString *lowerFallback = [fallbackName lowercaseString];
+    for (id clip in lookup->clips) {
+        NSString *clipName = SpliceKit_displayNameForItem(clip);
+        if (clipName.length > 0 && [[clipName lowercaseString] containsString:lowerFallback]) return clip;
+    }
     return nil;
 }
 
-static id SpliceKit_normalizeSourceObjectForInsertion(id sourceObject) {
+static id SpliceKit_normalizeSourceObjectForInsertion(id sourceObject, SpliceKit_BrowserClipLookup *lookup) {
     if (!sourceObject) return nil;
 
     SEL mediaRangeSel = NSSelectorFromString(@"mediaRange");
@@ -21902,23 +21931,22 @@ static id SpliceKit_normalizeSourceObjectForInsertion(id sourceObject) {
     }
 
     // Last resort: find the matching browser clip by media URL or display name.
-    NSString *normMediaURL = SpliceKit_getMediaURLForClip(sourceObject) ?: @"";
+    NSString *normMediaURL = SpliceKit_assemblyMediaURLForClip(lookup, sourceObject, NULL);
     NSString *normDisplayName = SpliceKit_displayNameForItem(sourceObject);
-    if (normMediaURL.length > 0 || normDisplayName.length > 0) {
-        id browserClip = SpliceKit_findBrowserClipMatchingMediaURL(normMediaURL, normDisplayName);
-        if (!browserClip && normMediaURL.length > 0 && normDisplayName.length > 0) {
-            // URL didn't match (media may be wrapped in a browser sequence). Try name only.
-            browserClip = SpliceKit_findBrowserClipMatchingMediaURL(nil, normDisplayName);
-        }
-        if (browserClip) return browserClip;
+    id browserClip = SpliceKit_findBrowserClipMatchingMediaURL(lookup, normMediaURL, normDisplayName);
+    if (!browserClip && normMediaURL.length > 0 && normDisplayName.length > 0) {
+        // URL didn't match (media may be wrapped in a browser sequence). Try name only.
+        browserClip = SpliceKit_findBrowserClipMatchingMediaURL(lookup, nil, normDisplayName);
     }
+    if (browserClip) return browserClip;
 
     return sourceObject;
 }
 
 static NSDictionary *SpliceKit_prepareBrowserClipSourceForInsertion(id sourceBrowserClip,
                                                                     SpliceKit_CMTimeRange clipRange,
-                                                                    BOOL preferAudio) {
+                                                                    BOOL preferAudio,
+                                                                    SpliceKit_BrowserClipLookup *lookup) {
     NSMutableDictionary *diag = [NSMutableDictionary dictionary];
     diag[@"ok"] = @NO;
 
@@ -21932,7 +21960,7 @@ static NSDictionary *SpliceKit_prepareBrowserClipSourceForInsertion(id sourceBro
     }
     diag[@"sourceClipClass"] = NSStringFromClass([sourceBrowserClip class]) ?: @"";
 
-    id insertionSource = SpliceKit_normalizeSourceObjectForInsertion(sourceBrowserClip);
+    id insertionSource = SpliceKit_normalizeSourceObjectForInsertion(sourceBrowserClip, lookup);
     if (!insertionSource) {
         diag[@"error"] = @"Unable to normalize source object for insertion";
         return diag;
@@ -22644,7 +22672,8 @@ static NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *pa
                 result = @{@"error": @"Source clip has no usable timing metadata for the requested grid"};
                 return;
             }
-            NSString *sourceMediaURL = SpliceKit_getMediaURLForClip(sourceItem) ?: @"";
+            SpliceKit_BrowserClipLookup browserLookup = {0};
+            NSString *sourceMediaURL = SpliceKit_assemblyMediaURLForClip(&browserLookup, sourceItem, NULL);
             if (sourceMediaURL.length == 0 && [sourceItem respondsToSelector:NSSelectorFromString(@"media")]) {
                 id sourceMedia = ((id (*)(id, SEL))objc_msgSend)(sourceItem, NSSelectorFromString(@"media"));
                 SEL originalMediaURLSel = NSSelectorFromString(@"originalMediaURL");
@@ -22657,7 +22686,7 @@ static NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *pa
             }
             NSString *sourceFallbackName = [sourceEntry[@"name"] isKindOfClass:[NSString class]]
                 ? sourceEntry[@"name"] : SpliceKit_displayNameForItem(sourceItem);
-            id sourceBrowserClip = SpliceKit_findBrowserClipMatchingMediaURL(sourceMediaURL, sourceFallbackName);
+            id sourceBrowserClip = SpliceKit_findBrowserClipMatchingMediaURL(&browserLookup, sourceMediaURL, sourceFallbackName);
             id sourceInsertObject = sourceBrowserClip ?: sourceItem;
 
             NSMutableArray<NSNumber *> *boundaries = [NSMutableArray arrayWithObject:@0.0];
@@ -22723,7 +22752,7 @@ static NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *pa
                     double durationSec = [entry[@"end"] doubleValue] - [entry[@"start"] doubleValue];
                     if (durationSec <= 0.050) continue;
 
-                    NSString *mediaURL = SpliceKit_getMediaURLForClip(clip) ?: @"";
+                    NSString *mediaURL = SpliceKit_assemblyMediaURLForClip(&browserLookup, clip, NULL);
                     if (mediaURL.length > 0) {
                         if (sourceMediaURL.length > 0 && [mediaURL isEqualToString:sourceMediaURL]) continue;
                         if (SpliceKit_mediaURLLooksAudioOnly(mediaURL)) continue;
@@ -22734,11 +22763,11 @@ static NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *pa
                     // FFAnchoredMediaComponent objects from another sequence's timeline.
                     NSString *clipDisplayName = [entry[@"name"] isKindOfClass:[NSString class]]
                         ? entry[@"name"] : SpliceKit_displayNameForItem(clip);
-                    id browserClip = SpliceKit_findBrowserClipMatchingMediaURL(mediaURL, clipDisplayName);
-                    if (!browserClip) {
+                    id browserClip = SpliceKit_findBrowserClipMatchingMediaURL(&browserLookup, mediaURL, clipDisplayName);
+                    if (!browserClip && mediaURL.length > 0) {
                         // URL didn't match — media is likely inside a browser sequence.
                         // Fall back to name-based matching against browser clips.
-                        browserClip = SpliceKit_findBrowserClipMatchingMediaURL(nil, clipDisplayName);
+                        browserClip = SpliceKit_findBrowserClipMatchingMediaURL(&browserLookup, nil, clipDisplayName);
                     }
                     id poolClip = browserClip ?: clip;
                     double poolDurationSec = durationSec;
@@ -22805,7 +22834,7 @@ static NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *pa
                         }
                         if (durationSec <= 0.050) continue;
 
-                        NSString *mediaURL = SpliceKit_getMediaURLForClip(clip) ?: @"";
+                        NSString *mediaURL = SpliceKit_assemblyMediaURLForClip(&browserLookup, clip, NULL);
                         NSString *clipClassName = NSStringFromClass([clip class]) ?: @"";
                         if (mediaURL.length > 0) {
                             if (sourceMediaURL.length > 0 && [mediaURL isEqualToString:sourceMediaURL]) continue;
@@ -22918,7 +22947,7 @@ static NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *pa
                     NSMutableDictionary *candidate = eligible[choiceIndex];
                     NSString *mediaURL = candidate[@"mediaURL"];
                     if (![mediaURL isKindOfClass:[NSString class]] || mediaURL.length == 0) {
-                        NSString *resolved = SpliceKit_getMediaURLForClip(candidate[@"clip"]);
+                        NSString *resolved = SpliceKit_assemblyMediaURLForClip(&browserLookup, candidate[@"clip"], NULL);
                         if (resolved.length > 0) {
                             if (sourceMediaURL.length > 0 && [resolved isEqualToString:sourceMediaURL]) {
                                 [eligible removeObjectAtIndex:choiceIndex];
@@ -23064,7 +23093,7 @@ static NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *pa
             }
             NSString *songMediaURLForBuild = sourceMediaURL.length > 0
                 ? sourceMediaURL
-                : (sourceInsertObject ? (SpliceKit_getMediaURLForClip(sourceInsertObject) ?: @"") : @"");
+                : SpliceKit_assemblyMediaURLForClip(&browserLookup, sourceInsertObject, NULL);
 
             if ([buildMode isEqualToString:@"fcpxml"]) {
                 NSString *fcpxmlError = nil;
@@ -23203,7 +23232,8 @@ static NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *pa
                     segmentRange.start = SpliceKit_addSecondsToCMTime(sourceClipRange.start, inSeconds);
                     segmentRange.duration = SpliceKit_makeCMTimeWithTimescale(durationSeconds, segmentTimescale);
 
-                    NSDictionary *sourcePrep = SpliceKit_prepareBrowserClipSourceForInsertion(sourceClip, segmentRange, NO) ?: @{};
+                    NSDictionary *sourcePrep = SpliceKit_prepareBrowserClipSourceForInsertion(
+                        sourceClip, segmentRange, NO, &browserLookup) ?: @{};
                     if (![sourcePrep[@"ok"] boolValue]) {
                         entry[@"status"] = @"failed";
                         entry[@"reason"] = [sourcePrep[@"error"] isKindOfClass:[NSString class]]
@@ -23249,7 +23279,8 @@ static NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *pa
                 SpliceKit_CMTimeRange songInsertRange = sourceClipRange;
                 songInsertRange.duration = SpliceKit_makeCMTimeWithTimescale(targetSongSeconds, songTimescale);
 
-                songAudioPrep = SpliceKit_prepareBrowserClipSourceForInsertion(sourceInsertObject, songInsertRange, YES) ?: @{};
+                songAudioPrep = SpliceKit_prepareBrowserClipSourceForInsertion(
+                    sourceInsertObject, songInsertRange, YES, &browserLookup) ?: @{};
                 if (![songAudioPrep[@"ok"] boolValue]) {
                     songAudioError = [songAudioPrep[@"error"] isKindOfClass:[NSString class]]
                         ? songAudioPrep[@"error"] : @"Could not prepare the source song for insertion";
@@ -24378,6 +24409,26 @@ NSDictionary *SpliceKit_handleMontageAnalyze(NSDictionary *params) {
 
 // ---------- 7. montage.planEdit ----------
 
+static NSDictionary *SpliceKit_nextMontageClip(NSArray *sortedClips, NSMutableSet *usedHandles,
+                                                NSUInteger *nextClipIndex, NSUInteger *reuseIndex) {
+    while (*nextClipIndex < sortedClips.count) {
+        NSDictionary *clip = sortedClips[(*nextClipIndex)++];
+        NSString *handle = clip[@"handle"];
+        if (handle && ![usedHandles containsObject:handle]) {
+            [usedHandles addObject:handle];
+            return clip;
+        }
+    }
+
+    // Reuse rotates through the full score order; only the unused scan resets.
+    [usedHandles removeAllObjects];
+    *nextClipIndex = 0;
+    NSDictionary *clip = sortedClips[(*reuseIndex)++ % sortedClips.count];
+    NSString *handle = clip[@"handle"];
+    if (handle) [usedHandles addObject:handle];
+    return clip;
+}
+
 static NSDictionary *SpliceKit_handleMontagePlan(NSDictionary *params) {
     NSArray *beats = params[@"beats"];
     NSArray *bars = params[@"bars"];
@@ -24419,7 +24470,8 @@ static NSDictionary *SpliceKit_handleMontagePlan(NSDictionary *params) {
 
     NSMutableArray *editPlan = [NSMutableArray array];
     NSMutableSet *usedHandles = [NSMutableSet set];
-    NSInteger clipPoolIndex = 0;
+    NSUInteger nextClipIndex = 0;
+    NSUInteger reuseIndex = 0;
 
     for (NSUInteger i = 0; i < sortedCuts.count - 1; i++) {
         double segStart = [sortedCuts[i] doubleValue];
@@ -24428,25 +24480,7 @@ static NSDictionary *SpliceKit_handleMontagePlan(NSDictionary *params) {
 
         if (segDuration <= 0.01) continue; // skip degenerate segments
 
-        // Pick the highest-scoring unused clip
-        NSDictionary *chosenClip = nil;
-        for (NSUInteger j = 0; j < sortedClips.count; j++) {
-            NSString *h = sortedClips[j][@"handle"];
-            if (h && ![usedHandles containsObject:h]) {
-                chosenClip = sortedClips[j];
-                [usedHandles addObject:h];
-                break;
-            }
-        }
-
-        // If all clips used, start reusing from the top
-        if (!chosenClip) {
-            [usedHandles removeAllObjects];
-            chosenClip = sortedClips[clipPoolIndex % sortedClips.count];
-            NSString *h = chosenClip[@"handle"];
-            if (h) [usedHandles addObject:h];
-            clipPoolIndex++;
-        }
+        NSDictionary *chosenClip = SpliceKit_nextMontageClip(sortedClips, usedHandles, &nextClipIndex, &reuseIndex);
 
         double clipDuration = [chosenClip[@"durationSeconds"] doubleValue];
         if (clipDuration <= 0) clipDuration = [chosenClip[@"duration"] doubleValue];
@@ -24904,29 +24938,15 @@ static NSDictionary *SpliceKit_handleMontageAuto(NSDictionary *params) {
                     return [b[@"score"] compare:a[@"score"]];
                 }];
 
-            NSInteger poolIdx = 0;
+            NSUInteger nextClipIndex = 0;
+            NSUInteger reuseIndex = 0;
             for (NSUInteger i = 0; i < sortedCuts.count - 1; i++) {
                 double segStart = [sortedCuts[i] doubleValue];
                 double segEnd = [sortedCuts[i + 1] doubleValue];
                 double segDuration = segEnd - segStart;
                 if (segDuration <= 0.01) continue;
 
-                NSDictionary *chosenClip = nil;
-                for (NSUInteger j = 0; j < sortedClips.count; j++) {
-                    NSString *ch = sortedClips[j][@"handle"];
-                    if (ch && ![usedHandles containsObject:ch]) {
-                        chosenClip = sortedClips[j];
-                        [usedHandles addObject:ch];
-                        break;
-                    }
-                }
-                if (!chosenClip) {
-                    [usedHandles removeAllObjects];
-                    chosenClip = sortedClips[poolIdx % sortedClips.count];
-                    NSString *ch = chosenClip[@"handle"];
-                    if (ch) [usedHandles addObject:ch];
-                    poolIdx++;
-                }
+                NSDictionary *chosenClip = SpliceKit_nextMontageClip(sortedClips, usedHandles, &nextClipIndex, &reuseIndex);
 
                 double clipDur = [chosenClip[@"durationSeconds"] doubleValue];
                 double inPt = 0;
@@ -25257,26 +25277,249 @@ static NSArray *SpliceKit_logCategoryNames(void) {
 // ObjC selectors, declare struct types from ivars, and add protocol comments.
 //
 
-// Helper: serialize a single method with dladdr info (which binary owns the IMP)
-static NSDictionary *SpliceKit_serializeMethod(Method m) {
+typedef char *(*SpliceKitSwiftDemangler)(const char *, size_t, char *, size_t *, uint32_t);
+
+@interface SpliceKitRuntimeImage : NSObject {
+@public
+    NSString *path;
+    NSString *name;
+    uint32_t index;
+    NSArray<NSString *> *classNames;
+}
+@end
+@implementation SpliceKitRuntimeImage
+@end
+
+@interface SpliceKitRuntimeSymbol : NSObject {
+@public
+    NSString *address;
+    NSString *image;
+    NSString *name;
+    NSString *symbolAddress;
+    SpliceKitSwiftDemangler demangler;
+    NSString *demangled;
+}
+@end
+@implementation SpliceKitRuntimeSymbol
+@end
+
+@interface SpliceKitRuntimeSnapshot : NSObject {
+@public
+    uint64_t generation;
+    uint32_t imageCount;
+    NSArray<SpliceKitRuntimeImage *> *images;
+    CFMutableDictionaryRef symbols;
+}
+@end
+@implementation SpliceKitRuntimeSnapshot
+- (void)dealloc {
+    if (symbols) CFRelease(symbols);
+}
+@end
+
+static uint64_t sRuntimeImageGeneration;
+static os_unfair_lock sRuntimeCacheLock = OS_UNFAIR_LOCK_INIT;
+static SpliceKitRuntimeSnapshot *sRuntimeSnapshot;
+
+static void SpliceKit_runtimeObjCImageLoaded(const struct mach_header *header) {
+    __atomic_fetch_add(&sRuntimeImageGeneration, 1, __ATOMIC_SEQ_CST);
+}
+
+static void SpliceKit_runtimeImageChanged(const struct mach_header *header, intptr_t slide) {
+    SpliceKit_runtimeObjCImageLoaded(header);
+}
+
+static uint64_t SpliceKit_runtimeImageGeneration(void) {
+    return __atomic_load_n(&sRuntimeImageGeneration, __ATOMIC_SEQ_CST);
+}
+
+static BOOL SpliceKit_runtimeSnapshotIsCurrent(SpliceKitRuntimeSnapshot *snapshot) {
+    // dyld can notify removal before updating the image list.
+    return snapshot->imageCount == _dyld_image_count()
+        && snapshot->generation == SpliceKit_runtimeImageGeneration();
+}
+
+static SpliceKitRuntimeSnapshot *SpliceKit_runtimeSnapshot(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        // Registration replays existing images before we read the first generation.
+        _dyld_register_func_for_add_image(SpliceKit_runtimeImageChanged);
+        _dyld_register_func_for_remove_image(SpliceKit_runtimeImageChanged);
+        // dyld's add notification can precede ObjC's image fixups.
+        objc_addLoadImageFunc(SpliceKit_runtimeObjCImageLoaded);
+    });
+
+    for (;;) @autoreleasepool {
+        uint64_t generation = SpliceKit_runtimeImageGeneration();
+        uint32_t count = _dyld_image_count();
+        os_unfair_lock_lock(&sRuntimeCacheLock);
+        SpliceKitRuntimeSnapshot *cached = sRuntimeSnapshot;
+        os_unfair_lock_unlock(&sRuntimeCacheLock);
+        if (cached && cached->generation == generation && cached->imageCount == count
+            && generation == SpliceKit_runtimeImageGeneration()) return cached;
+        NSMutableArray *images = [NSMutableArray arrayWithCapacity:count];
+        for (uint32_t i = 0; i < count; i++) {
+            const char *name = _dyld_get_image_name(i);
+            if (!name) continue;
+            SpliceKitRuntimeImage *image = [SpliceKitRuntimeImage new];
+            image->path = @(name);
+            image->name = image->path.lastPathComponent;
+            image->index = i;
+            [images addObject:image];
+        }
+
+        SpliceKitRuntimeSnapshot *snapshot = [SpliceKitRuntimeSnapshot new];
+        snapshot->generation = generation;
+        snapshot->imageCount = count;
+        snapshot->images = images;
+        snapshot->symbols = CFDictionaryCreateMutable(NULL, 0, NULL, &kCFTypeDictionaryValueCallBacks);
+
+        if (count != _dyld_image_count()) continue;
+        os_unfair_lock_lock(&sRuntimeCacheLock);
+        // Do not overwrite a snapshot another request published during this build.
+        SpliceKitRuntimeSnapshot *previous __attribute__((objc_precise_lifetime)) = sRuntimeSnapshot;
+        if (previous == cached && generation == SpliceKit_runtimeImageGeneration()) {
+            sRuntimeSnapshot = snapshot;
+        }
+        SpliceKitRuntimeSnapshot *published = sRuntimeSnapshot;
+        os_unfair_lock_unlock(&sRuntimeCacheLock);
+        if (published && SpliceKit_runtimeSnapshotIsCurrent(published)) return published;
+    }
+}
+
+static NSArray<NSString *> *SpliceKit_runtimeImageClasses(SpliceKitRuntimeSnapshot *snapshot,
+                                                         SpliceKitRuntimeImage *image) {
+    if (snapshot->generation != SpliceKit_runtimeImageGeneration()) return @[];
+
+    os_unfair_lock_lock(&sRuntimeCacheLock);
+    NSArray *cached = image->classNames;
+    os_unfair_lock_unlock(&sRuntimeCacheLock);
+    if (cached) return cached;
+
+    // Preserve the runtime's per-image class order and exact membership, including Swift classes.
+    unsigned int count = 0;
+    const char **names = objc_copyClassNamesForImage(image->path.UTF8String, &count);
+    NSMutableArray *classes = count ? [NSMutableArray arrayWithCapacity:count] : nil;
+    for (unsigned int i = 0; i < count; i++) {
+        [classes addObject:@(names[i])];
+    }
+    free(names);
+
+    os_unfair_lock_lock(&sRuntimeCacheLock);
+    if (!image->classNames && snapshot->generation == SpliceKit_runtimeImageGeneration()) {
+        image->classNames = classes ?: @[];
+    }
+    cached = image->classNames;
+    os_unfair_lock_unlock(&sRuntimeCacheLock);
+    return cached ?: @[];
+}
+
+static BOOL SpliceKit_runtimeImageMatches(SpliceKitRuntimeImage *image, NSString *filter) {
+    return !filter || [image->name localizedCaseInsensitiveContainsString:filter]
+                   || [image->path localizedCaseInsensitiveContainsString:filter];
+}
+
+static NSDictionary *SpliceKit_runtimeImageInfo(SpliceKitRuntimeImage *image, NSUInteger classCount) {
+    intptr_t slide = _dyld_get_image_vmaddr_slide(image->index);
+    const struct mach_header *header = _dyld_get_image_header(image->index);
+    return @{
+        @"path": image->path,
+        @"name": image->name,
+        @"index": @(image->index),
+        @"baseAddress": [NSString stringWithFormat:@"0x%lx", (unsigned long)header],
+        @"slide": [NSString stringWithFormat:@"0x%lx", (unsigned long)slide],
+        @"classCount": @(classCount)
+    };
+}
+
+static SpliceKitRuntimeSymbol *SpliceKit_runtimeSymbol(SpliceKitRuntimeSnapshot *snapshot, IMP imp) {
+    const void *key = (const void *)imp;
+    os_unfair_lock_lock(&sRuntimeCacheLock);
+    SpliceKitRuntimeSymbol *cached = (__bridge SpliceKitRuntimeSymbol *)
+        CFDictionaryGetValue(snapshot->symbols, key);
+    os_unfair_lock_unlock(&sRuntimeCacheLock);
+    if (cached) return cached;
+
+    SpliceKitRuntimeSymbol *symbol = [SpliceKitRuntimeSymbol new];
+    symbol->address = [NSString stringWithFormat:@"0x%lx", (unsigned long)imp];
+    Dl_info info;
+    if (dladdr(key, &info)) {
+        if (info.dli_fname) symbol->image = [@(info.dli_fname) lastPathComponent];
+        if (info.dli_sname) symbol->name = @(info.dli_sname);
+        if (info.dli_saddr) {
+            symbol->symbolAddress = info.dli_saddr == key ? symbol->address
+                : [NSString stringWithFormat:@"0x%lx", (unsigned long)info.dli_saddr];
+        }
+    }
+
+    os_unfair_lock_lock(&sRuntimeCacheLock);
+    if (snapshot->generation == SpliceKit_runtimeImageGeneration()) {
+        cached = (__bridge SpliceKitRuntimeSymbol *)CFDictionaryGetValue(snapshot->symbols, key);
+        if (!cached) CFDictionarySetValue(snapshot->symbols, key, (__bridge const void *)symbol);
+    }
+    os_unfair_lock_unlock(&sRuntimeCacheLock);
+    return cached ?: symbol;
+}
+
+static NSString *SpliceKit_runtimeDemangledSymbol(SpliceKitRuntimeSnapshot *snapshot,
+                                                  SpliceKitRuntimeSymbol *symbol,
+                                                  SpliceKitSwiftDemangler demangler) {
+    if (!demangler || (![symbol->name hasPrefix:@"$s"] && ![symbol->name hasPrefix:@"_$s"])) return nil;
+
+    os_unfair_lock_lock(&sRuntimeCacheLock);
+    BOOL cached = symbol->demangler == demangler;
+    NSString *demangled = symbol->demangled;
+    os_unfair_lock_unlock(&sRuntimeCacheLock);
+    if (cached) return demangled;
+
+    const char *raw = symbol->name.UTF8String;
+    char *result = demangler(raw[0] == '_' ? raw + 1 : raw, 0, NULL, NULL, 0);
+    demangled = result ? @(result) : nil;
+    free(result);
+
+    os_unfair_lock_lock(&sRuntimeCacheLock);
+    if (snapshot->generation == SpliceKit_runtimeImageGeneration()) {
+        symbol->demangler = demangler;
+        symbol->demangled = demangled;
+    }
+    os_unfair_lock_unlock(&sRuntimeCacheLock);
+    return demangled;
+}
+
+static NSDictionary *SpliceKit_withRuntimeSnapshot(
+    NSDictionary *params, NSDictionary *(*handler)(NSDictionary *, SpliceKitRuntimeSnapshot *)) {
+    for (;;) @autoreleasepool {
+        SpliceKitRuntimeSnapshot *snapshot = SpliceKit_runtimeSnapshot();
+        NSDictionary *result = handler(params, snapshot);
+        if (result && SpliceKit_runtimeSnapshotIsCurrent(snapshot)) return result;
+    }
+}
+
+// Serialize a live method, reusing symbolization for its current IMP.
+static NSDictionary *SpliceKit_serializeMethod(Method m, SpliceKitRuntimeSnapshot *snapshot) {
     SEL sel = method_getName(m);
     const char *types = method_getTypeEncoding(m);
     IMP imp = method_getImplementation(m);
 
-    NSMutableDictionary *info = [NSMutableDictionary dictionary];
-    info[@"selector"] = NSStringFromSelector(sel);
-    info[@"typeEncoding"] = types ? @(types) : @"";
-    info[@"imp"] = [NSString stringWithFormat:@"0x%lx", (unsigned long)imp];
-
-    // dladdr: which image owns this IMP + nearest symbol name
-    Dl_info dlinfo;
-    if (dladdr((void *)imp, &dlinfo)) {
-        if (dlinfo.dli_fname) info[@"image"] = [@(dlinfo.dli_fname) lastPathComponent];
-        if (dlinfo.dli_sname) info[@"symbol"] = @(dlinfo.dli_sname);
-        if (dlinfo.dli_saddr) info[@"symbolAddr"] = [NSString stringWithFormat:@"0x%lx",
-                                                       (unsigned long)dlinfo.dli_saddr];
+    SpliceKitRuntimeSymbol *symbol __attribute__((objc_precise_lifetime)) = SpliceKit_runtimeSymbol(snapshot, imp);
+    NSString *selector __attribute__((objc_precise_lifetime)) = NSStringFromSelector(sel);
+    NSString *typeEncoding __attribute__((objc_precise_lifetime)) = types ? @(types) : @"";
+    id<NSCopying> __unsafe_unretained keys[6] = {@"selector", @"typeEncoding", @"imp"};
+    id __unsafe_unretained values[6] = {selector, typeEncoding, symbol->address};
+    NSUInteger count = 3;
+    if (symbol->image) {
+        keys[count] = @"image";
+        values[count++] = symbol->image;
     }
-    return info;
+    if (symbol->name) {
+        keys[count] = @"symbol";
+        values[count++] = symbol->name;
+    }
+    if (symbol->symbolAddress) {
+        keys[count] = @"symbolAddr";
+        values[count++] = symbol->symbolAddress;
+    }
+    return [NSDictionary dictionaryWithObjects:values forKeys:keys count:count];
 }
 
 // Helper: serialize protocol method declarations
@@ -25357,7 +25600,7 @@ static NSArray *SpliceKit_parseIvarLayout(const uint8_t *layout) {
     return indices;
 }
 
-static NSDictionary *SpliceKit_classMetadata(Class cls) {
+static NSDictionary *SpliceKit_classMetadata(Class cls, SpliceKitRuntimeSnapshot *snapshot) {
     NSString *className = NSStringFromClass(cls);
 
     // Instance methods with dladdr
@@ -25366,7 +25609,7 @@ static NSDictionary *SpliceKit_classMetadata(Class cls) {
     Method *mList = class_copyMethodList(cls, &mCount);
     if (mList) {
         for (unsigned int i = 0; i < mCount; i++) {
-            [instanceMethods addObject:SpliceKit_serializeMethod(mList[i])];
+            [instanceMethods addObject:SpliceKit_serializeMethod(mList[i], snapshot)];
         }
         free(mList);
     }
@@ -25379,7 +25622,7 @@ static NSDictionary *SpliceKit_classMetadata(Class cls) {
         Method *cmList = class_copyMethodList(metaCls, &cmCount);
         if (cmList) {
             for (unsigned int i = 0; i < cmCount; i++) {
-                [classMethods addObject:SpliceKit_serializeMethod(cmList[i])];
+                [classMethods addObject:SpliceKit_serializeMethod(cmList[i], snapshot)];
             }
             free(cmList);
         }
@@ -25487,74 +25730,37 @@ static NSDictionary *SpliceKit_classMetadata(Class cls) {
     };
 }
 
-static NSDictionary *SpliceKit_handleDumpRuntimeMetadata(NSDictionary *params) {
+static NSDictionary *SpliceKit_dumpRuntimeMetadata(NSDictionary *params, SpliceKitRuntimeSnapshot *snapshot) {
     NSString *binaryFilter = params[@"binary"]; // optional: filter to one binary
-    NSArray *includeFields = params[@"include"]; // optional: subset of fields
     BOOL classesOnly = [params[@"classesOnly"] boolValue]; // just class names, no details
 
     NSMutableArray *images = [NSMutableArray array];
     NSMutableDictionary *classesByImage = [NSMutableDictionary dictionary];
 
-    uint32_t imageCount = _dyld_image_count();
-    for (uint32_t i = 0; i < imageCount; i++) {
-        const char *imageName = _dyld_get_image_name(i);
-        if (!imageName) continue;
+    for (SpliceKitRuntimeImage *image in snapshot->images) {
+        if (!SpliceKit_runtimeImageMatches(image, binaryFilter)) continue;
+        NSArray<NSString *> *classNames = SpliceKit_runtimeImageClasses(snapshot, image);
+        if (classNames.count == 0) continue;
 
-        NSString *imagePath = @(imageName);
-        NSString *shortName = [imagePath lastPathComponent];
-
-        // If binary filter specified, skip non-matching images
-        if (binaryFilter && ![shortName localizedCaseInsensitiveContainsString:binaryFilter]
-            && ![imagePath localizedCaseInsensitiveContainsString:binaryFilter]) {
+        [images addObject:SpliceKit_runtimeImageInfo(image, classNames.count)];
+        if (classesOnly) {
+            classesByImage[image->name] = classNames;
             continue;
         }
 
-        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
-        const struct mach_header *header = _dyld_get_image_header(i);
-        uintptr_t baseAddr = (uintptr_t)header;
-
-        NSDictionary *imageInfo = @{
-            @"path": imagePath,
-            @"name": shortName,
-            @"index": @(i),
-            @"baseAddress": [NSString stringWithFormat:@"0x%lx", (unsigned long)baseAddr],
-            @"slide": [NSString stringWithFormat:@"0x%lx", (unsigned long)slide]
-        };
-
-        // Get classes for this image
-        unsigned int classCount = 0;
-        const char **classNames = objc_copyClassNamesForImage(imageName, &classCount);
-        if (classCount == 0) {
-            if (classNames) free(classNames);
-            continue; // skip images with no ObjC classes
-        }
-
-        NSMutableArray *classData = [NSMutableArray array];
-        if (classesOnly) {
-            // Fast path: just class names
-            for (unsigned int j = 0; j < classCount; j++) {
-                [classData addObject:@(classNames[j])];
-            }
-        } else {
-            // Full metadata for each class
-            for (unsigned int j = 0; j < classCount; j++) {
-                @try {
-                    Class cls = objc_getClass(classNames[j]);
-                    if (!cls) continue;
-                    NSDictionary *meta = SpliceKit_classMetadata(cls);
-                    [classData addObject:meta];
-                } @catch (NSException *e) {
-                    // Skip problematic classes
-                    [classData addObject:@{@"name": @(classNames[j]), @"error": e.reason ?: @"unknown"}];
-                }
+        NSMutableArray *classData = [NSMutableArray arrayWithCapacity:classNames.count];
+        for (NSString *className in classNames) {
+            @try {
+                Class cls = objc_getClass(className.UTF8String);
+                if (!cls) continue;
+                NSDictionary *meta = SpliceKit_classMetadata(cls, snapshot);
+                [classData addObject:meta];
+            } @catch (NSException *e) {
+                // Skip problematic classes
+                [classData addObject:@{@"name": className, @"error": e.reason ?: @"unknown"}];
             }
         }
-        free(classNames);
-
-        NSMutableDictionary *entry = [imageInfo mutableCopy];
-        entry[@"classCount"] = @(classCount);
-        [images addObject:entry];
-        classesByImage[shortName] = classData;
+        classesByImage[image->name] = classData;
     }
 
     NSUInteger totalClasses = 0;
@@ -25570,44 +25776,25 @@ static NSDictionary *SpliceKit_handleDumpRuntimeMetadata(NSDictionary *params) {
     };
 }
 
-// Lightweight: just list loaded images with addresses/slides (no class enumeration)
-static NSDictionary *SpliceKit_handleListLoadedImages(NSDictionary *params) {
+static NSDictionary *SpliceKit_handleDumpRuntimeMetadata(NSDictionary *params) {
+    return SpliceKit_withRuntimeSnapshot(params, SpliceKit_dumpRuntimeMetadata);
+}
+
+static NSDictionary *SpliceKit_listLoadedImages(NSDictionary *params, SpliceKitRuntimeSnapshot *snapshot) {
     NSString *filter = params[@"filter"];
     NSMutableArray *images = [NSMutableArray array];
 
-    uint32_t imageCount = _dyld_image_count();
-    for (uint32_t i = 0; i < imageCount; i++) {
-        const char *imageName = _dyld_get_image_name(i);
-        if (!imageName) continue;
-
-        NSString *imagePath = @(imageName);
-        NSString *shortName = [imagePath lastPathComponent];
-
-        if (filter && ![shortName localizedCaseInsensitiveContainsString:filter]
-            && ![imagePath localizedCaseInsensitiveContainsString:filter]) {
-            continue;
-        }
-
-        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
-        const struct mach_header *header = _dyld_get_image_header(i);
-        uintptr_t baseAddr = (uintptr_t)header;
-
-        // Count classes for this image
-        unsigned int classCount = 0;
-        const char **classNames = objc_copyClassNamesForImage(imageName, &classCount);
-        if (classNames) free(classNames);
-
-        [images addObject:@{
-            @"path": imagePath,
-            @"name": shortName,
-            @"index": @(i),
-            @"baseAddress": [NSString stringWithFormat:@"0x%lx", (unsigned long)baseAddr],
-            @"slide": [NSString stringWithFormat:@"0x%lx", (unsigned long)slide],
-            @"classCount": @(classCount)
-        }];
+    for (SpliceKitRuntimeImage *image in snapshot->images) {
+        if (!SpliceKit_runtimeImageMatches(image, filter)) continue;
+        NSArray *classNames = SpliceKit_runtimeImageClasses(snapshot, image);
+        [images addObject:SpliceKit_runtimeImageInfo(image, classNames.count)];
     }
 
     return @{@"images": images, @"count": @(images.count)};
+}
+
+static NSDictionary *SpliceKit_handleListLoadedImages(NSDictionary *params) {
+    return SpliceKit_withRuntimeSnapshot(params, SpliceKit_listLoadedImages);
 }
 
 #pragma mark - Mach-O Section & Symbol Table Export
@@ -25736,39 +25923,30 @@ static NSDictionary *SpliceKit_handleGetImageSections(NSDictionary *params) {
     return result;
 }
 
-// Enumerate exported symbols from an image's symbol table
-static NSDictionary *SpliceKit_handleGetImageSymbols(NSDictionary *params) {
+// Enumerate symbols for the image's live Objective-C methods.
+static NSDictionary *SpliceKit_getImageSymbols(NSDictionary *params, SpliceKitRuntimeSnapshot *snapshot) {
     NSString *binaryName = params[@"binary"];
-    if (!binaryName) return @{@"error": @"binary parameter required"};
     NSString *filter = params[@"filter"]; // optional name filter
     BOOL demangleSwift = ![params[@"demangle"] isEqual:@NO]; // default YES
 
-    // Find the image
-    uint32_t imageCount = _dyld_image_count();
-    const struct mach_header_64 *foundHeader = NULL;
-    intptr_t foundSlide = 0;
-    NSString *foundPath = nil;
-
-    for (uint32_t i = 0; i < imageCount; i++) {
-        const char *imageName = _dyld_get_image_name(i);
-        if (!imageName) continue;
-        NSString *path = @(imageName);
-        NSString *shortName = [path lastPathComponent];
-        if ([shortName localizedCaseInsensitiveContainsString:binaryName]
-            || [path localizedCaseInsensitiveContainsString:binaryName]) {
-            foundHeader = (const struct mach_header_64 *)_dyld_get_image_header(i);
-            foundSlide = _dyld_get_image_vmaddr_slide(i);
-            foundPath = path;
+    SpliceKitRuntimeImage *foundImage = nil;
+    for (SpliceKitRuntimeImage *image in snapshot->images) {
+        if (SpliceKit_runtimeImageMatches(image, binaryName)) {
+            foundImage = image;
             break;
         }
     }
+    intptr_t foundSlide = foundImage ? _dyld_get_image_vmaddr_slide(foundImage->index) : 0;
+    const struct mach_header_64 *foundHeader = foundImage
+        ? (const struct mach_header_64 *)_dyld_get_image_header(foundImage->index) : NULL;
+    if (!SpliceKit_runtimeSnapshotIsCurrent(snapshot)) return nil;
     if (!foundHeader) return @{@"error": [NSString stringWithFormat:@"Image not found: %@", binaryName]};
 
     // Shared cache images have remapped symbol tables — LC_SYMTAB offsets are invalid
     if (SpliceKit_isInSharedCache(foundHeader)) {
         return @{
-            @"binary": [foundPath lastPathComponent],
-            @"path": foundPath,
+            @"binary": foundImage->name,
+            @"path": foundImage->path,
             @"inSharedCache": @YES,
             @"symbols": @[],
             @"exportedCount": @0,
@@ -25777,73 +25955,52 @@ static NSDictionary *SpliceKit_handleGetImageSymbols(NSDictionary *params) {
         };
     }
 
-    // Use ObjC runtime + dladdr to discover symbols safely (no raw symtab walking)
-    typedef char *(*swift_demangle_func)(const char *, size_t, char *, size_t *, uint32_t);
-    swift_demangle_func swift_demangle = NULL;
-    if (demangleSwift) {
-        swift_demangle = (swift_demangle_func)dlsym(RTLD_DEFAULT, "swift_demangle");
-    }
-
+    SpliceKitSwiftDemangler demangler = demangleSwift
+        ? (SpliceKitSwiftDemangler)dlsym(RTLD_DEFAULT, "swift_demangle") : NULL;
     NSMutableArray *symbols = [NSMutableArray array];
-    NSMutableSet *seenAddresses = [NSMutableSet set];
+    CFMutableSetRef seenAddresses = CFSetCreateMutable(NULL, 0, NULL);
     NSUInteger swiftCount = 0;
 
-    // Enumerate all classes in this image and collect their method symbols via dladdr
-    unsigned int classCount = 0;
-    const char **classNames = objc_copyClassNamesForImage([foundPath UTF8String], &classCount);
-    if (classNames) {
-        for (unsigned int j = 0; j < classCount; j++) {
-            Class cls = objc_getClass(classNames[j]);
-            if (!cls) continue;
+    for (NSString *className in SpliceKit_runtimeImageClasses(snapshot, foundImage)) {
+        Class cls = objc_getClass(className.UTF8String);
+        if (!cls) continue;
 
-            // Instance + class methods
-            for (int pass = 0; pass < 2; pass++) {
-                Class target = (pass == 0) ? cls : object_getClass(cls);
-                unsigned int mCount = 0;
-                Method *methods = class_copyMethodList(target, &mCount);
-                if (!methods) continue;
+        // Instance + class methods
+        for (int pass = 0; pass < 2; pass++) {
+            Class target = (pass == 0) ? cls : object_getClass(cls);
+            unsigned int mCount = 0;
+            Method *methods = class_copyMethodList(target, &mCount);
+            if (!methods) continue;
 
-                for (unsigned int m = 0; m < mCount; m++) {
-                    IMP imp = method_getImplementation(methods[m]);
-                    NSString *addrStr = [NSString stringWithFormat:@"0x%lx", (unsigned long)imp];
-                    if ([seenAddresses containsObject:addrStr]) continue;
-                    [seenAddresses addObject:addrStr];
+            for (unsigned int m = 0; m < mCount; m++) {
+                IMP imp = method_getImplementation(methods[m]);
+                const void *key = (const void *)imp;
+                if (CFSetContainsValue(seenAddresses, key)) continue;
+                CFSetAddValue(seenAddresses, key);
 
-                    Dl_info dlinfo;
-                    if (!dladdr((void *)imp, &dlinfo) || !dlinfo.dli_sname) continue;
-
-                    NSString *symName = @(dlinfo.dli_sname);
-
-                    // Apply filter
-                    if (filter && ![symName localizedCaseInsensitiveContainsString:filter]) continue;
-
-                    NSMutableDictionary *symInfo = [NSMutableDictionary dictionary];
-                    symInfo[@"name"] = symName;
-                    symInfo[@"address"] = addrStr;
-
-                    // Swift demangling
-                    if (swift_demangle && ([symName hasPrefix:@"$s"] || [symName hasPrefix:@"_$s"])) {
-                        const char *raw = [symName UTF8String];
-                        const char *toMangle = (raw[0] == '_') ? raw + 1 : raw;
-                        char *demangled = swift_demangle(toMangle, 0, NULL, NULL, 0);
-                        if (demangled) {
-                            symInfo[@"demangled"] = @(demangled);
-                            free(demangled);
-                            swiftCount++;
-                        }
-                    }
-
-                    [symbols addObject:symInfo];
+                SpliceKitRuntimeSymbol *symbol = SpliceKit_runtimeSymbol(snapshot, imp);
+                if (!symbol->name || (filter && ![symbol->name localizedCaseInsensitiveContainsString:filter])) {
+                    continue;
                 }
-                free(methods);
+
+                NSString *demangled = SpliceKit_runtimeDemangledSymbol(snapshot, symbol, demangler);
+                if (demangled) {
+                    [symbols addObject:@{
+                        @"name": symbol->name, @"address": symbol->address, @"demangled": demangled
+                    }];
+                    swiftCount++;
+                } else {
+                    [symbols addObject:@{@"name": symbol->name, @"address": symbol->address}];
+                }
             }
+            free(methods);
         }
-        free(classNames);
     }
+    CFRelease(seenAddresses);
 
     return @{
-        @"binary": [foundPath lastPathComponent],
-        @"path": foundPath,
+        @"binary": foundImage->name,
+        @"path": foundImage->path,
         @"slide": [NSString stringWithFormat:@"0x%lx", (unsigned long)foundSlide],
         @"symbols": symbols,
         @"exportedCount": @(symbols.count),
@@ -25851,62 +26008,38 @@ static NSDictionary *SpliceKit_handleGetImageSymbols(NSDictionary *params) {
     };
 }
 
-// Enumerate notification name constants from exported symbols
-// Safe notification name discovery using ObjC runtime + dladdr instead of raw symtab
-static NSDictionary *SpliceKit_handleGetNotificationNames(NSDictionary *params) {
+static NSDictionary *SpliceKit_handleGetImageSymbols(NSDictionary *params) {
+    if (!params[@"binary"]) return @{@"error": @"binary parameter required"};
+    return SpliceKit_withRuntimeSnapshot(params, SpliceKit_getImageSymbols);
+}
+
+static NSDictionary *SpliceKit_getNotificationNames(NSDictionary *params, SpliceKitRuntimeSnapshot *snapshot) {
     NSString *binaryFilter = params[@"binary"];
     NSMutableArray *notifications = [NSMutableArray array];
 
-    // Strategy: scan all classes for methods containing "Notification" in their name,
-    // then use dladdr to find which notification constants are nearby.
-    // Also try well-known notification name patterns via dlsym.
-
-    // Collect known notification names from ObjC class properties and method names
-    uint32_t imageCount = _dyld_image_count();
-    for (uint32_t i = 0; i < imageCount; i++) {
-        const char *imageName = _dyld_get_image_name(i);
-        if (!imageName) continue;
-        NSString *path = @(imageName);
-        NSString *shortName = [path lastPathComponent];
-
-        if (binaryFilter && ![shortName localizedCaseInsensitiveContainsString:binaryFilter]
-            && ![path localizedCaseInsensitiveContainsString:binaryFilter]) {
-            continue;
-        }
-
-        // Get classes for this image and look for notification-related selectors
-        unsigned int classCount = 0;
-        const char **classNames = objc_copyClassNamesForImage(imageName, &classCount);
-        if (!classNames) continue;
-
-        for (unsigned int j = 0; j < classCount; j++) {
-            NSString *cn = @(classNames[j]);
-            // Check for NotificationCenter subclasses or classes with Notification in name
-            if ([cn containsString:@"Notification"]) {
-                Class cls = objc_getClass(classNames[j]);
-                if (!cls) continue;
-                unsigned int mCount = 0;
-                Method *methods = class_copyMethodList(cls, &mCount);
-                if (methods) {
-                    for (unsigned int m = 0; m < mCount; m++) {
-                        NSString *sel = NSStringFromSelector(method_getName(methods[m]));
-                        IMP imp = method_getImplementation(methods[m]);
-                        Dl_info dlinfo;
-                        if (dladdr((void *)imp, &dlinfo) && dlinfo.dli_sname) {
-                            [notifications addObject:@{
-                                @"symbol": @(dlinfo.dli_sname),
-                                @"selector": sel,
-                                @"class": cn,
-                                @"image": shortName,
-                                @"address": [NSString stringWithFormat:@"0x%lx", (unsigned long)imp]
-                            }];
-                        }
-                    }
-                    free(methods);
+    for (SpliceKitRuntimeImage *image in snapshot->images) {
+        if (!SpliceKit_runtimeImageMatches(image, binaryFilter)) continue;
+        for (NSString *className in SpliceKit_runtimeImageClasses(snapshot, image)) {
+            if (![className containsString:@"Notification"]) continue;
+            Class cls = objc_getClass(className.UTF8String);
+            if (!cls) continue;
+            unsigned int mCount = 0;
+            Method *methods = class_copyMethodList(cls, &mCount);
+            for (unsigned int m = 0; m < mCount; m++) {
+                IMP imp = method_getImplementation(methods[m]);
+                SpliceKitRuntimeSymbol *symbol = SpliceKit_runtimeSymbol(snapshot, imp);
+                if (symbol->name) {
+                    [notifications addObject:@{
+                        @"symbol": symbol->name,
+                        @"selector": NSStringFromSelector(method_getName(methods[m])),
+                        @"class": className,
+                        @"image": image->name,
+                        @"address": symbol->address
+                    }];
                 }
             }
+            free(methods);
         }
-        free(classNames);
     }
 
     // Also try resolving well-known notification name constants via dlsym
@@ -25936,6 +26069,10 @@ static NSDictionary *SpliceKit_handleGetNotificationNames(NSDictionary *params) 
     }
 
     return @{@"notifications": notifications, @"count": @(notifications.count)};
+}
+
+static NSDictionary *SpliceKit_handleGetNotificationNames(NSDictionary *params) {
+    return SpliceKit_withRuntimeSnapshot(params, SpliceKit_getNotificationNames);
 }
 
 static NSDictionary *SpliceKit_handleDebugGetConfig(NSDictionary *params) {
@@ -28029,6 +28166,8 @@ static NSDictionary *SpliceKit_dispatchMethod(NSString *method, NSDictionary *pa
         result = SpliceKit_handleSetRange(params);
     } else if ([method isEqualToString:@"timeline.addMarkers"]) {
         result = SpliceKit_handleBatchAddMarkers(params);
+    } else if ([method isEqualToString:@"timeline.batchClipEdit"]) {
+        result = SpliceKit_handleBatchClipEdit(params);
     } else if ([method isEqualToString:@"timeline.bladeAtTimes"]) {
         result = SpliceKit_handleBladeAtTimes(params);
     } else if ([method isEqualToString:@"timeline.trimClipsToBeats"]) {

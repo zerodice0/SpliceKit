@@ -18,6 +18,7 @@
 //
 
 #import "SpliceKitTranscriptPanel.h"
+#import "SpliceKitAnalysisCache.h"
 #import "SpliceKitTranscriptDiagnostics.h"
 #import "SpliceKit.h"
 #import <AVFoundation/AVFoundation.h>
@@ -83,6 +84,227 @@ static void SpliceKitTranscript_appendText(NSMutableAttributedString *target, NS
     [target.mutableString appendString:text];
     [target setAttributes:attrs range:range];
 }
+
+static NSData *SpliceKitTranscript_indexWordStarts(NSArray<NSDictionary *> *words) {
+    NSMutableData *index = [NSMutableData dataWithLength:words.count * sizeof(double)];
+    double *times = index.mutableBytes;
+    double previous = -INFINITY;
+    for (NSUInteger i = 0; i < words.count; i++) {
+        double time = [words[i][@"startTime"] doubleValue];
+        // Both tools normalize to sorted times. Keep the original traversal if given unsorted output.
+        if (!(time >= previous)) return nil;
+        times[i] = previous = time;
+    }
+    return index;
+}
+
+static NSUInteger SpliceKitTranscript_wordLowerBound(const double *times, NSUInteger count, double target) {
+    NSUInteger lo = 0, hi = count;
+    while (lo < hi) {
+        NSUInteger mid = lo + (hi - lo) / 2;
+        if (times[mid] < target) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+@implementation SpliceKitTranscriptionBatch {
+    NSDictionary *_parameters;
+    NSString *_toolPath;
+    NSMutableDictionary<NSString *, NSString *> *_missKeys;
+    NSMutableDictionary<NSString *, NSArray *> *_wordsByFile;
+}
+
+- (instancetype)initWithClips:(NSArray<NSDictionary *> *)clips engine:(NSString *)engine
+                        model:(NSString *)model speakers:(BOOL)speakers toolPath:(NSString *)toolPath {
+    self = [super init];
+    if (!self) return nil;
+    _parameters = @{@"engine": engine, @"model": model, @"speakers": @(speakers)};
+    _toolPath = toolPath;
+    _missKeys = [NSMutableDictionary dictionary];
+    _wordsByFile = [NSMutableDictionary dictionary];
+
+    NSMutableSet *seen = [NSMutableSet set];
+    NSMutableArray *manifest = [NSMutableArray array];
+    for (NSDictionary *clip in clips) {
+        NSURL *url = clip[@"mediaURL"];
+        NSString *file = url.path;
+        if (!file.length || [seen containsObject:file]) continue;
+        [seen addObject:file];
+        NSString *key = [self cacheKeyForFile:file];
+        NSArray *words = SpliceKitAnalysisCache_get(key);
+        if ([words isKindOfClass:[NSArray class]]) {
+            _wordsByFile[file] = words;
+        } else {
+            [manifest addObject:@{@"file": file}];
+            if (key) _missKeys[file] = key;
+        }
+    }
+    _manifestEntries = manifest;
+    return self;
+}
+
+- (NSString *)cacheKeyForFile:(NSString *)file {
+    return SpliceKitAnalysisCache_key(@"transcript", file, _parameters, _toolPath);
+}
+
+- (NSData *)runTask:(NSTask *)task standardError:(NSData **)standardError
+       onDiagnostic:(void (^)(NSData *))onDiagnostic {
+    NSPipe *output = [NSPipe pipe], *errors = [NSPipe pipe];
+    task.standardOutput = output;
+    task.standardError = errors;
+    [task launch];
+
+    NSMutableData *stderrData = [NSMutableData data];
+    dispatch_group_t readers = dispatch_group_create();
+    dispatch_group_async(readers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSFileHandle *handle = errors.fileHandleForReading;
+        for (;;) {
+            @autoreleasepool {
+                NSData *chunk = handle.availableData;
+                if (chunk.length == 0) break;
+                [stderrData appendData:chunk];
+                onDiagnostic(chunk);
+            }
+        }
+    });
+
+    NSData *stdoutData = [output.fileHandleForReading readDataToEndOfFile];
+    [task waitUntilExit];
+    dispatch_group_wait(readers, DISPATCH_TIME_FOREVER);
+    *standardError = stderrData;
+    return stdoutData;
+}
+
+- (void)mergeResults:(NSArray<NSDictionary *> *)results standardError:(NSData *)standardError
+      cacheEmptyWords:(BOOL)cacheEmptyWords {
+    NSMutableArray<NSString *> *diarizationFailures = nil;
+    BOOL diarizerAvailable = YES;
+    if ([_parameters[@"speakers"] boolValue]) {
+        // Parakeet reports diarization failures only on stderr, then emits words without speakers.
+        NSString *diagnostics = [[NSString alloc] initWithData:standardError encoding:NSUTF8StringEncoding];
+        diarizerAvailable = diagnostics != nil;
+        for (NSString *line in [diagnostics componentsSeparatedByString:@"\n"]) {
+            if ([line hasPrefix:@"ERROR:Speaker detection model failed to load:"]) {
+                diarizerAvailable = NO;
+                break;
+            }
+            if ([line hasPrefix:@"ERROR:Diarization failed for "]) {
+                if (!diarizationFailures) diarizationFailures = [NSMutableArray array];
+                [diarizationFailures addObject:line];
+            }
+        }
+    }
+
+    for (NSDictionary *result in results) {
+        NSString *file = result[@"file"];
+        NSArray *words = result[@"words"];
+        if (!file || ![words isKindOfClass:[NSArray class]]) continue;
+        _wordsByFile[file] = words;
+        if (!diarizerAvailable || result[@"error"] || (!cacheEmptyWords && words.count == 0)) continue;
+
+        if (diarizationFailures.count) {
+            NSString *prefix = [NSString stringWithFormat:@"ERROR:Diarization failed for %@: ", file.lastPathComponent];
+            BOOL failed = NO;
+            for (NSString *line in diarizationFailures) {
+                if ([line hasPrefix:prefix]) { failed = YES; break; }
+            }
+            // If another source has the same basename, a label proves this one succeeded.
+            if (failed) {
+                for (NSDictionary *word in words) {
+                    if (word[@"speaker"]) { failed = NO; break; }
+                }
+                if (failed) continue;
+            }
+        }
+        NSString *key = _missKeys[file];
+        if (key && [key isEqualToString:[self cacheKeyForFile:file]]) {
+            SpliceKitAnalysisCache_put(key, words);
+        }
+    }
+}
+
+- (void)appendWordsForClips:(NSArray<NSDictionary *> *)clips
+                        to:(NSMutableArray<SpliceKitTranscriptWord *> *)words
+             forTranscript:(BOOL)forTranscript {
+    NSMutableDictionary<NSString *, NSData *> *startTimes = [NSMutableDictionary dictionary];
+    for (NSDictionary *clip in clips) {
+        NSURL *url = clip[@"mediaURL"];
+        NSString *path = url.path, *fileName = url.lastPathComponent;
+        double trimStart = [clip[@"trimStart"] doubleValue];
+        double mediaOrigin = [clip[@"mediaOrigin"] doubleValue];
+        double duration = [clip[@"duration"] doubleValue];
+        NSArray *rawWords = _wordsByFile[path];
+        if (!rawWords && forTranscript) {
+            SpliceKit_log(@"[Transcript] No results for %@", fileName);
+            continue;
+        }
+
+        // The transcriber returns file-relative times, while FCP's trim includes the media timecode.
+        double lower = trimStart - mediaOrigin, upper = lower + duration;
+        NSUInteger count = rawWords.count;
+        if (forTranscript && count) {
+            double first = [[rawWords[0] valueForKey:@"startTime"] doubleValue];
+            double last = [[rawWords[count - 1] valueForKey:@"startTime"] doubleValue];
+            SpliceKit_log(@"[Transcript] %@ — %lu raw words (%.2fs-%.2fs), filter window: %.2fs-%.2fs (mediaOrigin=%.2fs)",
+                fileName, (unsigned long)count, first, last, lower, upper, mediaOrigin);
+        }
+
+        NSUInteger before = words.count;
+        if (count && lower < upper) {
+            NSData *index = startTimes[path];
+            if (!index) startTimes[path] = index = SpliceKitTranscript_indexWordStarts(rawWords) ?: [NSData data];
+            const double *times = index.length ? index.bytes : NULL;
+            NSUInteger first = times ? SpliceKitTranscript_wordLowerBound(times, count, lower) : 0;
+            double timelineStart = [clip[@"timelineStart"] doubleValue];
+            NSString *handle = clip[@"handle"];
+            for (NSUInteger i = first; i < count; i++) {
+                NSDictionary *raw = rawWords[i];
+                double start = times ? times[i] : [raw[@"startTime"] doubleValue];
+                if (times && start >= upper) break;
+                if (!(start >= lower && start < upper)) continue;
+
+                SpliceKitTranscriptWord *word = [[SpliceKitTranscriptWord alloc] init];
+                word.text = raw[@"word"];
+                word.startTime = timelineStart + (start - lower);
+                word.duration = MIN([raw[@"endTime"] doubleValue] - start, upper - start);
+                word.confidence = [raw[@"confidence"] doubleValue];
+                word.clipHandle = handle;
+                word.clipTimelineStart = timelineStart;
+                word.sourceMediaOffset = trimStart;
+                word.sourceMediaTime = start + mediaOrigin;
+                word.sourceMediaPath = path;
+                if (forTranscript) {
+                    NSString *speaker = raw[@"speaker"] ?: @"Unknown";
+                    if (speaker.length <= 3 && [speaker hasPrefix:@"S"]) {
+                        speaker = [NSString stringWithFormat:@"Speaker %@", [speaker substringFromIndex:1]];
+                    }
+                    word.speaker = speaker;
+                } else {
+                    word.endTime = word.startTime + word.duration;
+                }
+                [words addObject:word];
+            }
+        }
+
+        NSUInteger added = words.count - before;
+        if (forTranscript) {
+            SpliceKit_log(@"[Transcript] Parakeet got %lu words from %@", (unsigned long)added, fileName);
+        }
+        SpliceKitTranscriptDiag_logWordFiltering(fileName, rawWords, trimStart, mediaOrigin, duration, added);
+    }
+}
+
+- (void)logUncachedFilesWithoutWords {
+    for (NSDictionary *entry in self.manifestEntries) {
+        NSString *file = entry[@"file"];
+        if (_wordsByFile[file].count == 0) {
+            SpliceKit_log(@"[Transcript] CoreML warning; Parakeet returned no words for %@", file);
+        }
+    }
+}
+
+@end
 
 #pragma mark - SpliceKitTranscriptWord
 
@@ -2806,39 +3028,89 @@ static NSUInteger SpliceKitTranscript_lowerBoundChar(NSArray<SpliceKitTranscript
         self.progressBar.doubleValue = 0;
     });
 
-    // Build batch manifest — deduplicate so each source file is transcribed only once
-    NSString *manifestPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"splicekit_batch.json"];
-    NSMutableOrderedSet *uniqueFiles = [NSMutableOrderedSet orderedSet];
-    for (NSDictionary *clipInfo in transcribableClips) {
-        NSURL *mediaURL = clipInfo[@"mediaURL"];
-        [uniqueFiles addObject:mediaURL.path];
+    NSString *model = self.parakeetModelVersion ?: @"v3";
+    BOOL speakers = self.speakerDetectionEnabled;
+    SpliceKitTranscriptionBatch *batch = [[SpliceKitTranscriptionBatch alloc]
+        initWithClips:transcribableClips engine:@"parakeet-transcriber" model:model speakers:speakers toolPath:binaryPath];
+    BOOL hadCoreMLWarning = NO;
+    if (batch.manifestEntries.count &&
+        ![self transcribeParakeetBatch:batch binaryPath:binaryPath model:model speakers:speakers
+                       hadCoreMLWarning:&hadCoreMLWarning]) return;
+    NSUInteger totalWords;
+    @synchronized (self.mutableWords) {
+        [batch appendWordsForClips:transcribableClips to:self.mutableWords forTranscript:YES];
+        totalWords = self.mutableWords.count;
     }
-    NSMutableArray *manifestEntries = [NSMutableArray array];
-    for (NSString *file in uniqueFiles) {
-        [manifestEntries addObject:@{@"file": file}];
-    }
-    NSData *manifestData = [NSJSONSerialization dataWithJSONObject:manifestEntries options:0 error:nil];
-    [manifestData writeToFile:manifestPath atomically:YES];
 
-    SpliceKit_log(@"[Transcript] Parakeet batch: %lu clips, %lu unique source files",
-        (unsigned long)transcribableClips.count, (unsigned long)uniqueFiles.count);
-    for (NSString *file in uniqueFiles) {
-        BOOL exists = [[NSFileManager defaultManager] fileExistsAtPath:file];
-        SpliceKit_log(@"[Transcript]   %@ %@", exists ? @"OK" : @"MISSING!", [file lastPathComponent]);
-        if (!exists) {
-            SpliceKit_log(@"[Transcript]   Full path: %@", file);
+    if (hadCoreMLWarning && totalWords == 0) {
+        SpliceKit_log(@"[Transcript] ERROR: CoreML returned 0 words due to E5RT shape error. "
+                       "This is a macOS CoreML compatibility issue with the current model.");
+        [self setErrorState:@"CoreML model error (0 words). Try: (1) update macOS, "
+                            "(2) switch to a different engine (Apple Speech or FCP Native), "
+                            "or (3) delete ~/Library/Application Support/FluidAudio/Models/ and retry."];
+        return;
+    }
+    if (hadCoreMLWarning) [batch logUncachedFilesWithoutWords];
+
+    // Finalize — sort, index, detect silences, build UI
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @synchronized (self.mutableWords) {
+            [self.mutableWords sortUsingComparator:^NSComparisonResult(SpliceKitTranscriptWord *a, SpliceKitTranscriptWord *b) {
+                if (a.startTime < b.startTime) return NSOrderedAscending;
+                if (a.startTime > b.startTime) return NSOrderedDescending;
+                return NSOrderedSame;
+            }];
+            for (NSUInteger i = 0; i < self.mutableWords.count; i++) {
+                self.mutableWords[i].wordIndex = i;
+            }
         }
-    }
 
-    SpliceKitTranscriptDiag_logBatchManifest(manifestEntries);
+        [self detectSilences];
+        [self assignSpeakers];
+
+        self.status = SpliceKitTranscriptStatusReady;
+        [self rebuildTextView];
+        [self startPlayheadTimer];
+
+        self.spinner.hidden = YES;
+        [self.spinner stopAnimation:nil];
+        self.progressBar.hidden = YES;
+        self.refreshButton.enabled = YES;
+        self.deleteSilencesButton.enabled = (self.mutableSilences.count > 0);
+
+        [self updateStatusUI:[NSString stringWithFormat:@"%lu words, %lu pauses (Parakeet)",
+            (unsigned long)self.mutableWords.count, (unsigned long)self.mutableSilences.count]];
+
+        SpliceKit_log(@"[Transcript] Parakeet transcription complete: %lu words, %lu silences",
+            (unsigned long)self.mutableWords.count, (unsigned long)self.mutableSilences.count);
+        SpliceKitTranscriptDiag_logSummary(
+            [NSString stringWithFormat:@"Parakeet %@", model],
+            -[diagStartTime timeIntervalSinceNow],
+            self.mutableWords.count,
+            self.mutableSilences.count,
+            transcribableClips.count,
+            self.errorMessage);
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"SpliceKitTranscriptDidComplete" object:self];
+    });
+}
+
+- (BOOL)transcribeParakeetBatch:(SpliceKitTranscriptionBatch *)batch binaryPath:(NSString *)binaryPath
+                          model:(NSString *)model speakers:(BOOL)speakers hadCoreMLWarning:(BOOL *)hadCoreMLWarning {
+    NSString *manifestPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"splicekit_batch.json"];
+    NSData *manifestData = [NSJSONSerialization dataWithJSONObject:batch.manifestEntries options:0 error:nil];
+    if (![manifestData writeToFile:manifestPath atomically:YES]) {
+        [self setErrorState:@"Could not write the Parakeet batch manifest."];
+        return NO;
+    }
+    SpliceKitTranscriptDiag_logBatchManifest(batch.manifestEntries);
 
     // Build arguments for batch mode
     NSMutableArray *taskArgs = [NSMutableArray arrayWithObjects:@"--batch", manifestPath, @"--progress", nil];
-    if (self.speakerDetectionEnabled) {
+    if (speakers) {
         [taskArgs addObject:@"--speakers"];
     }
     [taskArgs addObject:@"--model"];
-    [taskArgs addObject:self.parakeetModelVersion ?: @"v3"];
+    [taskArgs addObject:model];
 
     SpliceKitTranscriptDiag_logProcessLaunch(binaryPath, taskArgs);
 
@@ -2848,28 +3120,7 @@ static NSUInteger SpliceKitTranscript_lowerBoundChar(NSArray<SpliceKitTranscript
     task.launchPath = binaryPath;
     task.arguments = taskArgs;
 
-    NSPipe *stdoutPipe = [NSPipe pipe];
-    NSPipe *stderrPipe = [NSPipe pipe];
-    task.standardOutput = stdoutPipe;
-    task.standardError = stderrPipe;
-
-    // Read stdout asynchronously to prevent pipe buffer deadlock
-    __block NSMutableData *stdoutAccum = [NSMutableData data];
-    stdoutPipe.fileHandleForReading.readabilityHandler = ^(NSFileHandle *handle) {
-        NSData *data = handle.availableData;
-        if (data.length > 0) {
-            @synchronized (stdoutAccum) {
-                [stdoutAccum appendData:data];
-            }
-        }
-    };
-
-    // Read stderr asynchronously for live progress updates
-    NSUInteger totalClips = transcribableClips.count;
-    stderrPipe.fileHandleForReading.readabilityHandler = ^(NSFileHandle *handle) {
-        NSData *data = handle.availableData;
-        if (data.length == 0) return;
-
+    void (^onDiagnostic)(NSData *) = ^(NSData *data) {
         NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
         if (!text) return;
 
@@ -2915,14 +3166,11 @@ static NSUInteger SpliceKitTranscript_lowerBoundChar(NSArray<SpliceKitTranscript
     SpliceKit_log(@"[Transcript] Launching: %@ %@", binaryPath,
         [taskArgs componentsJoinedByString:@" "]);
 
+    NSData *stdoutData = nil, *stderrData = nil;
     @try {
-        [task launch];
-        SpliceKit_log(@"[Transcript] Parakeet process started (PID %d)", task.processIdentifier);
-        [task waitUntilExit];
+        stdoutData = [batch runTask:task standardError:&stderrData onDiagnostic:onDiagnostic];
     } @catch (NSException *e) {
         SpliceKit_log(@"[Transcript] ERROR: Failed to launch parakeet-transcriber: %@", e.reason);
-        stdoutPipe.fileHandleForReading.readabilityHandler = nil;
-        stderrPipe.fileHandleForReading.readabilityHandler = nil;
         NSString *hint = @"";
         if ([e.reason containsString:@"launch path"]) {
             hint = @"\n\nThe binary may be corrupted. Try re-running the SpliceKit patcher.";
@@ -2930,21 +3178,10 @@ static NSUInteger SpliceKitTranscript_lowerBoundChar(NSArray<SpliceKitTranscript
             hint = @"\n\nTry: chmod +x ~/Applications/SpliceKit/tools/parakeet-transcriber";
         }
         [self setErrorState:[NSString stringWithFormat:@"Could not launch Parakeet transcriber: %@%@", e.reason, hint]];
-        return;
+        return NO;
+    } @finally {
+        [[NSFileManager defaultManager] removeItemAtPath:manifestPath error:nil];
     }
-
-    stdoutPipe.fileHandleForReading.readabilityHandler = nil;
-    stderrPipe.fileHandleForReading.readabilityHandler = nil;
-
-    NSData *remaining = [stdoutPipe.fileHandleForReading readDataToEndOfFile];
-    if (remaining.length > 0) {
-        @synchronized (stdoutAccum) {
-            [stdoutAccum appendData:remaining];
-        }
-    }
-
-    // Clean up manifest
-    [[NSFileManager defaultManager] removeItemAtPath:manifestPath error:nil];
 
     // -[NSTask terminationStatus] throws NSInvalidArgumentException if the task
     // is still running. waitUntilExit normally guarantees termination, but in
@@ -2964,31 +3201,14 @@ static NSUInteger SpliceKitTranscript_lowerBoundChar(NSArray<SpliceKitTranscript
         exitCode = -1;
     }
 
-    // Diagnostic: process exit details
-    {
-        NSTimeInterval processElapsed = -[processStartTime timeIntervalSinceNow];
-        NSData *stderrDiagData = [stderrPipe.fileHandleForReading availableData];
-        NSData *stdoutDiagData;
-        @synchronized (stdoutAccum) {
-            stdoutDiagData = [stdoutAccum copy];
-        }
-        SpliceKitTranscriptDiag_logProcessExit(exitCode,
-                                                stdoutDiagData, stderrDiagData, processElapsed);
-        SpliceKitTranscriptDiag_inspectRawOutput(stdoutDiagData);
-    }
+    SpliceKitTranscriptDiag_logProcessExit(exitCode, stdoutData, stderrData, -[processStartTime timeIntervalSinceNow]);
+    SpliceKitTranscriptDiag_inspectRawOutput(stdoutData);
 
     if (exitCode != 0) {
         SpliceKit_log(@"[Transcript] ─── Parakeet failed (exit code %d) ───", exitCode);
 
-        // Collect all stderr output for diagnostics
-        NSData *stderrRemaining = [stderrPipe.fileHandleForReading readDataToEndOfFile];
-        NSString *stderrText = [[NSString alloc] initWithData:stderrRemaining encoding:NSUTF8StringEncoding] ?: @"";
-
-        // Also check stdout for error JSON
-        NSString *stdoutText = nil;
-        @synchronized (stdoutAccum) {
-            stdoutText = [[NSString alloc] initWithData:stdoutAccum encoding:NSUTF8StringEncoding] ?: @"";
-        }
+        NSString *stderrText = [[NSString alloc] initWithData:stderrData encoding:NSUTF8StringEncoding] ?: @"";
+        NSString *stdoutText = [[NSString alloc] initWithData:stdoutData encoding:NSUTF8StringEncoding] ?: @"";
 
         // Log everything we have
         NSString *allOutput = [NSString stringWithFormat:@"%@%@", stderrText, stdoutText];
@@ -3056,31 +3276,27 @@ static NSUInteger SpliceKitTranscript_lowerBoundChar(NSArray<SpliceKitTranscript
         SpliceKit_log(@"[Transcript] User-facing error: %@", userError);
         SpliceKit_log(@"[Transcript] ─── End of Parakeet error ───");
         [self setErrorState:userError];
-        return;
+        return NO;
     }
 
     SpliceKit_log(@"[Transcript] Parakeet finished successfully (exit code 0)");
 
     // Parse batch JSON output: [{"file":"path","words":[...]}, ...]
-    NSData *jsonData;
-    @synchronized (stdoutAccum) {
-        jsonData = [stdoutAccum copy];
-    }
+    NSData *jsonData = stdoutData;
 
     SpliceKit_log(@"[Transcript] Parsing output (%lu bytes)", (unsigned long)jsonData.length);
 
     if (jsonData.length == 0) {
         SpliceKit_log(@"[Transcript] ERROR: Parakeet produced no output (0 bytes on stdout)");
         [self setErrorState:@"Parakeet produced no output. The audio may be silent or too short. Try a longer clip."];
-        return;
+        return NO;
     }
 
     // CoreML's E5RT runtime can print error messages to stdout before the JSON.
     // Detect and strip any non-JSON prefix so parsing succeeds.
     NSString *rawOutput = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-    BOOL hadCoreMLWarning = NO;
     if (rawOutput && [rawOutput hasPrefix:@"E5RT "]) {
-        hadCoreMLWarning = YES;
+        *hadCoreMLWarning = YES;
         // Find the JSON array start — CoreML error text precedes it
         NSRange bracketRange = [rawOutput rangeOfString:@"["];
         if (bracketRange.location != NSNotFound) {
@@ -3102,142 +3318,13 @@ static NSUInteger SpliceKitTranscript_lowerBoundChar(NSArray<SpliceKitTranscript
         if (preview.length > 500) preview = [preview substringToIndex:500];
         SpliceKit_log(@"[Transcript] Raw output preview: %@", preview);
         [self setErrorState:@"Parakeet returned unexpected output. Check the log for details."];
-        return;
+        return NO;
     }
 
     SpliceKit_log(@"[Transcript] Got results for %lu files", (unsigned long)batchResults.count);
     SpliceKitTranscriptDiag_logParsedResults(batchResults);
-
-    // Map results back to clips by file path
-    NSMutableDictionary *resultsByFile = [NSMutableDictionary dictionary];
-    for (NSDictionary *result in batchResults) {
-        NSString *file = result[@"file"];
-        NSArray *words = result[@"words"];
-        if (file && [words isKindOfClass:[NSArray class]]) {
-            resultsByFile[file] = words;
-        }
-    }
-
-    // Process results for each clip
-    @synchronized (self.mutableWords) {
-        for (NSDictionary *clipInfo in transcribableClips) {
-            NSURL *mediaURL = clipInfo[@"mediaURL"];
-            double timelineStart = [clipInfo[@"timelineStart"] doubleValue];
-            double trimStart = [clipInfo[@"trimStart"] doubleValue];
-            double clipDuration = [clipInfo[@"duration"] doubleValue];
-            double mediaOrigin = [clipInfo[@"mediaOrigin"] doubleValue];
-            NSString *clipHandle = clipInfo[@"handle"];
-
-            NSArray *wordDicts = resultsByFile[mediaURL.path];
-            if (!wordDicts) {
-                SpliceKit_log(@"[Transcript] No results for %@", mediaURL.lastPathComponent);
-                continue;
-            }
-
-            // Convert trimStart from FCP's timecode coordinate space to file-relative.
-            // FCP stores times including embedded timecode offsets (e.g. camera TC at 22:32:24 = 81144s),
-            // but Parakeet returns file-relative timestamps starting from 0.
-            double fileRelativeTrimStart = trimStart - mediaOrigin;
-
-            // Log diagnostics for coordinate mapping
-            if (wordDicts.count > 0) {
-                double minTime = [[wordDicts[0] valueForKey:@"startTime"] doubleValue];
-                double maxTime = [[wordDicts[wordDicts.count - 1] valueForKey:@"startTime"] doubleValue];
-                SpliceKit_log(@"[Transcript] %@ — %lu raw words (%.2fs-%.2fs), filter window: %.2fs-%.2fs (mediaOrigin=%.2fs)",
-                    mediaURL.lastPathComponent, (unsigned long)wordDicts.count,
-                    minTime, maxTime, fileRelativeTrimStart, fileRelativeTrimStart + clipDuration, mediaOrigin);
-            }
-
-            NSUInteger wordsAdded = 0;
-            for (NSDictionary *wd in wordDicts) {
-                NSString *text = wd[@"word"];
-                double startTime = [wd[@"startTime"] doubleValue];
-                double endTime = [wd[@"endTime"] doubleValue];
-                double confidence = [wd[@"confidence"] doubleValue];
-                NSString *speaker = wd[@"speaker"] ?: @"Unknown";
-                // Expand short diarization labels (S1, S2) to readable names
-                if (speaker.length <= 3 && [speaker hasPrefix:@"S"]) {
-                    speaker = [NSString stringWithFormat:@"Speaker %@", [speaker substringFromIndex:1]];
-                }
-
-                if (startTime >= fileRelativeTrimStart && startTime < fileRelativeTrimStart + clipDuration) {
-                    SpliceKitTranscriptWord *word = [[SpliceKitTranscriptWord alloc] init];
-                    word.text = text;
-                    word.startTime = timelineStart + (startTime - fileRelativeTrimStart);
-                    word.duration = MIN(endTime - startTime, (fileRelativeTrimStart + clipDuration) - startTime);
-                    word.confidence = confidence;
-                    word.clipHandle = clipHandle;
-                    word.clipTimelineStart = timelineStart;
-                    word.sourceMediaOffset = trimStart;
-                    word.sourceMediaTime = startTime + mediaOrigin;
-                    word.sourceMediaPath = mediaURL.path;
-                    word.speaker = speaker;
-                    [self.mutableWords addObject:word];
-                    wordsAdded++;
-                }
-            }
-
-            SpliceKit_log(@"[Transcript] Parakeet got %lu words from %@",
-                (unsigned long)wordsAdded, mediaURL.lastPathComponent);
-            SpliceKitTranscriptDiag_logWordFiltering(mediaURL.lastPathComponent,
-                wordDicts, trimStart, mediaOrigin, clipDuration, wordsAdded);
-        }
-    }
-
-    // If CoreML had an error and we got 0 words, surface actionable guidance
-    NSUInteger totalWords;
-    @synchronized (self.mutableWords) {
-        totalWords = self.mutableWords.count;
-    }
-    if (totalWords == 0 && hadCoreMLWarning) {
-        SpliceKit_log(@"[Transcript] ERROR: CoreML returned 0 words due to E5RT shape error. "
-                       "This is a macOS CoreML compatibility issue with the current model.");
-        [self setErrorState:@"CoreML model error (0 words). Try: (1) update macOS, "
-                            "(2) switch to a different engine (Apple Speech or FCP Native), "
-                            "or (3) delete ~/Library/Application Support/FluidAudio/Models/ and retry."];
-        return;
-    }
-
-    // Finalize — sort, index, detect silences, build UI
-    dispatch_async(dispatch_get_main_queue(), ^{
-        @synchronized (self.mutableWords) {
-            [self.mutableWords sortUsingComparator:^NSComparisonResult(SpliceKitTranscriptWord *a, SpliceKitTranscriptWord *b) {
-                if (a.startTime < b.startTime) return NSOrderedAscending;
-                if (a.startTime > b.startTime) return NSOrderedDescending;
-                return NSOrderedSame;
-            }];
-            for (NSUInteger i = 0; i < self.mutableWords.count; i++) {
-                self.mutableWords[i].wordIndex = i;
-            }
-        }
-
-        [self detectSilences];
-        [self assignSpeakers];
-
-        self.status = SpliceKitTranscriptStatusReady;
-        [self rebuildTextView];
-        [self startPlayheadTimer];
-
-        self.spinner.hidden = YES;
-        [self.spinner stopAnimation:nil];
-        self.progressBar.hidden = YES;
-        self.refreshButton.enabled = YES;
-        self.deleteSilencesButton.enabled = (self.mutableSilences.count > 0);
-
-        [self updateStatusUI:[NSString stringWithFormat:@"%lu words, %lu pauses (Parakeet)",
-            (unsigned long)self.mutableWords.count, (unsigned long)self.mutableSilences.count]];
-
-        SpliceKit_log(@"[Transcript] Parakeet transcription complete: %lu words, %lu silences",
-            (unsigned long)self.mutableWords.count, (unsigned long)self.mutableSilences.count);
-        SpliceKitTranscriptDiag_logSummary(
-            [NSString stringWithFormat:@"Parakeet %@", self.parakeetModelVersion ?: @"v3"],
-            -[diagStartTime timeIntervalSinceNow],
-            self.mutableWords.count,
-            self.mutableSilences.count,
-            transcribableClips.count,
-            self.errorMessage);
-        [[NSNotificationCenter defaultCenter] postNotificationName:@"SpliceKitTranscriptDidComplete" object:self];
-    });
+    [batch mergeResults:batchResults standardError:stderrData cacheEmptyWords:!*hadCoreMLWarning];
+    return YES;
 }
 
 #pragma mark - Silence Detection
@@ -4491,12 +4578,9 @@ static BOOL SpliceKitTranscript_appendRangeSelection(id root, NSArray *items, NS
 }
 
 /// Deletes ranges on the primary storyline so Flexo handles connected clips through its native ripple rules.
-- (NSString *)rippleDeleteRanges:(NSArray<NSValue *> *)requested
-                 preserveSpeech:(BOOL)preserveSpeech
-                deletedRequests:(NSMutableIndexSet *)deletedRequests
-                  appliedRanges:(NSMutableArray<NSValue *> *)appliedRanges
-                    timeRemoved:(CMTime *)timeRemoved {
-    id timeline = [self getActiveTimelineModule];
+static NSString *SpliceKitTranscript_rippleDeleteRanges(id timeline, NSArray<NSValue *> *requested,
+        BOOL preserveSpeech, NSMutableIndexSet *deletedRequests, NSMutableArray<NSValue *> *appliedRanges,
+        CMTime *timeRemoved) {
     if (!timeline) return @"No active timeline";
     SEL frameSel = @selector(sequenceFrameDuration);
     SEL rangeForClip = @selector(effectiveRangeOfObjectClippedByTransitions:);
@@ -4542,7 +4626,7 @@ static BOOL SpliceKitTranscript_appendRangeSelection(id root, NSArray *items, NS
 
     NSMutableArray *selection = [NSMutableArray array];
     NSMutableIndexSet *batchRequests = [NSMutableIndexSet indexSet];
-    NSMutableArray<NSValue *> *batchRanges = [NSMutableArray array];
+    NSMutableArray<NSValue *> *batchRanges = appliedRanges ? [NSMutableArray array] : nil;
     __block CMTime expected = kCMTimeZero, duration = bounds.duration;
     NSString *(^commitBatch)(void) = ^NSString *{
         if (selection.count == 0) return nil;
@@ -4613,7 +4697,7 @@ static BOOL SpliceKitTranscript_appendRangeSelection(id root, NSArray *items, NS
             }
             batchLeft = first;
             expected = CMTimeAdd(expected, merged.duration);
-            [batchRanges addObject:[NSValue valueWithCMTimeRange:merged]];
+            if (batchRanges) [batchRanges addObject:[NSValue valueWithCMTimeRange:merged]];
             for (NSUInteger j = i; j < next; j++) [batchRequests addIndex:ranges[j].request];
             next = i;
             if (nearTransition && next > 0) {
@@ -4636,17 +4720,34 @@ static BOOL SpliceKitTranscript_appendRangeSelection(id root, NSArray *items, NS
     return lastError;
 }
 
+static NSString *SpliceKitTranscript_applyRangeDeletion(id timeline, NSArray<NSValue *> *ranges,
+        BOOL preserveSpeech, NSMutableIndexSet *deletedRequests, NSMutableArray<NSValue *> *appliedRanges,
+        CMTime *timeRemoved) {
+    @try {
+        return SpliceKitTranscript_rippleDeleteRanges(timeline, ranges, preserveSpeech, deletedRequests,
+                                                       appliedRanges, timeRemoved);
+    } @catch (NSException *e) {
+        return [NSString stringWithFormat:@"Exception: %@", e.reason];
+    }
+}
+
+NSDictionary *SpliceKitTranscript_deleteTimelineSilenceRanges(id timeline, NSArray<NSValue *> *ranges) {
+    NSMutableIndexSet *deleted = [NSMutableIndexSet indexSet];
+    CMTime removed = kCMTimeZero;
+    NSString *error = SpliceKitTranscript_applyRangeDeletion(timeline, ranges, YES, deleted, nil, &removed);
+    NSMutableDictionary *result = [@{@"deletedCount": @(deleted.count),
+                                     @"timeRemoved": @(CMTimeGetSeconds(removed))} mutableCopy];
+    if (error) result[@"error"] = error;
+    return result;
+}
+
 - (NSString *)applyTimelineDeletion:(NSArray<NSValue *> *)ranges
                      preserveSpeech:(BOOL)preserveSpeech
                     deletedRequests:(NSMutableIndexSet *)deletedRequests
                       appliedRanges:(NSMutableArray<NSValue *> *)appliedRanges
                         timeRemoved:(CMTime *)timeRemoved {
-    @try {
-        return [self rippleDeleteRanges:ranges preserveSpeech:preserveSpeech deletedRequests:deletedRequests
-                          appliedRanges:appliedRanges timeRemoved:timeRemoved];
-    } @catch (NSException *e) {
-        return [NSString stringWithFormat:@"Exception: %@", e.reason];
-    }
+    return SpliceKitTranscript_applyRangeDeletion([self getActiveTimelineModule], ranges, preserveSpeech,
+                                                  deletedRequests, appliedRanges, timeRemoved);
 }
 
 - (NSString *)refreshAfterTimelineDeletion:(NSArray<NSValue *> *)appliedRanges
@@ -4945,54 +5046,146 @@ static BOOL SpliceKitTranscript_appendRangeSelection(id root, NSArray *items, NS
 //
 
 typedef struct {
+    double trim, end, timelineStart, furthest;
+    NSUInteger order;
+} SpliceKitTranscriptSourceRange;
+
+typedef NSDictionary<NSString *, NSMutableData *> SpliceKitTranscriptSourceIndex;
+
+static int SpliceKitTranscript_compareSourceRanges(const void *a, const void *b) {
+    double left = ((const SpliceKitTranscriptSourceRange *)a)->trim;
+    double right = ((const SpliceKitTranscriptSourceRange *)b)->trim;
+    return (left > right) - (left < right);
+}
+
+// The middle row is the root of each sorted slice. Cache the subtree's maximum end
+// so a long overlapping clip does not force a scan of the short clips beside it.
+static double SpliceKitTranscript_indexSourceEnds(SpliceKitTranscriptSourceRange *rows, NSUInteger lo, NSUInteger hi) {
+    if (lo == hi) return -INFINITY;
+    NSUInteger mid = lo + (hi - lo) / 2;
+    double left = SpliceKitTranscript_indexSourceEnds(rows, lo, mid);
+    double right = SpliceKitTranscript_indexSourceEnds(rows, mid + 1, hi);
+    return rows[mid].furthest = MAX(rows[mid].end, MAX(left, right));
+}
+
+static SpliceKitTranscriptSourceIndex *SpliceKitTranscript_indexSources(NSArray<NSDictionary *> *clips) {
+    NSMutableDictionary<NSString *, NSMutableData *> *index = [NSMutableDictionary dictionary];
+    NSMutableData *all = [NSMutableData data];
+    index[@""] = all; // A missing path on a word matches clips from any source.
+    NSUInteger order = 0;
+    for (NSDictionary *clip in clips) {
+        NSURL *url = clip[@"mediaURL"];
+        if (!url) continue;
+        NSString *path = url.path;
+        double trim = [clip[@"trimStart"] doubleValue];
+        SpliceKitTranscriptSourceRange row = {
+            trim, trim + [clip[@"duration"] doubleValue], [clip[@"timelineStart"] doubleValue], 0, order++
+        };
+        [all appendBytes:&row length:sizeof(row)];
+        if (path.length) {
+            NSMutableData *data = index[path];
+            if (!data) index[path] = data = [NSMutableData data];
+            [data appendBytes:&row length:sizeof(row)];
+        }
+    }
+    [index enumerateKeysAndObjectsUsingBlock:^(NSString *path, NSMutableData *data, BOOL *stop) {
+        NSUInteger count = data.length / sizeof(SpliceKitTranscriptSourceRange);
+        if (!count) return;
+        SpliceKitTranscriptSourceRange *rows = data.mutableBytes;
+        qsort(rows, count, sizeof(*rows), SpliceKitTranscript_compareSourceRanges);
+        SpliceKitTranscript_indexSourceEnds(rows, 0, count);
+    }];
+    return index;
+}
+
+typedef struct {
+    double time, trimTolerance, endTolerance, headroom;
+} SpliceKitTranscriptSourceQuery;
+
+typedef void (^SpliceKitTranscriptSourceVisit)(const SpliceKitTranscriptSourceRange *);
+
+static void SpliceKitTranscript_visitSourceRanges(const SpliceKitTranscriptSourceRange *rows, NSUInteger lo,
+        NSUInteger hi, SpliceKitTranscriptSourceQuery query, SpliceKitTranscriptSourceVisit visit) {
+    if (lo == hi) return;
+    NSUInteger mid = lo + (hi - lo) / 2;
+    const SpliceKitTranscriptSourceRange *row = &rows[mid];
+    if (row->furthest + query.endTolerance <= query.time) return;
+
+    SpliceKitTranscript_visitSourceRanges(rows, lo, mid, query, visit);
+    if (query.time < row->trim - query.trimTolerance && row->trim - query.time > query.headroom) return;
+    if (query.time < row->end + query.endTolerance) visit(row);
+    SpliceKitTranscript_visitSourceRanges(rows, mid + 1, hi, query, visit);
+}
+
+static const double SpliceKitTranscript_sourceTolerance = 0.000001;
+
+static void SpliceKitTranscript_resyncMovedWord(SpliceKitTranscriptWord *word, NSData *source) {
+    const double fuzzy = 0.01, exact = SpliceKitTranscript_sourceTolerance;
+    double time = word.sourceMediaTime;
+    __block const SpliceKitTranscriptSourceRange *match = NULL, *fallback = NULL;
+    SpliceKitTranscript_visitSourceRanges(source.bytes, 0, source.length / sizeof(SpliceKitTranscriptSourceRange),
+        (SpliceKitTranscriptSourceQuery){time, fuzzy, fuzzy, 0}, ^(const SpliceKitTranscriptSourceRange *row) {
+            if (time >= row->trim - exact && time < row->end - exact) {
+                if (!match || row->order < match->order) match = row;
+            } else if (!fallback || row->order < fallback->order) {
+                fallback = row;
+            }
+        });
+    if (!match) match = fallback;
+    if (match) {
+        word.startTime = match->timelineStart + (time - match->trim);
+        word.clipTimelineStart = match->timelineStart;
+        word.sourceMediaOffset = match->trim;
+    }
+}
+
+typedef struct {
     double start, duration, clipStart, trimStart;
 } SpliceKitTranscriptWordPlacement;
 
-static BOOL SpliceKitTranscript_placeWord(SpliceKitTranscriptWord *word, NSArray<NSDictionary *> *clips,
+static BOOL SpliceKitTranscript_placeWord(SpliceKitTranscriptWord *word, NSData *source,
                                           double expectedTime, double frame, BOOL canTrimHead,
                                           SpliceKitTranscriptWordPlacement *placement) {
-    const double tolerance = 0.000001;
+    const double tolerance = SpliceKitTranscript_sourceTolerance;
     double sourceStart = word.sourceMediaTime;
     // A previous edit may have already clipped the word's head, without changing its original anchor.
     if (fabs(word.startTime - word.clipTimelineStart) <= tolerance) {
         sourceStart = MAX(sourceStart, word.sourceMediaOffset);
     }
     double sourceEnd = sourceStart + word.duration;
-    double best = INFINITY, bestFollowing = INFINITY;
-    SpliceKitTranscriptWordPlacement following = {0};
-    NSString *path = word.sourceMediaPath;
-    for (NSDictionary *clip in clips) {
-        NSString *clipPath = clip[@"path"];
-        BOOL sameMedia = path.length && [path isEqualToString:clipPath];
-        if (path.length && !sameMedia) continue;
-        double trim = [clip[@"trimStart"] doubleValue];
-        double end = trim + [clip[@"duration"] doubleValue];
-        if (sourceStart >= end) continue;
-        double clipStart = [clip[@"timelineStart"] doubleValue];
-        double start = clipStart + MAX(0, sourceStart - trim);
-        double distance = fabs(start - expectedTime);
-        if (sourceStart >= trim - tolerance) {
-            if (distance >= best) continue;
-            *placement = (SpliceKitTranscriptWordPlacement){
-                start, MAX(0, MIN(end, sourceEnd) - MAX(sourceStart, trim)), clipStart, trim
-            };
-            best = distance;
-            if (distance <= tolerance) return YES;
-        } else if (canTrimHead && sameMedia && trim < sourceEnd &&
-                   trim - sourceStart <= frame + tolerance && distance <= frame + tolerance &&
-                   distance < bestFollowing) {
-            following = (SpliceKitTranscriptWordPlacement){
-                clipStart, MIN(end, sourceEnd) - trim, clipStart, trim
-            };
-            bestFollowing = distance;
-        }
-    }
-    if (bestFollowing < best) *placement = following;
+    canTrimHead = canTrimHead && word.sourceMediaPath.length;
+    double headroom = canTrimHead ? frame + tolerance : 0;
+    __block double best = INFINITY, bestFollowing = INFINITY;
+    __block NSUInteger bestOrder = NSNotFound, followingOrder = NSNotFound;
+    __block SpliceKitTranscriptWordPlacement following = {0};
+    SpliceKitTranscript_visitSourceRanges(source.bytes, 0, source.length / sizeof(SpliceKitTranscriptSourceRange),
+        (SpliceKitTranscriptSourceQuery){sourceStart, tolerance, 0, headroom}, ^(const SpliceKitTranscriptSourceRange *row) {
+            double trim = row->trim, end = row->end, clipStart = row->timelineStart;
+            double start = clipStart + MAX(0, sourceStart - trim);
+            double distance = fabs(start - expectedTime);
+            if (sourceStart >= trim - tolerance) {
+                // The original scan returned the first in-tolerance match immediately.
+                BOOL better = distance <= tolerance && best <= tolerance ? row->order < bestOrder
+                    : distance < best || (distance == best && row->order < bestOrder);
+                if (!better) return;
+                *placement = (SpliceKitTranscriptWordPlacement){
+                    start, MAX(0, MIN(end, sourceEnd) - MAX(sourceStart, trim)), clipStart, trim
+                };
+                best = distance;
+                bestOrder = row->order;
+            } else if (canTrimHead && trim < sourceEnd && trim - sourceStart <= headroom && distance <= headroom &&
+                       (distance < bestFollowing || (distance == bestFollowing && row->order < followingOrder))) {
+                following = (SpliceKitTranscriptWordPlacement){clipStart, MIN(end, sourceEnd) - trim, clipStart, trim};
+                bestFollowing = distance;
+                followingOrder = row->order;
+            }
+        });
+    if (best > tolerance && bestFollowing < best) *placement = following;
     return isfinite(best) || isfinite(bestFollowing);
 }
 
 static BOOL SpliceKitTranscript_resyncAfterDeletion(NSArray<SpliceKitTranscriptWord *> *words,
-                                                    NSArray<NSDictionary *> *clips,
+                                                    SpliceKitTranscriptSourceIndex *sources,
                                                     NSArray<NSValue *> *deletedRanges,
                                                     double frame, BOOL wordsDeleted) {
     if (words.count == 0) return YES;
@@ -5020,7 +5213,7 @@ static BOOL SpliceKitTranscript_resyncAfterDeletion(NSArray<SpliceKitTranscriptW
             shift += CMTimeGetSeconds(range.duration);
             remaining--;
         }
-        if (!SpliceKitTranscript_placeWord(word, clips, oldStart - shift - insideCut, frame,
+        if (!SpliceKitTranscript_placeWord(word, sources[word.sourceMediaPath ?: @""], oldStart - shift - insideCut, frame,
                                           wordsDeleted && containsStart, &placements[i])) return NO;
     }
     for (NSUInteger i = 0; i < words.count; i++) {
@@ -5071,50 +5264,18 @@ static BOOL SpliceKitTranscript_resyncAfterDeletion(NSArray<SpliceKitTranscriptW
 
     if (!directEdit && clipInfos.count == 0) return nil;
 
-    // Build actual clip segments with media paths for matching
-    NSMutableArray *actualClips = [NSMutableArray array];
-    for (NSDictionary *info in clipInfos) {
-        NSURL *mediaURL = info[@"mediaURL"];
-        if (mediaURL) {
-            [actualClips addObject:@{
-                @"timelineStart": info[@"timelineStart"] ?: @0,
-                @"trimStart": info[@"trimStart"] ?: @0,
-                @"duration": info[@"duration"] ?: @0,
-                @"path": mediaURL.path ?: @"",
-            }];
-        }
-    }
-
-    SpliceKit_log(@"[Transcript] Resync: found %lu clips on timeline", (unsigned long)actualClips.count);
+    SpliceKitTranscriptSourceIndex *sources = SpliceKitTranscript_indexSources(clipInfos);
+    SpliceKit_log(@"[Transcript] Resync: found %lu clips on timeline",
+        (unsigned long)(sources[@""].length / sizeof(SpliceKitTranscriptSourceRange)));
 
     @synchronized (self.mutableWords) {
         if (directEdit) {
-            if (!SpliceKitTranscript_resyncAfterDeletion(self.mutableWords, actualClips, deletedRanges, frame, wordsDeleted)) {
+            if (!SpliceKitTranscript_resyncAfterDeletion(self.mutableWords, sources, deletedRanges, frame, wordsDeleted)) {
                 return @"Some remaining words could not be matched to the timeline. Refresh the transcript before editing again.";
             }
         } else {
             for (SpliceKitTranscriptWord *word in self.mutableWords) {
-                NSString *path = word.sourceMediaPath;
-                double smt = word.sourceMediaTime;
-                NSDictionary *match = nil;
-                for (NSDictionary *clip in actualClips) {
-                    if (path.length && ![path isEqualToString:clip[@"path"]]) continue;
-                    double trim = [clip[@"trimStart"] doubleValue];
-                    double end = trim + [clip[@"duration"] doubleValue];
-                    if (smt >= trim - 0.000001 && smt < end - 0.000001) {
-                        match = clip;
-                        break;
-                    }
-                    // A word on a cut also touches the clip before it, so keep looking for the real one.
-                    if (!match && smt >= trim - 0.01 && smt < end + 0.01) match = clip;
-                }
-                if (match) {
-                    double trim = [match[@"trimStart"] doubleValue];
-                    double clipStart = [match[@"timelineStart"] doubleValue];
-                    word.startTime = clipStart + (smt - trim);
-                    word.clipTimelineStart = clipStart;
-                    word.sourceMediaOffset = trim;
-                }
+                SpliceKitTranscript_resyncMovedWord(word, sources[word.sourceMediaPath ?: @""]);
             }
         }
 

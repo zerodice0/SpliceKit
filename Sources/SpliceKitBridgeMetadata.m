@@ -62,6 +62,7 @@ static void SpliceKit_initBuiltinMetadata(void) {
             @"timeline.getDetailedState": meta(@"safe", @"Snapshot clips, handles, selection."),
             @"timeline.setRange": meta(@"state_dependent", @"Set in/out range selection."),
             @"timeline.addMarkers": meta(@"destructive", @"Batch-add markers at times."),
+            @"timeline.batchClipEdit": meta(@"destructive", @"Apply one effect or color correction to consecutive primary-storyline clips in one edit."),
             @"timeline.bladeAtTimes": meta(@"destructive", @"Batch-blade at multiple times."),
             @"timeline.trimClipsToBeats": meta(@"destructive", @"Trim clips to a beat grid."),
             @"timeline.assembleRandomClipsToBeats": meta(@"destructive", @"Build beat-synced cut from browser pool."),
@@ -84,8 +85,8 @@ static void SpliceKit_initBuiltinMetadata(void) {
             @"playback.shuttle": meta(@"state_dependent", @"Smooth shuttle at variable speed."),
 
             // fcpxml.*
-            @"fcpxml.import": meta(@"destructive", @"Import FCPXML (new project or into current)."),
-            @"fcpxml.pasteImport": meta(@"destructive", @"Paste FCPXML from clipboard."),
+            @"fcpxml.import": meta(@"destructive", @"Import FCPXML through Final Cut Pro's pasteboard importer or open an XML file."),
+            @"fcpxml.pasteImport": meta(@"destructive", @"Import FCPXML text or clipboard data without editing the open timeline."),
             @"otio.toFCPXML": meta(@"safe", @"Convert OTIO to FCPXML in memory."),
 
             // menu.*

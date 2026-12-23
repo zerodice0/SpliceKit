@@ -9,6 +9,26 @@
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
 
+@class SpliceKitTranscriptWord;
+
+// Shared by the transcription panels. The manifest contains only uncached files.
+@interface SpliceKitTranscriptionBatch : NSObject
+- (instancetype)initWithClips:(NSArray<NSDictionary *> *)clips engine:(NSString *)engine
+                        model:(NSString *)model speakers:(BOOL)speakers toolPath:(NSString *)toolPath;
+@property (nonatomic, readonly) NSArray<NSDictionary *> *manifestEntries;
+- (NSData *)runTask:(NSTask *)task standardError:(NSData **)standardError
+       onDiagnostic:(void (^)(NSData *))onDiagnostic;
+- (void)mergeResults:(NSArray<NSDictionary *> *)results standardError:(NSData *)standardError
+      cacheEmptyWords:(BOOL)cacheEmptyWords;
+- (void)appendWordsForClips:(NSArray<NSDictionary *> *)clips
+                        to:(NSMutableArray<SpliceKitTranscriptWord *> *)words
+             forTranscript:(BOOL)forTranscript;
+- (void)logUncachedFilesWithoutWords;
+@end
+
+// The ranges are NSValue-wrapped CMTimeRanges in root-item time. Call on the main thread.
+NSDictionary *SpliceKitTranscript_deleteTimelineSilenceRanges(id timeline, NSArray<NSValue *> *ranges);
+
 #pragma mark - Data Model
 
 @interface SpliceKitTranscriptWord : NSObject

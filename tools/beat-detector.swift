@@ -96,6 +96,13 @@ while let sampleBuffer = output.copyNextSampleBuffer() {
     withExtendedLifetime(blockBuffer) {}
 }
 
+guard reader.status == .completed else {
+    let message = "Could not read audio samples: \(reader.error?.localizedDescription ?? "unknown")"
+    fputs("Error: \(message)\n", stderr)
+    outputJSON(["error": message])
+    exit(1)
+}
+
 guard !samples.isEmpty else {
     outputJSON(["error": "Could not read audio samples"])
     exit(1)

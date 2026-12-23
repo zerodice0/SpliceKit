@@ -21,6 +21,7 @@ SpliceKitMKV.m
 SpliceKitImportScan.m
 SpliceKitServer.m
 SpliceKitSceneDetection.m
+SpliceKitAnalysisCache.m
 SpliceKitBridgeMetadata.m
 SpliceKitAsync.m
 SpliceKitLogPanel.m
