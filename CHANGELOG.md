@@ -15,6 +15,10 @@ same page or via `appcast.xml`.
 - **Clip queries can return less data.** `get_timeline_clips` and
   `browser_list_clips` accept `fields`, `limit`, and `offset`; timeline queries
   also accept a time range and compact numeric times.
+- **Place several browser clips in one edit with `browser_place_clips`.** Append,
+  insert, or connect the clips in the `clips` list. Set `start` and `end` in
+  seconds from the beginning of each clip to use a range. One Undo reverses the
+  entire edit. Placing 500 clips takes about a second.
 - Pinned native plugin v2 with SDK-owned image admission, live connection/request
   contexts, targeted bounded event queues, subscription ACK barriers and
   disconnect invalidation. See [the v2 contract](docs/PLUGIN_V2.md).
@@ -56,6 +60,9 @@ same page or via `appcast.xml`.
 - Command palette commands run as soon as you press Return.
 - Beat-based trimming and assembly, and transcript updates after moving words, are
   much faster on long projects.
+- **Assembling clips to beats adds all segments in one edit.** Songs with hundreds
+  of segments now finish in seconds instead of timing out, and an assembly that
+  Final Cut Pro rejects returns an error instead of reporting success.
 
 ### Fixed
 - **Appending a clip to an empty project works again.** The placement check
@@ -78,6 +85,10 @@ same page or via `appcast.xml`.
 - **Marker names and positions from `timeline.addMarkers` are now correct,**
   including SRT import, retimed clips and clips with a nonzero start. A name that
   could not be set is reported. `addTodoMarker` also uses the correct position.
+- **Exporting FCPXML no longer freezes Final Cut Pro** when the macOS service that
+  manages file bookmarks stops responding.
+- Finding a browser clip by name or index works in every event and uses the same
+  numbering as `browser_list_clips`.
 - `changeMarkerName` now works. Without a marker handle it renames the marker at
   the playhead.
 - **Bridge requests larger than 64 KB now work,** and an edit that times out

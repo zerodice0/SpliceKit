@@ -4591,9 +4591,7 @@ typedef NS_ENUM(NSInteger, SpliceKitLiveCamSegmentationQuality) {
                               self.recordingPlacement == SpliceKitLiveCamTimelinePlacementInsertAtPlayhead ? @"playhead insertion" : @"append placement"]};
     }
 
-    SpliceKit_log(@"[LiveCamTimeline] placement verified=%@ debug=%@",
-                  placementResult[@"placementVerified"],
-                  placementResult[@"placementDebug"]);
+    SpliceKit_log(@"[LiveCamTimeline] placement verified=%@", placementResult[@"placementVerified"]);
 
     NSString *placementText = self.recordingPlacement == SpliceKitLiveCamTimelinePlacementInsertAtPlayhead
         ? @"inserted it at the playhead"

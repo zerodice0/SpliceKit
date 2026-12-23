@@ -195,6 +195,23 @@ batch_timeline_actions('[
 ]')
 ```
 
+### Connect multiple browser clips at the playhead
+```
+import json
+
+# List two browser clips and use their handles.
+clips = json.loads(browser_list_clips(fields=["handle"], limit=2))["clips"]
+browser_place_clips(
+    [
+        {"handle": clips[0]["handle"], "start": 1.0, "end": 3.0},
+        {"handle": clips[1]["handle"]},
+    ],
+    placement="connect",
+)
+```
+The first clip uses a range in clip-relative seconds; the second uses the whole clip.
+Both are placed in one edit and one undo step.
+
 ### Add color correction
 ```
 playback_action("goToStart")

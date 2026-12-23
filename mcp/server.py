@@ -332,6 +332,7 @@ DESTRUCTIVE_TOOLS = {
     "debug_load_plugin",
     "direct_timeline_action",
     "browser_append_clip",
+    "browser_place_clips",
     "import_media",
     "paste_fcpxml",
     "stabilize_subject",
@@ -505,6 +506,7 @@ CUSTOM_TOOL_TITLES = {
     "direct_timeline_action": "Direct Timeline Action",
     "browser_list_clips": "List Browser Clips",
     "browser_append_clip": "Append Browser Clip",
+    "browser_place_clips": "Place Browser Clips",
     "import_media": "Import Media Files",
     "paste_fcpxml": "Paste FCPXML",
     "stabilize_subject": "Stabilize Subject",
@@ -6795,6 +6797,7 @@ def browser_append_clip(handle: str = "", index: int = -1, name: str = "") -> st
     """Append a clip from the browser to the timeline.
 
     Resolve the clip by handle (from browser_list_clips), index, or name.
+    Use browser_place_clips to place several clips in one edit.
 
     Args:
         handle: Object handle of the clip (e.g. "obj_5")
@@ -6812,6 +6815,27 @@ def browser_append_clip(handle: str = "", index: int = -1, name: str = "") -> st
     if _err(r):
         return f"Error: {r.get('error', r)}"
     return _fmt(r)
+
+
+@mcp.tool(annotations=_tool_annotations("browser_place_clips"))
+def browser_place_clips(clips: list[dict], placement: str = "append") -> str:
+    """Place browser clips in order in one timeline edit and one undo step.
+
+    This is much faster than repeated single-clip calls. If any clip is invalid,
+    nothing is edited.
+
+    Args:
+        clips: Each entry identifies a clip by handle (from browser_list_clips),
+            index, or name, and can include start and end in seconds from the
+            beginning of that clip. Omit both to place the whole clip.
+        placement: "append" at the end of the primary storyline, "insert" into
+            the primary storyline at the playhead, or "connect" at the playhead.
+    """
+    if placement not in ("append", "insert", "connect"):
+        return "Error: placement must be 'append', 'insert', or 'connect'"
+    if not clips:
+        return "Error: clips must contain at least one browser clip"
+    return _call_or_error(f"browser.{placement}Clip", clips=clips)
 
 
 @mcp.tool(annotations=_tool_annotations("import_media"))

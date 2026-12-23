@@ -2410,7 +2410,13 @@ static BOOL SpliceKit_spinUntil(NSTimeInterval maxWait, BOOL (^condition)(void))
             if (condition()) return YES;
             NSTimeInterval remaining = deadline - process.systemUptime;
             if (remaining <= 0.0) return NO;
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, MIN(remaining, 0.005), true);
+            // Unrelated work runs here too. Its exceptions, such as the one Final Cut Pro raises
+            // while showing a tip, say nothing about the state being waited for.
+            @try {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, MIN(remaining, 0.005), true);
+            } @catch (NSException *e) {
+                SpliceKit_log(@"Exception while waiting for Final Cut Pro: %@", e.reason);
+            }
         }
     }
 }
@@ -13485,6 +13491,18 @@ static NSDictionary *SpliceKit_handleCommandAIAppleAgentic(NSDictionary *params)
 //
 
 // List clips available in the event browser
+// The clips the browser shows for an event. Flexo leaves hidden owned clips out of displayOwnedClips.
+static NSArray *SpliceKit_browserClipsInEvent(id event) {
+    for (NSString *name in @[@"displayOwnedClips", @"ownedClips", @"childItems", @"items"]) {
+        SEL selector = NSSelectorFromString(name);
+        if (![event respondsToSelector:selector]) continue;
+        id clips = ((id (*)(id, SEL))objc_msgSend)(event, selector);
+        if ([clips isKindOfClass:[NSSet class]]) return [(NSSet *)clips allObjects];
+        return [clips isKindOfClass:[NSArray class]] ? clips : @[];
+    }
+    return @[];
+}
+
 static NSDictionary *SpliceKit_handleBrowserListClips(NSDictionary *params) {
     SpliceKit_QueryPage page;
     NSString *error = SpliceKit_parseQueryPage(params,
@@ -13533,28 +13551,13 @@ static NSDictionary *SpliceKit_handleBrowserListClips(NSDictionary *params) {
                     }
                     if (eventFilter.length > 0 && ![[eventName lowercaseString] containsString:eventFilter]) continue;
 
-                    // Keep the browser-visible set: Flexo excludes hidden owned clips here.
-                    id clips = nil;
-                    if ([event respondsToSelector:@selector(displayOwnedClips)]) {
-                        clips = ((id (*)(id, SEL))objc_msgSend)(event, @selector(displayOwnedClips));
-                    } else if ([event respondsToSelector:@selector(ownedClips)]) {
-                        clips = ((id (*)(id, SEL))objc_msgSend)(event, @selector(ownedClips));
-                    } else if ([event respondsToSelector:@selector(childItems)]) {
-                        clips = ((id (*)(id, SEL))objc_msgSend)(event, @selector(childItems));
-                    } else if ([event respondsToSelector:@selector(items)]) {
-                        clips = ((id (*)(id, SEL))objc_msgSend)(event, @selector(items));
-                    }
-
-                    BOOL isSet = [clips isKindOfClass:[NSSet class]];
-                    if (!isSet && ![clips isKindOfClass:[NSArray class]]) continue;
-                    NSUInteger clipCount = [clips count];
+                    NSArray *clipArray = SpliceKit_browserClipsInEvent(event);
+                    NSUInteger clipCount = clipArray.count;
                     if (nameFilter.length == 0 && skip >= clipCount) {
                         skip -= clipCount;
                         clipIndex += clipCount;
                         continue;
                     }
-                    // Preserve the ordering used by the unpaginated handler.
-                    NSArray *clipArray = isSet ? [(NSSet *)clips allObjects] : clips;
                     NSUInteger first = 0;
                     if (nameFilter.length == 0) {
                         first = skip;
@@ -13608,602 +13611,269 @@ static NSDictionary *SpliceKit_handleBrowserListClips(NSDictionary *params) {
     return result ?: @{@"error": @"Failed to list browser clips"};
 }
 
-static NSString *SpliceKit_browserClipName(id clip) {
-    if (!clip) return @"";
-    if ([clip respondsToSelector:@selector(displayName)]) {
-        id name = ((id (*)(id, SEL))objc_msgSend)(clip, @selector(displayName));
-        if ([name isKindOfClass:[NSString class]]) return name;
-    }
-    return @"";
+typedef NS_ENUM(NSInteger, SpliceKit_MediaPlacement) {
+    SpliceKit_MediaPlacementAppend,
+    SpliceKit_MediaPlacementInsert,
+    SpliceKit_MediaPlacementConnect,
+};
+
+@protocol SpliceKit_MediaPasteboard
+- (instancetype)initWithName:(NSString *)name;
+- (BOOL)writeRangesOfMedia:(NSArray *)ranges options:(NSDictionary *)options;
+@end
+
+@protocol SpliceKit_PasteboardEditing
+- (void)appendWithPasteboard:(NSString *)name trackType:(NSString *)trackType;
+- (void)insertWithPasteboard:(NSString *)name backtimed:(BOOL)backtimed trackType:(NSString *)trackType;
+- (void)anchorWithPasteboard:(NSString *)name backtimed:(BOOL)backtimed trackType:(NSString *)trackType;
+@end
+
+static NSString *SpliceKit_displayNameForItem(id item);
+static SpliceKit_CMTime SpliceKit_makeCMTimeWithTimescale(double seconds, int32_t timescale);
+static SpliceKit_CMTime SpliceKit_addSecondsToCMTime(SpliceKit_CMTime base, double seconds);
+
+static id SpliceKit_mediaRangeObject(id clip, SpliceKit_CMTimeRange range) {
+    Class rangeClass = objc_getClass("FigTimeRangeAndObject");
+    SEL selector = NSSelectorFromString(@"rangeAndObjectWithRange:andObject:");
+    if (!clip || ![(id)rangeClass respondsToSelector:selector]) return nil;
+    return ((id (*)(id, SEL, SpliceKit_CMTimeRange, id))objc_msgSend)((id)rangeClass, selector, range, clip);
 }
 
-static NSString *SpliceKit_browserShortDescription(id obj, NSUInteger maxLength) {
-    if (!obj) return @"";
-    NSString *desc = [obj description] ?: @"";
-    if (desc.length > maxLength) {
-        return [desc substringToIndex:maxLength];
-    }
-    return desc;
-}
+// Items in the primary storyline, or the items connected to them.
+static NSUInteger SpliceKit_placedItemCount(id timeline, BOOL connected) {
+    id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
+    id primary = [sequence respondsToSelector:@selector(primaryObject)]
+        ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject)) : nil;
+    if (![primary respondsToSelector:@selector(containedItems)]) return 0;
+    NSArray *items = ((id (*)(id, SEL))objc_msgSend)(primary, @selector(containedItems));
+    if (!connected) return items.count;
 
-static BOOL SpliceKit_browserCMTimeIsUsable(SpliceKit_CMTime t) {
-    return (t.timescale > 0 && t.value >= 0);
-}
-
-static double SpliceKit_browserSecondsForTime(SpliceKit_CMTime t) {
-    if (!SpliceKit_browserCMTimeIsUsable(t)) return 0.0;
-    return (double)t.value / (double)t.timescale;
-}
-
-static void SpliceKit_browserAssignTime(NSMutableDictionary *dict, NSString *key, SpliceKit_CMTime t) {
-    if (!dict || key.length == 0) return;
-    if (SpliceKit_browserCMTimeIsUsable(t)) {
-        dict[key] = SpliceKit_serializeCMTime(t);
-    }
-}
-
-static id SpliceKit_browserSequenceForTimeline(id timelineModule) {
-    if (!timelineModule || ![timelineModule respondsToSelector:@selector(sequence)]) return nil;
-    return ((id (*)(id, SEL))objc_msgSend)(timelineModule, @selector(sequence));
-}
-
-static id SpliceKit_browserPrimaryContainerForSequence(id sequence) {
-    if (!sequence) return nil;
-    if ([sequence respondsToSelector:@selector(primaryObject)]) {
-        id container = ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject));
-        if (container) return container;
-    }
-    return sequence;
-}
-
-static NSArray *SpliceKit_browserContainedItems(id sequence, id container) {
-    id items = nil;
-    if (container && [container respondsToSelector:@selector(containedItems)]) {
-        items = ((id (*)(id, SEL))objc_msgSend)(container, @selector(containedItems));
-    } else if (sequence && [sequence respondsToSelector:@selector(containedItems)]) {
-        items = ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(containedItems));
-    }
-    return [items isKindOfClass:[NSArray class]] ? items : nil;
-}
-
-static NSDictionary *SpliceKit_browserTimelineItemSummary(id item, id container) {
-    if (!item) return @{};
-
-    NSMutableDictionary *summary = [NSMutableDictionary dictionary];
-    summary[@"class"] = NSStringFromClass([item class]) ?: @"";
-    summary[@"description"] = SpliceKit_browserShortDescription(item, 240);
-    summary[@"handle"] = SpliceKit_storeHandle(item) ?: @"";
-
-    NSString *name = SpliceKit_browserClipName(item);
-    if (name.length > 0) summary[@"name"] = name;
-
-    if ([item respondsToSelector:@selector(duration)]) {
-        SpliceKit_CMTime duration = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, @selector(duration));
-        SpliceKit_browserAssignTime(summary, @"duration", duration);
-    }
-
-    SEL effectiveRangeSel = NSSelectorFromString(@"effectiveRangeOfObject:");
-    if (container && [container respondsToSelector:effectiveRangeSel]) {
-        @try {
-            SpliceKit_CMTimeRange range =
-                ((SpliceKit_CMTimeRange (*)(id, SEL, id))STRET_MSG)(container, effectiveRangeSel, item);
-            if (SpliceKit_browserCMTimeIsUsable(range.start)) {
-                summary[@"startTime"] = SpliceKit_serializeCMTime(range.start);
-            }
-            if (SpliceKit_browserCMTimeIsUsable(range.duration)) {
-                SpliceKit_CMTime endTime = range.start;
-                if (range.duration.timescale == range.start.timescale) {
-                    endTime.value = range.start.value + range.duration.value;
-                } else if (range.duration.timescale > 0 && range.start.timescale > 0) {
-                    endTime.value = range.start.value +
-                        (range.duration.value * range.start.timescale / range.duration.timescale);
-                }
-                if (SpliceKit_browserCMTimeIsUsable(endTime)) {
-                    summary[@"endTime"] = SpliceKit_serializeCMTime(endTime);
-                }
-            }
-        } @catch (__unused NSException *e) {}
-    }
-
-    return summary;
-}
-
-static NSDictionary *SpliceKit_browserPlacementSnapshot(id timelineModule, id clip) {
-    NSMutableDictionary *snapshot = [NSMutableDictionary dictionary];
-    id sequence = SpliceKit_browserSequenceForTimeline(timelineModule);
-    id container = SpliceKit_browserPrimaryContainerForSequence(sequence);
-
-    if (clip) {
-        snapshot[@"clipHandle"] = SpliceKit_storeHandle(clip) ?: @"";
-        snapshot[@"clipClass"] = NSStringFromClass([clip class]) ?: @"";
-        snapshot[@"clipDescription"] = SpliceKit_browserShortDescription(clip, 240);
-        NSString *clipName = SpliceKit_browserClipName(clip);
-        if (clipName.length > 0) snapshot[@"clipName"] = clipName;
-    }
-
-    if (sequence) {
-        snapshot[@"sequenceHandle"] = SpliceKit_storeHandle(sequence) ?: @"";
-        snapshot[@"sequenceClass"] = NSStringFromClass([sequence class]) ?: @"";
-        snapshot[@"sequenceDescription"] = SpliceKit_browserShortDescription(sequence, 240);
-        NSString *sequenceName = SpliceKit_browserClipName(sequence);
-        if (sequenceName.length > 0) snapshot[@"sequenceName"] = sequenceName;
-        if ([sequence respondsToSelector:@selector(duration)]) {
-            SpliceKit_CMTime duration = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(sequence, @selector(duration));
-            SpliceKit_browserAssignTime(snapshot, @"sequenceDuration", duration);
+    NSUInteger count = 0;
+    SEL anchoredSel = @selector(anchoredItems);
+    for (id item in items) {
+        if ([item respondsToSelector:anchoredSel]) {
+            count += [((id (*)(id, SEL))objc_msgSend)(item, anchoredSel) count];
         }
     }
-
-    if (container) {
-        snapshot[@"containerHandle"] = SpliceKit_storeHandle(container) ?: @"";
-        snapshot[@"containerClass"] = NSStringFromClass([container class]) ?: @"";
-        snapshot[@"containerDescription"] = SpliceKit_browserShortDescription(container, 240);
-        SEL endSel = NSSelectorFromString(@"endTimeOfLastContainedItem");
-        if ([container respondsToSelector:endSel]) {
-            SpliceKit_CMTime end = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(container, endSel);
-            SpliceKit_browserAssignTime(snapshot, @"containerEndTime", end);
-        }
-    }
-
-    SEL currentSel = NSSelectorFromString(@"currentSequenceTime");
-    if ([timelineModule respondsToSelector:currentSel]) {
-        SpliceKit_CMTime t = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(timelineModule, currentSel);
-        SpliceKit_browserAssignTime(snapshot, @"currentSequenceTime", t);
-    }
-    if ([timelineModule respondsToSelector:@selector(playheadTime)]) {
-        SpliceKit_CMTime t = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(timelineModule, @selector(playheadTime));
-        SpliceKit_browserAssignTime(snapshot, @"playheadTime", t);
-    }
-    SEL committedSel = NSSelectorFromString(@"committedPlayheadTime");
-    if ([timelineModule respondsToSelector:committedSel]) {
-        SpliceKit_CMTime t = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(timelineModule, committedSel);
-        SpliceKit_browserAssignTime(snapshot, @"committedPlayheadTime", t);
-    }
-
-    NSArray *items = SpliceKit_browserContainedItems(sequence, container);
-    snapshot[@"itemCount"] = @(items.count);
-    if (items.count > 0) {
-        NSInteger tailStart = MAX((NSInteger)0, (NSInteger)items.count - 5);
-        NSMutableArray *tailItems = [NSMutableArray array];
-        for (NSInteger idx = tailStart; idx < (NSInteger)items.count; idx++) {
-            [tailItems addObject:SpliceKit_browserTimelineItemSummary(items[idx], container)];
-        }
-        snapshot[@"tailItems"] = tailItems;
-        snapshot[@"lastItem"] = SpliceKit_browserTimelineItemSummary(items.lastObject, container);
-    }
-
-    return snapshot;
+    return count;
 }
 
-static BOOL SpliceKit_browserPrepareExplicitPasteboard(id clip,
-                                                       id mediaRange,
-                                                       NSString **outPasteboardName,
-                                                       NSMutableDictionary *debugInfo,
-                                                       NSString **outError) {
-    NSPasteboard *generalPB = [NSPasteboard generalPasteboard];
-    [generalPB clearContents];
+// Final Cut Pro extends the storyline with a gap for each clip connected past its end, and rebuilds
+// every anchor there each time. Returns the part of that gap needed before the last clip starts;
+// Final Cut Pro adds the rest. Invalid when no gap is needed.
+static CMTimeRange SpliceKit_gapBeforeLastConnectedClip(id timeline, id primary, NSArray *ranges) {
+    SEL clippedSel = @selector(clippedRange), rangeSel = @selector(range);
+    CMTime frame = SpliceKit_readEditTime(((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence)),
+                                          @selector(frameDuration));
+    CMTime start = SpliceKit_readEditTime(timeline, @selector(playheadTime));
+    if (!CMTIME_IS_NUMERIC(frame) || frame.value <= 0 || !CMTIME_IS_NUMERIC(start) ||
+        ![primary respondsToSelector:clippedSel]) return kCMTimeRangeInvalid;
+    CMTimeRange storyline = ((CMTimeRange (*)(id, SEL))STRET_MSG)(primary, clippedSel);
+    CMTime end = CMTimeRangeGetEnd(storyline);
+    if (!CMTIME_IS_NUMERIC(end) || CMTimeCompare(start, storyline.start) < 0 ||
+        CMTimeCompare(start, end) > 0) return kCMTimeRangeInvalid;
 
-    Class ffPasteboardClass = objc_getClass("FFPasteboard");
-    if (!ffPasteboardClass) {
-        if (outError) *outError = @"FFPasteboard class not found";
-        return NO;
+    // Whole frames, rounded down: a gap that is too short is completed, one too long would remain.
+    int64_t frames = 0;
+    for (NSUInteger i = 0; i + 1 < ranges.count; i++) {
+        if (![ranges[i] respondsToSelector:rangeSel]) return kCMTimeRangeInvalid;
+        CMTime duration = ((CMTimeRange (*)(id, SEL))STRET_MSG)(ranges[i], rangeSel).duration;
+        frames += CMTimeConvertScale(CMTimeMultiplyByRatio(duration, frame.timescale, (int32_t)frame.value),
+                                     1, kCMTimeRoundingMethod_RoundTowardZero).value;
     }
-
-    id ffPasteboard = ((id (*)(id, SEL))objc_msgSend)((id)ffPasteboardClass, @selector(alloc));
-    SEL initWithNameSel = NSSelectorFromString(@"initWithName:");
-    if (![ffPasteboard respondsToSelector:initWithNameSel]) {
-        if (outError) *outError = @"FFPasteboard does not respond to initWithName:";
-        return NO;
-    }
-
-    NSString *pasteboardName = NSPasteboardNameGeneral;
-    ffPasteboard = ((id (*)(id, SEL, id))objc_msgSend)(ffPasteboard, initWithNameSel, pasteboardName);
-    BOOL wroteRanges = NO;
-    BOOL wroteAnchored = NO;
-
-    SEL writeRangesSel = NSSelectorFromString(@"writeRangesOfMedia:options:");
-    if (mediaRange && [ffPasteboard respondsToSelector:writeRangesSel]) {
-        wroteRanges = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(ffPasteboard, writeRangesSel, @[mediaRange], nil);
-    }
-
-    if (!wroteRanges) {
-        SEL writeAnchoredSel = NSSelectorFromString(@"writeAnchoredObjects:options:");
-        if ([ffPasteboard respondsToSelector:writeAnchoredSel]) {
-            wroteAnchored = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(ffPasteboard, writeAnchoredSel, @[clip], nil);
-        }
-    }
-
-    if (debugInfo) {
-        debugInfo[@"pasteboardName"] = pasteboardName ?: @"";
-        debugInfo[@"pasteboardWriteRanges"] = @(wroteRanges);
-        debugInfo[@"pasteboardWriteAnchored"] = @(wroteAnchored);
-        if ([ffPasteboard respondsToSelector:@selector(hasMedia:)]) {
-            BOOL hasMedia = ((BOOL (*)(id, SEL, BOOL))objc_msgSend)(ffPasteboard, @selector(hasMedia:), YES);
-            debugInfo[@"pasteboardHasMedia"] = @(hasMedia);
-        }
-        if ([ffPasteboard respondsToSelector:@selector(hasEdits:)]) {
-            BOOL hasEdits = ((BOOL (*)(id, SEL, BOOL))objc_msgSend)(ffPasteboard, @selector(hasEdits:), YES);
-            debugInfo[@"pasteboardHasEdits"] = @(hasEdits);
-        }
-    }
-
-    if (outPasteboardName) *outPasteboardName = pasteboardName;
-    if (!wroteRanges && !wroteAnchored) {
-        if (outError) *outError = @"Failed to write explicit clip data to pasteboard";
-        return NO;
-    }
-    return YES;
+    CMTime gap = CMTimeConvertScale(
+        CMTimeSubtract(CMTimeAdd(start, CMTimeMake(frames * frame.value, frame.timescale)), end),
+        frame.timescale, kCMTimeRoundingMethod_RoundTowardZero);
+    gap.value -= gap.value % frame.value;
+    return gap.value > 0 ? CMTimeRangeMake(end, gap) : kCMTimeRangeInvalid;
 }
 
-static NSDictionary *SpliceKit_browserInsertExplicitClipAtPlayhead(id timelineModule,
-                                                                   id clip,
-                                                                   NSString *pasteboardName) {
-    NSMutableDictionary *debugInfo = [NSMutableDictionary dictionary];
-    debugInfo[@"primitive"] = @"explicit_paste_at_playhead";
-    debugInfo[@"before"] = SpliceKit_browserPlacementSnapshot(timelineModule, clip);
-    debugInfo[@"pasteboardName"] = pasteboardName ?: @"";
-
-    SEL pasteSel = NSSelectorFromString(@"paste:");
-    if (![timelineModule respondsToSelector:pasteSel]) {
-        return @{@"error": @"Timeline module does not respond to paste:",
-                 @"placementDebug": debugInfo};
+static void SpliceKit_connectPasteboard(id<SpliceKit_PasteboardEditing> editor, NSString *pasteboard,
+                                        NSString *trackType, NSArray *ranges, NSUInteger expected) {
+    id timeline = editor;
+    id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
+    id primary = [timeline respondsToSelector:@selector(rootItem)]
+        ? ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(rootItem)) : nil;
+    SEL gapSel = @selector(insertGap:ofDuration:rootItem:);
+    SEL beginSel = @selector(actionBegin:animationHint:deferUpdates:);
+    SEL endSel = @selector(actionEnd:save:error:);
+    CMTimeRange gap = primary && [sequence respondsToSelector:gapSel] &&
+        [sequence respondsToSelector:beginSel] && [sequence respondsToSelector:endSel]
+        ? SpliceKit_gapBeforeLastConnectedClip(timeline, primary, ranges) : kCMTimeRangeInvalid;
+    if (!CMTIMERANGE_IS_VALID(gap)) {
+        [editor anchorWithPasteboard:pasteboard backtimed:NO trackType:trackType];
+        return;
     }
 
-    ((void (*)(id, SEL, id))objc_msgSend)(timelineModule, pasteSel, nil);
-    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.12]];
-
-    NSDictionary *after = SpliceKit_browserPlacementSnapshot(timelineModule, clip);
-    debugInfo[@"after"] = after;
-
-    return @{@"status": @"ok",
-             @"primitive": @"explicit_paste_at_playhead",
-             @"placementVerified": @YES,
-             @"placementDebug": debugInfo};
+    NSString *name = @"Connect to Primary Storyline";
+    BOOL placed = NO;
+    ((void (*)(id, SEL, id, id, BOOL))objc_msgSend)(sequence, beginSel, name, nil, YES);
+    @try {
+        ((BOOL (*)(id, SEL, CMTime, CMTime, id))objc_msgSend)(sequence, gapSel, gap.start, gap.duration, primary);
+        [editor anchorWithPasteboard:pasteboard backtimed:NO trackType:trackType];
+        placed = SpliceKit_placedItemCount(timeline, YES) >= expected;
+    } @finally {
+        ((BOOL (*)(id, SEL, id, BOOL, NSError **))objc_msgSend)(sequence, endSel, name, placed, nil);
+    }
 }
 
-static NSDictionary *SpliceKit_browserAppendExplicitClipToTimelineEnd(id timelineModule,
-                                                                      id clip,
-                                                                      NSString *pasteboardName) {
-    NSMutableDictionary *debugInfo = [NSMutableDictionary dictionary];
-    debugInfo[@"primitive"] = @"verified_seek_to_end_then_paste";
-    debugInfo[@"pasteboardName"] = pasteboardName ?: @"";
-
-    NSDictionary *before = SpliceKit_browserPlacementSnapshot(timelineModule, clip);
-    debugInfo[@"before"] = before;
-
-    NSDictionary *durationInfo = before[@"sequenceDuration"];
-    NSDictionary *containerEndInfo = before[@"containerEndTime"];
-    double targetSeconds = [containerEndInfo[@"seconds"] doubleValue];
-    if (targetSeconds <= 0.0) targetSeconds = [durationInfo[@"seconds"] doubleValue];
-
-    if (targetSeconds < 0.0) {
-        return @{@"error": @"Could not determine the current primary storyline end.",
-                 @"placementDebug": debugInfo};
+// Place every range with one native edit, so any number of clips is one undo step.
+// A private pasteboard leaves the user's clipboard alone.
+static NSString *SpliceKit_placeMediaRanges(id timeline, NSArray *ranges,
+                                            SpliceKit_MediaPlacement placement, NSString *trackType) {
+    SEL editSel = placement == SpliceKit_MediaPlacementAppend ? @selector(appendWithPasteboard:trackType:)
+        : placement == SpliceKit_MediaPlacementInsert ? @selector(insertWithPasteboard:backtimed:trackType:)
+        : @selector(anchorWithPasteboard:backtimed:trackType:);
+    if (![timeline respondsToSelector:editSel]) {
+        return [NSString stringWithFormat:@"Timeline does not support %@", NSStringFromSelector(editSel)];
     }
 
-    double frameSeconds = SpliceKit_transitionFrameDurationSeconds(timelineModule);
-    double tolerance = MAX(frameSeconds * 2.0, 0.05);
-    debugInfo[@"targetEndSeconds"] = @(targetSeconds);
-    debugInfo[@"toleranceSeconds"] = @(tolerance);
-
-    NSString *expectedName = SpliceKit_browserClipName(clip);
-    double beforePlayheadSeconds = [before[@"playheadTime"][@"seconds"] doubleValue];
-    SpliceKit_log(@"%@", [NSString stringWithFormat:
-        @"[AppendPlacement] begin clip=%@ targetEnd=%.6f playheadBefore=%.6f primitive=%@",
-        expectedName.length > 0 ? expectedName : @"<unnamed>",
-        targetSeconds,
-        beforePlayheadSeconds,
-        @"verified_seek_to_end_then_paste"]);
-
-    if (!SpliceKit_transitionSeekToSeconds(timelineModule, targetSeconds)) {
-        return @{@"error": @"Could not move the playhead to the current storyline end.",
-                 @"placementDebug": debugInfo};
-    }
-
-    NSDictionary *seekImmediate = SpliceKit_browserPlacementSnapshot(timelineModule, clip);
-    debugInfo[@"seekImmediate"] = seekImmediate;
-
-    __block double currentSequenceSeconds = 0.0;
-    __block double playheadSeconds = 0.0;
-    __block double committedSeconds = 0.0;
-    __block NSInteger seekVerificationPollCount = 0;
-    SEL committedSel = @selector(committedPlayheadTime);
-
-    BOOL seekVerified = SpliceKit_spinUntil(0.75, ^BOOL{
-        seekVerificationPollCount++;
-        currentSequenceSeconds = CMTimeGetSeconds(SpliceKit_readEditTime(timelineModule, @selector(currentSequenceTime)));
-        playheadSeconds = CMTimeGetSeconds(SpliceKit_readEditTime(timelineModule, @selector(playheadTime)));
-        committedSeconds = CMTimeGetSeconds(SpliceKit_readEditTime(timelineModule, committedSel));
-        // An empty timeline has no committed playhead yet and reports an invalid time.
-        return fabs(currentSequenceSeconds - targetSeconds) <= tolerance &&
-            fabs(playheadSeconds - targetSeconds) <= tolerance &&
-            (!isfinite(committedSeconds) || fabs(committedSeconds - targetSeconds) <= tolerance);
-    });
-
-    NSDictionary *seekSettled = SpliceKit_browserPlacementSnapshot(timelineModule, clip);
-    debugInfo[@"seekNextRunloop"] = seekSettled;
-    debugInfo[@"seekDeferred"] = seekSettled;
-    debugInfo[@"seekVerificationPollCount"] = @(seekVerificationPollCount);
-    debugInfo[@"seekVerified"] = @(seekVerified);
-
-    if (!seekVerified) {
-        NSString *reason = [NSString stringWithFormat:
-            @"Append verification failed before paste. target=%.6f current=%.6f playhead=%.6f committed=%.6f",
-            targetSeconds, currentSequenceSeconds, playheadSeconds, committedSeconds];
-        SpliceKit_log(@"[AppendPlacement] %@", reason);
-        return @{@"error": reason, @"placementDebug": debugInfo};
-    }
-
-    SEL pasteSel = NSSelectorFromString(@"paste:");
-    if (![timelineModule respondsToSelector:pasteSel]) {
-        return @{@"error": @"Timeline module does not respond to paste:",
-                 @"placementDebug": debugInfo};
-    }
-
-    ((void (*)(id, SEL, id))objc_msgSend)(timelineModule, pasteSel, nil);
-    __block NSDictionary *match = nil;
-    __block double afterTailSeconds = targetSeconds;
-    __block NSInteger verificationPollCount = 0;
-
-    SpliceKit_spinUntil(0.75, ^BOOL{
-        verificationPollCount++;
-        id sequence = SpliceKit_browserSequenceForTimeline(timelineModule);
-        id container = SpliceKit_browserPrimaryContainerForSequence(sequence);
-        afterTailSeconds = CMTimeGetSeconds(SpliceKit_readEditTime(container, @selector(endTimeOfLastContainedItem)));
-        if (!(afterTailSeconds > 0.0)) {
-            afterTailSeconds = CMTimeGetSeconds(SpliceKit_readEditTime(sequence, @selector(duration)));
-            if (!isfinite(afterTailSeconds)) afterTailSeconds = 0.0;
+    NSPasteboard *pasteboard = [NSPasteboard pasteboardWithUniqueName];
+    @try {
+        id<SpliceKit_MediaPasteboard> media =
+            [(id<SpliceKit_MediaPasteboard>)[objc_getClass("FFPasteboard") alloc] initWithName:pasteboard.name];
+        if (![media writeRangesOfMedia:ranges options:nil]) {
+            return @"Final Cut Pro could not write the clips to a pasteboard";
         }
-        if (!(afterTailSeconds > targetSeconds + frameSeconds * 0.5)) return NO;
 
-        NSArray *items = SpliceKit_browserContainedItems(sequence, container);
-
-        for (id item in items) {
-            NSString *itemName = SpliceKit_browserClipName(item);
-            if (expectedName.length == 0 || ![itemName isEqualToString:expectedName]) continue;
-
-            NSDictionary *summary = SpliceKit_browserTimelineItemSummary(item, container);
-            double startSeconds = [summary[@"startTime"][@"seconds"] doubleValue];
-            if (fabs(startSeconds - targetSeconds) <= tolerance) {
-                match = summary;
+        BOOL connected = placement == SpliceKit_MediaPlacementConnect;
+        NSUInteger expected = SpliceKit_placedItemCount(timeline, connected) + ranges.count;
+        id<SpliceKit_PasteboardEditing> editor = timeline;
+        switch (placement) {
+            case SpliceKit_MediaPlacementAppend:
+                [editor appendWithPasteboard:pasteboard.name trackType:trackType];
                 break;
-            }
+            case SpliceKit_MediaPlacementInsert:
+                [editor insertWithPasteboard:pasteboard.name backtimed:NO trackType:trackType];
+                break;
+            case SpliceKit_MediaPlacementConnect:
+                SpliceKit_connectPasteboard(editor, pasteboard.name, trackType, ranges, expected);
+                break;
         }
-        return match != nil;
-    });
+        // An insert inside a clip also splits it, so the count can exceed the expectation.
+        if (SpliceKit_spinUntil(0.75, ^BOOL{
+            return SpliceKit_placedItemCount(timeline, connected) >= expected;
+        })) return nil;
 
-    debugInfo[@"after"] = SpliceKit_browserPlacementSnapshot(timelineModule, clip);
-    if (match) debugInfo[@"matchedInsertedItem"] = match;
-
-    double beforeTailSeconds = [containerEndInfo[@"seconds"] doubleValue];
-    if (beforeTailSeconds <= 0.0) beforeTailSeconds = [durationInfo[@"seconds"] doubleValue];
-    BOOL durationGrew = afterTailSeconds > (beforeTailSeconds + (frameSeconds * 0.5));
-    BOOL verified = (match != nil && durationGrew);
-    debugInfo[@"durationBeforeSeconds"] = @(beforeTailSeconds);
-    debugInfo[@"durationAfterSeconds"] = @(afterTailSeconds);
-    debugInfo[@"storylineTailBeforeSeconds"] = @(beforeTailSeconds);
-    debugInfo[@"storylineTailAfterSeconds"] = @(afterTailSeconds);
-    debugInfo[@"durationGrew"] = @(durationGrew);
-    debugInfo[@"verificationPollCount"] = @(verificationPollCount);
-
-    if (!verified) {
-        NSString *reason = [NSString stringWithFormat:
-            @"Append paste completed but could not verify the inserted clip at the prior storyline end."];
-        SpliceKit_log(@"%@", [NSString stringWithFormat:
-            @"[AppendPlacement] fail clip=%@ targetEnd=%.6f afterTail=%.6f match=%@ polls=%ld",
-            expectedName.length > 0 ? expectedName : @"<unnamed>",
-            targetSeconds,
-            afterTailSeconds,
-            match ? @"YES" : @"NO",
-            (long)verificationPollCount]);
-        SpliceKit_log(@"[AppendPlacement] %@", reason);
-        return @{@"error": reason, @"placementDebug": debugInfo};
+        for (NSWindow *window in NSApp.windows) {
+            if (!window.attachedSheet) continue;
+            return @"Final Cut Pro is waiting for an answer in a dialog, such as the project settings for a "
+                   @"nonstandard video size. Close it, set the project's format, and try again.";
+        }
+        return @"Final Cut Pro did not add the clips to the timeline";
+    } @finally {
+        [pasteboard releaseGlobally];
     }
-
-    double insertedStartSeconds = [match[@"startTime"][@"seconds"] doubleValue];
-    SpliceKit_log(@"%@", [NSString stringWithFormat:
-        @"[AppendPlacement] success clip=%@ targetEnd=%.6f insertedStart=%.6f tailBefore=%.6f tailAfter=%.6f polls=%ld",
-        expectedName.length > 0 ? expectedName : @"<unnamed>",
-        targetSeconds,
-        insertedStartSeconds,
-        beforeTailSeconds,
-        afterTailSeconds,
-        (long)verificationPollCount]);
-
-    return @{@"status": @"ok",
-             @"primitive": @"verified_seek_to_end_then_paste",
-             @"placementVerified": @YES,
-             @"placementDebug": debugInfo};
 }
 
-static NSDictionary *SpliceKit_browserConnectExplicitClipAtPlayhead(id timelineModule,
-                                                                    id clip,
-                                                                    NSString *pasteboardName) {
-    NSMutableDictionary *debugInfo = [NSMutableDictionary dictionary];
-    debugInfo[@"primitive"] = @"explicit_paste_anchored";
-    debugInfo[@"before"] = SpliceKit_browserPlacementSnapshot(timelineModule, clip);
-    debugInfo[@"pasteboardName"] = pasteboardName ?: @"";
-
-    SEL pasteAnchoredSel = NSSelectorFromString(@"pasteAnchored:");
-    SEL anchorSel = NSSelectorFromString(@"anchorWithPasteboard:backtimed:trackType:");
-
-    if ([timelineModule respondsToSelector:pasteAnchoredSel]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(timelineModule, pasteAnchoredSel, nil);
-    } else if ([timelineModule respondsToSelector:anchorSel]) {
-        NSString *resolvedPasteboardName = pasteboardName.length > 0 ? pasteboardName : NSPasteboardNameGeneral;
-        ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(timelineModule,
-                                                        anchorSel,
-                                                        resolvedPasteboardName,
-                                                        NO,
-                                                        @"all");
-    } else {
-        return @{@"error": @"Timeline module does not respond to pasteAnchored: or anchorWithPasteboard:backtimed:trackType:",
-                 @"placementDebug": debugInfo};
+// Clips in the order browser.listClips numbers them.
+static NSArray *SpliceKit_browserClipsInFirstLibrary(void) {
+    NSMutableArray *clips = [NSMutableArray array];
+    id libraries = SpliceKit_activeLibraries();
+    id library = [libraries isKindOfClass:[NSArray class]] ? [(NSArray *)libraries firstObject] : nil;
+    if (![library respondsToSelector:@selector(events)]) return clips;
+    for (id event in ((id (*)(id, SEL))objc_msgSend)(library, @selector(events))) {
+        [clips addObjectsFromArray:SpliceKit_browserClipsInEvent(event)];
     }
-    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.12]];
-
-    NSDictionary *after = SpliceKit_browserPlacementSnapshot(timelineModule, clip);
-    debugInfo[@"after"] = after;
-
-    return @{@"status": @"ok",
-             @"primitive": @"explicit_paste_anchored",
-             @"placementVerified": @YES,
-             @"placementDebug": debugInfo};
+    return clips;
 }
 
+static id SpliceKit_resolveBrowserClip(NSDictionary *spec, NSArray * __strong *browserClips) {
+    id clip = spec[@"handle"] ? SpliceKit_resolveHandle(spec[@"handle"]) : nil;
+    NSNumber *index = spec[@"index"];
+    NSString *name = spec[@"name"];
+    if (clip || (!index && !name)) return clip;
+
+    if (!*browserClips) *browserClips = SpliceKit_browserClipsInFirstLibrary();
+    if (index && index.integerValue >= 0 && index.unsignedIntegerValue < (*browserClips).count) {
+        return (*browserClips)[index.unsignedIntegerValue];
+    }
+    if (!name) return nil;
+    for (id candidate in *browserClips) {
+        if ([SpliceKit_displayNameForItem(candidate) localizedCaseInsensitiveContainsString:name]) return candidate;
+    }
+    return nil;
+}
+
+// `start` and `end` are optional seconds from the beginning of the clip.
+static id SpliceKit_browserMediaRange(id clip, NSDictionary *spec, NSString **outError) {
+    SpliceKit_CMTimeRange range = SpliceKit_clipRangeForItem(clip);
+    if (range.duration.timescale <= 0 || range.duration.value <= 0) {
+        *outError = @"Clip has no media range";
+        return nil;
+    }
+    if (spec[@"start"] || spec[@"end"]) {
+        double duration = (double)range.duration.value / range.duration.timescale;
+        double start = [spec[@"start"] doubleValue];
+        double end = spec[@"end"] ? [spec[@"end"] doubleValue] : duration;
+        if (!(start >= 0.0 && end > start && end <= duration + 0.001)) {
+            *outError = [NSString stringWithFormat:@"start and end must be within the clip (0 to %.3f seconds)", duration];
+            return nil;
+        }
+        range.duration = SpliceKit_makeCMTimeWithTimescale(MIN(end, duration) - start, range.duration.timescale);
+        range.start = SpliceKit_addSecondsToCMTime(range.start, start);
+    }
+    id mediaRange = SpliceKit_mediaRangeObject(clip, range);
+    if (!mediaRange) *outError = @"FigTimeRangeAndObject unavailable";
+    return mediaRange;
+}
+
+// Place one clip (handle, index or name) or, with `clips`, several in order as one edit.
 static NSDictionary *SpliceKit_handleBrowserPlaceClip(NSDictionary *params,
-                                                      NSString *selectorName,
+                                                      SpliceKit_MediaPlacement placement,
                                                       NSString *actionName) {
-    NSString *handle = params[@"handle"];
-    NSNumber *indexNum = params[@"index"];
-    NSString *name = params[@"name"];
+    NSArray *specs = params[@"clips"] ?: @[params ?: @{}];
+    if (![specs isKindOfClass:[NSArray class]] || specs.count == 0) {
+        return @{@"error": @"clips must be a non-empty array of {handle, index or name, start?, end?}"};
+    }
 
     __block NSDictionary *result = nil;
-
     SpliceKit_executeOnMainThread(^{
         @try {
-            id clip = nil;
-
-            // Resolve clip by handle, index, or name
-            if (handle) {
-                clip = SpliceKit_resolveHandle(handle);
-            }
-
-            if (!clip && (indexNum || name)) {
-                // Get all clips and find by index or name
-                id libs = SpliceKit_activeLibraries();
-                if ([libs isKindOfClass:[NSArray class]] && [(NSArray *)libs count] > 0) {
-                    id library = [(NSArray *)libs firstObject];
-                    SEL eventsSel = NSSelectorFromString(@"events");
-                    if ([library respondsToSelector:eventsSel]) {
-                        id events = ((id (*)(id, SEL))objc_msgSend)(library, eventsSel);
-                        NSInteger targetIdx = indexNum ? [indexNum integerValue] : -1;
-                        NSString *lowerName = [name lowercaseString];
-                        NSInteger currentIdx = 0;
-
-                        for (id event in (NSArray *)events) {
-                            SEL clipsSel = NSSelectorFromString(@"ownedClips");
-                            if (![event respondsToSelector:clipsSel]) continue;
-                            id clips = ((id (*)(id, SEL))objc_msgSend)(event, clipsSel);
-                            if (![clips isKindOfClass:[NSArray class]]) continue;
-
-                            for (id c in (NSArray *)clips) {
-                                if (currentIdx == targetIdx) { clip = c; break; }
-                                if (name && [c respondsToSelector:@selector(displayName)]) {
-                                    NSString *dn = ((id (*)(id, SEL))objc_msgSend)(c, @selector(displayName));
-                                    if (dn && [[dn lowercaseString] containsString:lowerName]) {
-                                        clip = c;
-                                        break;
-                                    }
-                                }
-                                currentIdx++;
-                            }
-                            if (clip) break;
-                        }
-                    }
+            // Resolve everything first: a bad entry must not leave a partial edit.
+            NSMutableArray *ranges = [NSMutableArray arrayWithCapacity:specs.count];
+            NSArray *browserClips = nil;
+            id firstClip = nil;
+            for (NSUInteger i = 0; i < specs.count; i++) {
+                NSDictionary *spec = specs[i];
+                NSString *error = nil;
+                id clip = [spec isKindOfClass:[NSDictionary class]]
+                    ? SpliceKit_resolveBrowserClip(spec, &browserClips) : nil;
+                id range = clip ? SpliceKit_browserMediaRange(clip, spec, &error) : nil;
+                if (!range) {
+                    error = error ?: @"Clip not found. Provide handle, index, or name.";
+                    result = @{@"error": params[@"clips"]
+                        ? [NSString stringWithFormat:@"clips[%lu]: %@", (unsigned long)i, error] : error};
+                    return;
                 }
-            }
-
-            if (!clip) {
-                result = @{@"error": @"Clip not found. Provide handle, index, or name."};
-                return;
+                if (!firstClip) firstClip = clip;
+                [ranges addObject:range];
             }
 
             id timelineModule = SpliceKit_getActiveTimelineModule();
-            if (timelineModule) {
-                SpliceKit_sendTimelineSimpleAction(timelineModule, @"deselectAll:");
-                SEL rangesSel = @selector(selectedRangesOfMedia);
-                if ([timelineModule respondsToSelector:@selector(selectedItems)] &&
-                    [timelineModule respondsToSelector:rangesSel]) {
-                    SpliceKit_spinUntil(0.05, ^BOOL{
-                        id items = ((id (*)(id, SEL))objc_msgSend)(timelineModule, @selector(selectedItems));
-                        id ranges = ((id (*)(id, SEL))objc_msgSend)(timelineModule, rangesSel);
-                        return [items count] == 0 && [ranges count] == 0;
-                    });
-                } else {
-                    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-                }
-            }
-
-            id app = ((id (*)(id, SEL))objc_msgSend)(
-                objc_getClass("NSApplication"), @selector(sharedApplication));
-            id delegate = ((id (*)(id, SEL))objc_msgSend)(app, @selector(delegate));
-
-            SEL browserSel = NSSelectorFromString(@"mediaBrowserContainerModule");
-            id browserContainer = nil;
-            if ([delegate respondsToSelector:browserSel]) {
-                browserContainer = ((id (*)(id, SEL))objc_msgSend)(delegate, browserSel);
-            }
-
-            SpliceKit_CMTimeRange clipRange = {0};
-            id mediaRange = nil;
-            Class rangeObjClass = objc_getClass("FigTimeRangeAndObject");
-            if (rangeObjClass && clip) {
-                if ([clip respondsToSelector:@selector(clippedRange)]) {
-                    clipRange = ((SpliceKit_CMTimeRange (*)(id, SEL))STRET_MSG)(clip, @selector(clippedRange));
-                } else if ([clip respondsToSelector:@selector(duration)]) {
-                    SpliceKit_CMTime dur = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(clip, @selector(duration));
-                    clipRange.start = (SpliceKit_CMTime){0, dur.timescale, 1, 0};
-                    clipRange.duration = dur;
-                }
-
-                SEL rangeAndObjSel = NSSelectorFromString(@"rangeAndObjectWithRange:andObject:");
-                if ([(id)rangeObjClass respondsToSelector:rangeAndObjSel]) {
-                    mediaRange = ((id (*)(id, SEL, SpliceKit_CMTimeRange, id))objc_msgSend)(
-                        (id)rangeObjClass, rangeAndObjSel, clipRange, clip);
-                }
-            }
-
             if (!timelineModule) {
                 result = @{@"error": @"No active timeline module. Is a project open?"};
                 return;
             }
-
-            NSString *pasteboardName = nil;
-            NSMutableDictionary *pasteboardDebug = [NSMutableDictionary dictionary];
-            NSString *pasteboardError = nil;
-            BOOL wroteExplicitClip = SpliceKit_browserPrepareExplicitPasteboard(
-                clip, mediaRange, &pasteboardName, pasteboardDebug, &pasteboardError);
-            if (!wroteExplicitClip) {
-                result = @{@"error": pasteboardError ?: @"Failed to prepare explicit pasteboard data.",
-                           @"placementDebug": pasteboardDebug};
-                return;
+            SpliceKit_sendTimelineSimpleAction(timelineModule, @"deselectAll:");
+            SEL rangesSel = @selector(selectedRangesOfMedia);
+            if ([timelineModule respondsToSelector:@selector(selectedItems)] &&
+                [timelineModule respondsToSelector:rangesSel]) {
+                SpliceKit_spinUntil(0.05, ^BOOL{
+                    id items = ((id (*)(id, SEL))objc_msgSend)(timelineModule, @selector(selectedItems));
+                    id selected = ((id (*)(id, SEL))objc_msgSend)(timelineModule, rangesSel);
+                    return [items count] == 0 && [selected count] == 0;
+                });
             }
 
-            NSDictionary *placementResult = nil;
-            if ([selectorName isEqualToString:@"appendWithSelectedMedia:"]) {
-                placementResult = SpliceKit_browserAppendExplicitClipToTimelineEnd(
-                    timelineModule, clip, pasteboardName);
-            } else if ([selectorName isEqualToString:@"anchorWithPasteboard:backtimed:trackType:"]) {
-                placementResult = SpliceKit_browserConnectExplicitClipAtPlayhead(
-                    timelineModule, clip, pasteboardName);
-            } else {
-                placementResult = SpliceKit_browserInsertExplicitClipAtPlayhead(
-                    timelineModule, clip, pasteboardName);
-            }
-
-            NSMutableDictionary *mergedResult = [NSMutableDictionary dictionaryWithDictionary:
-                placementResult ?: @{}];
-            NSMutableDictionary *mergedDebug = [NSMutableDictionary dictionary];
-            if ([placementResult[@"placementDebug"] isKindOfClass:[NSDictionary class]]) {
-                [mergedDebug addEntriesFromDictionary:placementResult[@"placementDebug"]];
-            }
-            [mergedDebug addEntriesFromDictionary:pasteboardDebug];
-            if (mergedDebug.count > 0) {
-                mergedResult[@"placementDebug"] = mergedDebug;
-            }
-            if (placementResult[@"error"]) {
-                result = mergedResult;
-                return;
-            }
-
-            NSString *clipName = @"";
-            if ([clip respondsToSelector:@selector(displayName)])
-                clipName = ((id (*)(id, SEL))objc_msgSend)(clip, @selector(displayName)) ?: @"";
-
-            mergedResult[@"status"] = @"ok";
-            mergedResult[@"clip"] = clipName;
-            mergedResult[@"action"] = actionName ?: @"browserPlaceClip";
-            result = mergedResult;
+            NSString *error = SpliceKit_placeMediaRanges(timelineModule, ranges, placement, @"all");
+            result = error ? @{@"error": error} : @{
+                @"status": @"ok",
+                @"action": actionName,
+                @"clip": SpliceKit_displayNameForItem(firstClip),
+                @"count": @(ranges.count),
+                @"placementVerified": @YES,
+            };
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
         }
@@ -14211,18 +13881,14 @@ static NSDictionary *SpliceKit_handleBrowserPlaceClip(NSDictionary *params,
     return result ?: @{@"error": @"Failed to place browser clip"};
 }
 
-// Append a clip from the event browser to the timeline
+// Append clips from the event browser to the timeline
 static NSDictionary *SpliceKit_handleBrowserAppendClip(NSDictionary *params) {
-    return SpliceKit_handleBrowserPlaceClip(params,
-                                            @"appendWithSelectedMedia:",
-                                            @"appendToStoryline");
+    return SpliceKit_handleBrowserPlaceClip(params, SpliceKit_MediaPlacementAppend, @"appendToStoryline");
 }
 
-// Insert a clip from the event browser at the current playhead
+// Insert clips from the event browser at the current playhead
 static NSDictionary *SpliceKit_handleBrowserInsertClip(NSDictionary *params) {
-    return SpliceKit_handleBrowserPlaceClip(params,
-                                            @"insertWithSelectedMedia:",
-                                            @"insertAtPlayhead");
+    return SpliceKit_handleBrowserPlaceClip(params, SpliceKit_MediaPlacementInsert, @"insertAtPlayhead");
 }
 
 #pragma mark - Media Import
@@ -14369,9 +14035,7 @@ static NSDictionary *SpliceKit_handleMediaImportFile(NSDictionary *params) {
 }
 
 static NSDictionary *SpliceKit_handleBrowserConnectClip(NSDictionary *params) {
-    return SpliceKit_handleBrowserPlaceClip(params,
-                                            @"anchorWithPasteboard:backtimed:trackType:",
-                                            @"connectAbovePlayhead");
+    return SpliceKit_handleBrowserPlaceClip(params, SpliceKit_MediaPlacementConnect, @"connectAbovePlayhead");
 }
 
 #pragma mark - Menu Execute Handler
@@ -20199,14 +19863,15 @@ NSDictionary *SpliceKit_handleFCPXMLExport(NSDictionary *params) {
                 return;
             }
 
-            // Verify the file was written
-            NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:outputPath error:nil];
-            unsigned long long fileSize = [attrs[NSFileSize] unsignedLongLongValue];
+            // NSFileManager would also read the bookmark key attribute, which blocks while
+            // ScopedBookmarkAgent does not answer.
+            NSNumber *fileSize = nil;
+            [outURL getResourceValue:&fileSize forKey:NSURLFileSizeKey error:nil];
 
             result = @{
                 @"status": @"ok",
                 @"path": outputPath,
-                @"bytes": @(fileSize),
+                @"bytes": fileSize ?: @0,
             };
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
@@ -21943,227 +21608,6 @@ static id SpliceKit_normalizeSourceObjectForInsertion(id sourceObject, SpliceKit
     return sourceObject;
 }
 
-static NSDictionary *SpliceKit_prepareBrowserClipSourceForInsertion(id sourceBrowserClip,
-                                                                    SpliceKit_CMTimeRange clipRange,
-                                                                    BOOL preferAudio,
-                                                                    SpliceKit_BrowserClipLookup *lookup) {
-    NSMutableDictionary *diag = [NSMutableDictionary dictionary];
-    diag[@"ok"] = @NO;
-
-    if (!sourceBrowserClip) {
-        diag[@"error"] = @"Missing source browser clip";
-        return diag;
-    }
-    if (clipRange.duration.timescale <= 0 || clipRange.duration.value <= 0) {
-        diag[@"error"] = @"Missing source media range";
-        return diag;
-    }
-    diag[@"sourceClipClass"] = NSStringFromClass([sourceBrowserClip class]) ?: @"";
-
-    id insertionSource = SpliceKit_normalizeSourceObjectForInsertion(sourceBrowserClip, lookup);
-    if (!insertionSource) {
-        diag[@"error"] = @"Unable to normalize source object for insertion";
-        return diag;
-    }
-    if (insertionSource != sourceBrowserClip) {
-        diag[@"normalizedSourceClass"] = NSStringFromClass([insertionSource class]) ?: @"";
-    }
-
-    id appController = ((id (*)(id, SEL))objc_msgSend)(
-        objc_getClass("PEAppController"), NSSelectorFromString(@"appController"));
-    id organizerContainer = appController &&
-        [appController respondsToSelector:NSSelectorFromString(@"mediaEventOrganizerContainer")]
-            ? ((id (*)(id, SEL))objc_msgSend)(appController, NSSelectorFromString(@"mediaEventOrganizerContainer"))
-            : nil;
-    id organizer = organizerContainer &&
-        [organizerContainer respondsToSelector:NSSelectorFromString(@"activeOrganizerModule")]
-            ? ((id (*)(id, SEL))objc_msgSend)(organizerContainer, NSSelectorFromString(@"activeOrganizerModule"))
-            : nil;
-
-    if (!organizer) {
-        diag[@"error"] = @"No active organizer module";
-        return diag;
-    }
-
-    diag[@"activeOrganizerClass"] = NSStringFromClass([organizer class]) ?: @"";
-
-    if ([organizer respondsToSelector:NSSelectorFromString(@"setSidebarHidden:")]) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(organizer, NSSelectorFromString(@"setSidebarHidden:"), NO);
-    }
-    if ([organizer respondsToSelector:NSSelectorFromString(@"setLibrarySidebarActive:")]) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(organizer, NSSelectorFromString(@"setLibrarySidebarActive:"), YES);
-    }
-    if ([organizer respondsToSelector:NSSelectorFromString(@"_showLibrarySidebar")]) {
-        ((void (*)(id, SEL))objc_msgSend)(organizer, NSSelectorFromString(@"_showLibrarySidebar"));
-    }
-    if ([organizer respondsToSelector:NSSelectorFromString(@"_syncSidebarButtonsToVisibleState")]) {
-        ((void (*)(id, SEL))objc_msgSend)(organizer, NSSelectorFromString(@"_syncSidebarButtonsToVisibleState"));
-    }
-
-    id mediaDetail = [organizer respondsToSelector:NSSelectorFromString(@"mediaDetailContainerModule")]
-        ? ((id (*)(id, SEL))objc_msgSend)(organizer, NSSelectorFromString(@"mediaDetailContainerModule"))
-        : nil;
-    id mediaBrowser = mediaDetail &&
-        [mediaDetail respondsToSelector:NSSelectorFromString(@"getActiveMediaBrowser")]
-            ? ((id (*)(id, SEL))objc_msgSend)(mediaDetail, NSSelectorFromString(@"getActiveMediaBrowser"))
-            : nil;
-    if (!mediaBrowser && [organizer respondsToSelector:NSSelectorFromString(@"filmstripModule")]) {
-        mediaBrowser = ((id (*)(id, SEL))objc_msgSend)(organizer, NSSelectorFromString(@"filmstripModule"));
-    }
-    if (!mediaBrowser && organizerContainer &&
-        [organizerContainer respondsToSelector:NSSelectorFromString(@"getActiveMediaBrowser")]) {
-        mediaBrowser = ((id (*)(id, SEL))objc_msgSend)(organizerContainer, NSSelectorFromString(@"getActiveMediaBrowser"));
-    }
-    if (!mediaBrowser) {
-        diag[@"error"] = @"No active media browser";
-        return diag;
-    }
-    diag[@"mediaBrowserClass"] = NSStringFromClass([mediaBrowser class]) ?: @"";
-
-    if ([mediaBrowser respondsToSelector:NSSelectorFromString(@"_ensureModuleIsVisible")]) {
-        ((void (*)(id, SEL))objc_msgSend)(mediaBrowser, NSSelectorFromString(@"_ensureModuleIsVisible"));
-    }
-
-    Class rangeObjClass = objc_getClass("FigTimeRangeAndObject");
-    SEL rangeAndObjSel = NSSelectorFromString(@"rangeAndObjectWithRange:andObject:");
-    if (!rangeObjClass || ![(id)rangeObjClass respondsToSelector:rangeAndObjSel]) {
-        diag[@"error"] = @"FigTimeRangeAndObject unavailable";
-        return diag;
-    }
-
-    id mediaRange = ((id (*)(id, SEL, SpliceKit_CMTimeRange, id))objc_msgSend)(
-        (id)rangeObjClass, rangeAndObjSel, clipRange, insertionSource);
-    if (!mediaRange) {
-        diag[@"error"] = @"Failed to build source media range";
-        return diag;
-    }
-
-    NSArray *ranges = @[mediaRange];
-    SpliceKit_CMTime zero = {0, clipRange.duration.timescale > 0 ? clipRange.duration.timescale : 6000, 1, 0};
-    SEL revealSel = NSSelectorFromString(@"revealObject:andRange:atPlayhead:");
-    if ([organizer respondsToSelector:revealSel]) {
-        ((BOOL (*)(id, SEL, id, SpliceKit_CMTimeRange, SpliceKit_CMTime))objc_msgSend)(
-            organizer, revealSel, insertionSource, clipRange, zero);
-    }
-    SEL revealRangesSel = NSSelectorFromString(@"revealMediaRanges:");
-    if ([organizer respondsToSelector:revealRangesSel]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(organizer, revealRangesSel, ranges);
-    }
-
-    SEL selectSel = NSSelectorFromString(@"_selectMediaRanges:");
-    if (![mediaBrowser respondsToSelector:selectSel]) {
-        diag[@"error"] = @"Media browser cannot select ranges";
-        return diag;
-    }
-    ((void (*)(id, SEL, id))objc_msgSend)(mediaBrowser, selectSel, ranges);
-
-    id selectionManager = ((id (*)(id, SEL))objc_msgSend)(
-        objc_getClass("PESelectionManager"), NSSelectorFromString(@"defaultSelectionManager"));
-    if (selectionManager) {
-        id context = nil;
-        Class contextClass = objc_getClass("FFContext");
-        if (contextClass) {
-            context = ((id (*)(id, SEL))objc_msgSend)((id)contextClass, @selector(alloc));
-            context = ((id (*)(id, SEL))objc_msgSend)(context, @selector(init));
-        }
-        SEL displaySel = NSSelectorFromString(@"displayMedia:context:effectCount:loadingBlock:unloadingBlock:");
-        id displayTarget = [mediaBrowser respondsToSelector:displaySel] ? mediaBrowser : organizer;
-        if (displayTarget && [displayTarget respondsToSelector:displaySel]) {
-            ((void (*)(id, SEL, id, id, NSInteger, id, id))objc_msgSend)(
-                displayTarget,
-                displaySel,
-                insertionSource,
-                context,
-                0,
-                nil,
-                nil);
-        } else {
-            id viewed = nil;
-            Class viewedClipSetClass = objc_getClass("PEViewedClipSet");
-            if (viewedClipSetClass) {
-                viewed = ((id (*)(id, SEL))objc_msgSend)((id)viewedClipSetClass, @selector(alloc));
-                viewed = ((id (*)(id, SEL, id, id, id, int, id))objc_msgSend)(
-                    viewed,
-                    NSSelectorFromString(@"initWithClips:contexts:effectCounts:layoutStyle:owner:"),
-                    @[insertionSource],
-                    @[context ?: [NSNull null]],
-                    @[@0],
-                    0,
-                    nil);
-            }
-            if (viewed) {
-                if ([viewed respondsToSelector:NSSelectorFromString(@"setTargetPlayer:")]) {
-                    ((void (*)(id, SEL, int))objc_msgSend)(viewed, NSSelectorFromString(@"setTargetPlayer:"), 1);
-                }
-                if ([selectionManager respondsToSelector:NSSelectorFromString(@"setViewedClips:")]) {
-                    ((void (*)(id, SEL, id))objc_msgSend)(selectionManager, NSSelectorFromString(@"setViewedClips:"), viewed);
-                }
-            }
-        }
-        if ([selectionManager respondsToSelector:NSSelectorFromString(@"viewedClips")]) {
-            id viewed = ((id (*)(id, SEL))objc_msgSend)(selectionManager, NSSelectorFromString(@"viewedClips"));
-            if ([viewed respondsToSelector:NSSelectorFromString(@"setPreferAudio:")]) {
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(viewed, NSSelectorFromString(@"setPreferAudio:"), preferAudio);
-            }
-        }
-    }
-
-    __block NSUInteger selectedRangeCount = 0;
-    __block NSUInteger viewedClipCount = 0;
-    SEL rangesSel = [organizer respondsToSelector:@selector(selectedRangesOfMediaForTimelineEditing)]
-        ? @selector(selectedRangesOfMediaForTimelineEditing) : @selector(selectedRangesOfMedia);
-    SEL viewedSel = @selector(viewedClips);
-    SEL clipsSel = @selector(clips);
-    CMTimeRange expected = {
-        {clipRange.start.value, clipRange.start.timescale, clipRange.start.flags, clipRange.start.epoch},
-        {clipRange.duration.value, clipRange.duration.timescale, clipRange.duration.flags, clipRange.duration.epoch},
-    };
-    SpliceKit_spinUntil(0.15, ^BOOL{
-        id ranges = [organizer respondsToSelector:rangesSel]
-            ? ((id (*)(id, SEL))objc_msgSend)(organizer, rangesSel) : nil;
-        selectedRangeCount = [ranges respondsToSelector:@selector(count)] ? [ranges count] : 0;
-        id viewed = [selectionManager respondsToSelector:viewedSel]
-            ? ((id (*)(id, SEL))objc_msgSend)(selectionManager, viewedSel) : nil;
-        id clips = [viewed respondsToSelector:clipsSel]
-            ? ((id (*)(id, SEL))objc_msgSend)(viewed, clipsSel) : nil;
-        viewedClipCount = [clips respondsToSelector:@selector(count)] ? [clips count] : 0;
-
-        // A nonempty view may still show the previous source. Require the
-        // requested source and its actual range before cutting the wait short.
-        if (![clips respondsToSelector:@selector(containsObject:)] ||
-            ![clips containsObject:insertionSource] ||
-            ![ranges conformsToProtocol:@protocol(NSFastEnumeration)]) return NO;
-        for (id range in ranges) {
-            if (range == mediaRange) return YES;
-            if ([range respondsToSelector:@selector(object)] && [range respondsToSelector:@selector(range)] &&
-                ((id (*)(id, SEL))objc_msgSend)(range, @selector(object)) == insertionSource) {
-                CMTimeRange actual = ((CMTimeRange (*)(id, SEL))STRET_MSG)(range, @selector(range));
-                if (CMTimeRangeEqual(actual, expected)) return YES;
-            }
-        }
-        return NO;
-    });
-
-    diag[@"selectedRangeCount"] = @(selectedRangeCount);
-    diag[@"viewedClipCount"] = @(viewedClipCount);
-    diag[@"ok"] = @((selectedRangeCount > 0) && (viewedClipCount > 0));
-    if (selectedRangeCount == 0 || viewedClipCount == 0) {
-        diag[@"error"] = [NSString stringWithFormat:
-            @"Source prep incomplete (selectedRangeCount=%lu viewedClipCount=%lu)",
-            (unsigned long)selectedRangeCount,
-            (unsigned long)viewedClipCount];
-    }
-    return diag;
-}
-
-static BOOL SpliceKit_sendGlobalAction(NSString *selectorName) {
-    if (selectorName.length == 0) return NO;
-    id app = ((id (*)(id, SEL))objc_msgSend)(
-        objc_getClass("NSApplication"), @selector(sharedApplication));
-    return ((BOOL (*)(id, SEL, SEL, id, id))objc_msgSend)(
-        app, @selector(sendAction:to:from:), NSSelectorFromString(selectorName), nil, nil);
-}
-
 static id SpliceKit_findSequenceNamedInActiveLibraries(NSString *projectName) {
     if (projectName.length == 0) return nil;
 
@@ -22333,151 +21777,6 @@ static NSDictionary *SpliceKit_createNativeProjectSequence(NSString *projectName
     if (!loaded) {
         diag[@"error"] = @"Created project but failed to load it into the active editor";
     }
-    return diag;
-}
-
-static NSDictionary *SpliceKit_performPreparedMediaEdit(id timeline,
-                                                        NSInteger editKind,
-                                                        BOOL backTimed,
-                                                        NSString *trackType,
-                                                        BOOL useExplicitTime,
-                                                        SpliceKit_CMTime explicitTime) {
-    NSMutableDictionary *diag = [NSMutableDictionary dictionary];
-    diag[@"ok"] = @NO;
-    diag[@"editKind"] = @(editKind);
-    diag[@"trackType"] = trackType ?: @"all";
-    diag[@"useExplicitTime"] = @(useExplicitTime);
-
-    if (!timeline) {
-        diag[@"error"] = @"Missing active timeline";
-        return diag;
-    }
-
-    Class editActionClass = objc_getClass("FFEditAction");
-    SEL createEditSel = NSSelectorFromString(@"editActionOfKind:backTimed:trackType:");
-    if (!editActionClass || ![(id)editActionClass respondsToSelector:createEditSel]) {
-        diag[@"error"] = @"FFEditAction editActionOfKind:backTimed:trackType: unavailable";
-        return diag;
-    }
-
-    id editAction = ((id (*)(id, SEL, NSInteger, BOOL, id))objc_msgSend)(
-        (id)editActionClass,
-        createEditSel,
-        editKind,
-        backTimed,
-        trackType ?: @"all");
-    if (!editAction) {
-        diag[@"error"] = @"Failed to build edit action";
-        return diag;
-    }
-
-    NSString *pasteboardName = [NSString stringWithFormat:@"com.apple.nle.splicekit.%@",
-                                [[NSUUID UUID] UUIDString]];
-    diag[@"pasteboardName"] = pasteboardName;
-
-    id appController = ((id (*)(id, SEL))objc_msgSend)(
-        objc_getClass("PEAppController"), NSSelectorFromString(@"appController"));
-    id source = appController &&
-        [appController respondsToSelector:NSSelectorFromString(@"activeSourceForEditAction:")]
-            ? ((id (*)(id, SEL, id))objc_msgSend)(appController, NSSelectorFromString(@"activeSourceForEditAction:"), editAction)
-            : nil;
-
-    if (!source && appController) {
-        id organizerContainer = [appController respondsToSelector:NSSelectorFromString(@"mediaEventOrganizerContainer")]
-            ? ((id (*)(id, SEL))objc_msgSend)(appController, NSSelectorFromString(@"mediaEventOrganizerContainer"))
-            : nil;
-        id organizer = organizerContainer &&
-            [organizerContainer respondsToSelector:NSSelectorFromString(@"activeOrganizerModule")]
-                ? ((id (*)(id, SEL))objc_msgSend)(organizerContainer, NSSelectorFromString(@"activeOrganizerModule"))
-                : nil;
-        id mediaDetail = organizer &&
-            [organizer respondsToSelector:NSSelectorFromString(@"mediaDetailContainerModule")]
-                ? ((id (*)(id, SEL))objc_msgSend)(organizer, NSSelectorFromString(@"mediaDetailContainerModule"))
-                : nil;
-        source = mediaDetail &&
-            [mediaDetail respondsToSelector:NSSelectorFromString(@"getActiveMediaBrowser")]
-                ? ((id (*)(id, SEL))objc_msgSend)(mediaDetail, NSSelectorFromString(@"getActiveMediaBrowser"))
-                : nil;
-        if (!source && organizer && [organizer respondsToSelector:NSSelectorFromString(@"filmstripModule")]) {
-            source = ((id (*)(id, SEL))objc_msgSend)(organizer, NSSelectorFromString(@"filmstripModule"));
-        }
-    }
-
-    if (!source) {
-        diag[@"error"] = @"No active source for the prepared browser selection";
-        return diag;
-    }
-    diag[@"sourceClass"] = NSStringFromClass([source class]) ?: @"";
-
-    BOOL canSource = YES;
-    SEL canSourceSel = NSSelectorFromString(@"canSourceDataForEditAction:");
-    if ([source respondsToSelector:canSourceSel]) {
-        canSource = ((BOOL (*)(id, SEL, id))objc_msgSend)(source, canSourceSel, editAction);
-    }
-    diag[@"canSource"] = @(canSource);
-    if (!canSource) {
-        diag[@"error"] = @"Prepared browser selection cannot source data for this edit action";
-        return diag;
-    }
-
-    SEL writeSel = NSSelectorFromString(@"writeDataForEditAction:toPasteboardWithName:");
-    if (![source respondsToSelector:writeSel]) {
-        diag[@"error"] = @"Source module cannot write edit data to the pasteboard";
-        return diag;
-    }
-    BOOL wrote = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(source, writeSel, editAction, pasteboardName);
-    diag[@"writeOK"] = @(wrote);
-    if (!wrote) {
-        diag[@"error"] = @"Source module failed to write the prepared selection to the pasteboard";
-        return diag;
-    }
-
-    if (useExplicitTime) {
-        SEL containerSel = NSSelectorFromString(@"_containerForEditOperation");
-        id container = [timeline respondsToSelector:containerSel]
-            ? ((id (*)(id, SEL))objc_msgSend)(timeline, containerSel)
-            : nil;
-        if (!container && [timeline respondsToSelector:NSSelectorFromString(@"rootItem")]) {
-            container = ((id (*)(id, SEL))objc_msgSend)(timeline, NSSelectorFromString(@"rootItem"));
-        }
-        if (!container) {
-            diag[@"error"] = @"Timeline has no container for explicit-time insertion";
-            return diag;
-        }
-        diag[@"containerClass"] = NSStringFromClass([container class]) ?: @"";
-
-        SEL addSel = NSSelectorFromString(@"_addItemsWithPasteboard:atTime:pasteMode:backtimed:useSelectedRange:trackType:container:changesUnderActionHandler:");
-        if (![timeline respondsToSelector:addSel]) {
-            diag[@"error"] = @"Timeline does not support explicit-time pasteboard insertion";
-            return diag;
-        }
-        ((void (*)(id, SEL, id, SpliceKit_CMTime, int, BOOL, BOOL, id, id, id))objc_msgSend)(
-            timeline,
-            addSel,
-            pasteboardName,
-            explicitTime,
-            (int)editKind,
-            backTimed,
-            YES,
-            trackType ?: @"all",
-            container,
-            nil);
-    } else {
-        SEL performSel = NSSelectorFromString(@"performEditAction:fromPasteboardWithName:fromAnimation:");
-        if (![timeline respondsToSelector:performSel]) {
-            diag[@"error"] = @"Timeline cannot consume pasteboard edits";
-            return diag;
-        }
-        ((void (*)(id, SEL, id, id, BOOL))objc_msgSend)(
-            timeline,
-            performSel,
-            editAction,
-            pasteboardName,
-            NO);
-    }
-
-    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.15]];
-    diag[@"ok"] = @YES;
     return diag;
 }
 
@@ -23196,23 +22495,17 @@ static NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *pa
                 });
             }
 
-            NSUInteger omittedSegments = 0;
             NSUInteger appliedSegments = 0;
             NSUInteger failedSegments = 0;
             long long builtDurationFrames = 0;
             NSMutableDictionary *nativeErrors = [NSMutableDictionary dictionary];
 
             if (loadedSequence && buildTimeline) {
+                NSMutableArray *segmentRanges = [NSMutableArray arrayWithCapacity:plan.count];
+                NSMutableArray<NSMutableDictionary *> *segmentEntries = [NSMutableArray arrayWithCapacity:plan.count];
                 for (NSMutableDictionary *entry in plan) {
-                    if ([entry[@"status"] isEqualToString:@"gap"]) {
-                        entry[@"status"] = @"omitted";
-                        entry[@"reason"] = entry[@"reason"] ?: @"No eligible browser clip was available for this beat span";
-                        omittedSegments++;
-                        continue;
-                    }
-
-                    NSString *clipHandle = [entry[@"clipHandle"] isKindOfClass:[NSString class]] ? entry[@"clipHandle"] : @"";
-                    id sourceClip = clipHandle.length > 0 ? SpliceKit_resolveHandle(clipHandle) : nil;
+                    id sourceClip = SpliceKit_normalizeSourceObjectForInsertion(
+                        SpliceKit_resolveHandle(entry[@"clipHandle"]), &browserLookup);
                     if (!sourceClip) {
                         entry[@"status"] = @"failed";
                         entry[@"reason"] = @"Source clip handle could not be resolved";
@@ -23232,36 +22525,27 @@ static NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *pa
                     segmentRange.start = SpliceKit_addSecondsToCMTime(sourceClipRange.start, inSeconds);
                     segmentRange.duration = SpliceKit_makeCMTimeWithTimescale(durationSeconds, segmentTimescale);
 
-                    NSDictionary *sourcePrep = SpliceKit_prepareBrowserClipSourceForInsertion(
-                        sourceClip, segmentRange, NO, &browserLookup) ?: @{};
-                    if (![sourcePrep[@"ok"] boolValue]) {
+                    id mediaRange = SpliceKit_mediaRangeObject(sourceClip, segmentRange);
+                    if (!mediaRange) {
                         entry[@"status"] = @"failed";
-                        entry[@"reason"] = [sourcePrep[@"error"] isKindOfClass:[NSString class]]
-                            ? sourcePrep[@"error"] : @"Failed to prepare the browser clip segment";
+                        entry[@"reason"] = @"Failed to build the source media range";
                         failedSegments++;
                         continue;
                     }
-
-                    NSDictionary *editDiag = SpliceKit_performPreparedMediaEdit(
-                        buildTimeline,
-                        2,
-                        NO,
-                        @"all",
-                        NO,
-                        SpliceKit_makeCMTimeWithTimescale(0.0, frameDuration.timescale));
-                    if (![editDiag[@"ok"] boolValue]) {
-                        entry[@"status"] = @"failed";
-                        entry[@"reason"] = [editDiag[@"error"] isKindOfClass:[NSString class]]
-                            ? editDiag[@"error"] : @"Native append edit failed";
-                        failedSegments++;
-                        continue;
-                    }
-
-                    entry[@"status"] = @"applied";
-                    entry[@"nativeAction"] = @"appendWithSelectedMedia:";
+                    [segmentRanges addObject:mediaRange];
+                    [segmentEntries addObject:entry];
                     builtDurationFrames += [entry[@"durationFrames"] longLongValue];
-                    appliedSegments++;
                 }
+
+                NSString *appendError = segmentRanges.count == 0 ? @"No source clip could be resolved"
+                    : SpliceKit_placeMediaRanges(buildTimeline, segmentRanges, SpliceKit_MediaPlacementAppend, @"all");
+                if (appendError) {
+                    result = @{@"error": [NSString stringWithFormat:@"Could not add the segments to \"%@\": %@",
+                                          destinationProjectName, appendError]};
+                    return;
+                }
+                for (NSMutableDictionary *entry in segmentEntries) entry[@"status"] = @"applied";
+                appliedSegments = segmentEntries.count;
             } else {
                 nativeErrors[@"project"] = [nativeProject[@"error"] isKindOfClass:[NSString class]]
                     ? nativeProject[@"error"] : @"Failed to create or load the native target project";
@@ -23269,8 +22553,6 @@ static NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *pa
 
             BOOL songAudioInserted = NO;
             NSString *songAudioError = @"";
-            NSDictionary *songAudioPrep = @{};
-            NSDictionary *songAudioEdit = @{};
             if (loadedSequence && buildTimeline && includeAudio && sourceInsertObject && builtDurationFrames > 0) {
                 double targetSongSeconds = MIN(sourceDuration, builtDurationFrames * frameSeconds);
                 int32_t songTimescale = sourceClipRange.duration.timescale > 0
@@ -23279,34 +22561,20 @@ static NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *pa
                 SpliceKit_CMTimeRange songInsertRange = sourceClipRange;
                 songInsertRange.duration = SpliceKit_makeCMTimeWithTimescale(targetSongSeconds, songTimescale);
 
-                songAudioPrep = SpliceKit_prepareBrowserClipSourceForInsertion(
-                    sourceInsertObject, songInsertRange, YES, &browserLookup) ?: @{};
-                if (![songAudioPrep[@"ok"] boolValue]) {
-                    songAudioError = [songAudioPrep[@"error"] isKindOfClass:[NSString class]]
-                        ? songAudioPrep[@"error"] : @"Could not prepare the source song for insertion";
+                // Appending leaves the playhead at the end; the song connects at the start.
+                id songRange = SpliceKit_mediaRangeObject(
+                    SpliceKit_normalizeSourceObjectForInsertion(sourceInsertObject, &browserLookup), songInsertRange);
+                CMTime zero = CMTimeMake(0, frameDuration.timescale);
+                if (!songRange) {
+                    songAudioError = @"Could not prepare the source song for insertion";
+                } else if (!SpliceKit_setEditPlayhead(buildTimeline, zero) ||
+                           !SpliceKit_waitForEditPlayhead(buildTimeline, zero, 0.75)) {
+                    songAudioError = @"Could not move the playhead to the start for the song";
                 } else {
-                    SpliceKit_CMTime zero = SpliceKit_makeCMTimeWithTimescale(0.0, frameDuration.timescale);
-                    songAudioEdit = SpliceKit_performPreparedMediaEdit(
-                        buildTimeline,
-                        3,
-                        NO,
-                        @"audio",
-                        YES,
-                        zero) ?: @{};
-                    songAudioInserted = [songAudioEdit[@"ok"] boolValue];
-                    if (!songAudioInserted) {
-                        songAudioError = [songAudioEdit[@"error"] isKindOfClass:[NSString class]]
-                            ? songAudioEdit[@"error"] : @"Native song connect edit failed";
-                    } else {
-                        SEL setPlayheadSel = NSSelectorFromString(@"setPlayheadTime:");
-                        if ([buildTimeline respondsToSelector:setPlayheadSel]) {
-                            ((void (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(buildTimeline, setPlayheadSel, zero);
-                        }
-                        SEL commitSel = NSSelectorFromString(@"setCommittedPlayheadTime:");
-                        if ([buildTimeline respondsToSelector:commitSel]) {
-                            ((void (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(buildTimeline, commitSel, zero);
-                        }
-                    }
+                    songAudioError = SpliceKit_placeMediaRanges(
+                        buildTimeline, @[songRange], SpliceKit_MediaPlacementConnect, @"audio") ?: @"";
+                    songAudioInserted = songAudioError.length == 0;
+                    SpliceKit_setEditPlayhead(buildTimeline, zero);
                 }
             } else if (includeAudio && !sourceInsertObject) {
                 songAudioError = @"Couldn't resolve the selected beat source song for native insertion";
@@ -23334,7 +22602,7 @@ static NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *pa
                 @"assignedClipCount": @(assignedClipCount),
                 @"appliedClipCount": @(appliedSegments),
                 @"failedSegmentCount": @(failedSegments),
-                @"omittedSegmentCount": @(omittedSegments),
+                @"omittedSegmentCount": @0,
                 @"gapCount": @0,
                 @"clipPoolCount": @(clipPool.count),
                 @"buildMethod": buildMode,
@@ -23344,8 +22612,6 @@ static NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *pa
                 @"nativeErrors": nativeErrors,
                 @"songAudioInserted": @(songAudioInserted),
                 @"songAudioError": songAudioError ?: @"",
-                @"songAudioPrep": songAudioPrep ?: @{},
-                @"songAudioEdit": songAudioEdit ?: @{},
                 @"projectHandle": importedSequence ? SpliceKit_storeHandle(importedSequence) : @"",
                 @"plan": plan,
             };
