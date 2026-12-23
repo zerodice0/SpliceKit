@@ -95,6 +95,11 @@ while let sampleBuffer = output.copyNextSampleBuffer() {
     }
     withExtendedLifetime(blockBuffer) {}
 }
+guard reader.status == .completed else {
+    let message = "Could not read audio samples: \(reader.error?.localizedDescription ?? "unknown")"
+    fputs("Error: \(message)\n", stderr)
+    fail(message)
+}
 guard !samples.isEmpty else { fail("Could not read audio samples") }
 
 let sampleCount = samples.count

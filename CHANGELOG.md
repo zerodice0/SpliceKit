@@ -41,10 +41,32 @@ same page or via `appcast.xml`.
 - MKV and WebM files open faster, and beat and song structure analysis of long
   audio is faster.
 - SpliceKit and its bundled codec plugins are now built with compiler optimizations.
+- **Repeated analysis of the same media is now immediate.** Beat, song structure,
+  silence, and scene results and transcripts are saved in
+  `~/Library/Caches/SpliceKit`, and transcripts are shared by the transcript and
+  caption panels. A changed file, setting, or tool is analyzed again.
+- **`batch_apply_effect` and `batch_color_correct` now make one edit with one undo
+  step.** Gaps and transitions are skipped and no longer count toward
+  `clip_count`. `balanceColor` and `matchColor` still work one clip at a time.
+- **Remove Silences in the command palette is a single edit with one undo step,**
+  and no longer stops after 500 items.
+- Command palette commands run as soon as you press Return.
+- Beat-based trimming and assembly, and transcript updates after moving words, are
+  much faster on long projects.
 
 ### Fixed
 - **Appending a clip to an empty project works again.** The placement check
   rejected a timeline whose playhead had not been committed yet.
+- **Applying an effect by name no longer picks a different effect.** `Gaussian Blur`
+  added `360° Gaussian Blur`, and `Prism` added a generator. Titles and generators
+  are no longer applied as clip effects, and an ambiguous name returns the matching
+  names instead of using the first one.
+- **Importing FCPXML with opacity or volume settings no longer edits the project
+  that was already open,** and no longer freezes Final Cut Pro for about 0.2
+  seconds per clip. `restoredAttributes` was removed from the result because the
+  import already keeps these settings.
+- Beat, structure, and silence analysis reports an error when a file cannot be read
+  to the end, instead of returning partial results.
 - **Final Cut Pro no longer keeps every MP4 on a connected camera card open.**
   This could use several gigabytes shortly after launch, even without opening
   the Media Import window.

@@ -1,7 +1,9 @@
 #import "SpliceKitSceneDetection.h"
+#import "SpliceKitAnalysisCache.h"
 #import <Accelerate/Accelerate.h>
 #import <AVFoundation/AVFoundation.h>
 #import <VideoToolbox/VideoToolbox.h>
+#import <string.h>
 
 // AVAssetReader's synchronous Objective-C API is needed on macOS 14.
 #pragma clang diagnostic push
@@ -20,7 +22,7 @@ typedef struct {
     CMTimeRange timeRange;
 } SceneRange;
 
-enum { SceneMaximumReaders = 4 };
+enum { SceneAlgorithmVersion = 1, SceneMaximumReaders = 4 };
 
 typedef struct {
     NSMutableArray<NSDictionary *> *__strong cuts;
@@ -66,7 +68,7 @@ static void SceneAppendCut(NSMutableArray<NSDictionary *> *cuts, const SceneHist
 static NSMutableArray<NSDictionary *> *SceneReadRange(
     AVAssetReader *reader, AVAssetTrack *track, SceneRange range, NSUInteger stride,
     double threshold, int *sampledFrames, NSString **errorMessage,
-    SceneHistogram *first, SceneHistogram *last) {
+    SceneHistogram *first, SceneHistogram *last, BOOL *complete) {
     if (range.timestamps) reader.timeRange = range.timeRange;
     AVAssetReaderTrackOutput *output = [[AVAssetReaderTrackOutput alloc] initWithTrack:track
         outputSettings:@{(NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)}];
@@ -100,12 +102,12 @@ static NSMutableArray<NSDictionary *> *SceneReadRange(
                     else if (first) *first = *current;
                     previous = current;
                     current = current == &histograms[0] ? &histograms[1] : &histograms[0];
-                } else if (range.timestamps) {
+                } else {
                     matches = NO;
                 }
             }
             CFRelease(sample);
-            if (!matches) break;
+            if (range.timestamps && !matches) break;
             index++;
         }
     }
@@ -114,6 +116,7 @@ static NSMutableArray<NSDictionary *> *SceneReadRange(
     if (range.timestamps && (!matches || !completed || index != range.end || !previous)) return nil;
     if (last && previous) *last = *previous;
     *sampledFrames = samples;
+    if (complete) *complete = matches && completed;
     return cuts;
 }
 
@@ -236,9 +239,9 @@ static AVAssetReader *SceneOpenReader(AVAsset *asset, NSString **errorMessage) {
     return reader;
 }
 
-NSArray<NSDictionary *> *SpliceKit_analyzeSceneChanges(
+static NSArray<NSDictionary *> *SceneAnalyze(
     NSURL *mediaURL, double threshold, double sampleInterval,
-    double *duration, int *sampledFrames, NSString **errorMessage) {
+    double *duration, int *sampledFrames, NSString **errorMessage, BOOL *complete) {
     AVAsset *asset = [AVAsset assetWithURL:mediaURL];
     AVAssetReader *reader = SceneOpenReader(asset, errorMessage);
     if (!reader) return nil;
@@ -300,7 +303,7 @@ NSArray<NSDictionary *> *SpliceKit_analyzeSceneChanges(
                         if (rangeReader) {
                             chunk->cuts = SceneReadRange(rangeReader, track, range, stride, threshold,
                                                         &chunk->samples, NULL, start ? &chunk->first : NULL,
-                                                        end < count ? &chunk->last : NULL);
+                                                        end < count ? &chunk->last : NULL, NULL);
                         }
                     }
                 }
@@ -318,6 +321,7 @@ NSArray<NSDictionary *> *SpliceKit_analyzeSceneChanges(
                     [cuts addObjectsFromArray:chunks[i].cuts];
                 }
                 *sampledFrames = samples;
+                *complete = YES;
                 return cuts;
             }
             // Preserve the sequential reader's behavior for unexpected timing or decode errors.
@@ -327,7 +331,46 @@ NSArray<NSDictionary *> *SpliceKit_analyzeSceneChanges(
             }
         }
     }
-    return SceneReadRange(reader, track, (SceneRange){0}, stride, threshold, sampledFrames, errorMessage, NULL, NULL);
+    return SceneReadRange(reader, track, (SceneRange){0}, stride, threshold, sampledFrames,
+                          errorMessage, NULL, NULL, complete);
+}
+
+NSArray<NSDictionary *> *SpliceKit_analyzeSceneChanges(
+    NSURL *mediaURL, double threshold, double sampleInterval,
+    double *duration, int *sampledFrames, NSString **errorMessage) {
+    NSString *path = mediaURL.isFileURL ? mediaURL.path : nil;
+    NSDictionary *parameters = nil;
+    NSString *key = nil;
+    if (path) {
+        // Keep the exact inputs even if the JSON number formatter rounds nearby doubles alike.
+        uint64_t thresholdBits, intervalBits;
+        memcpy(&thresholdBits, &threshold, sizeof(thresholdBits));
+        memcpy(&intervalBits, &sampleInterval, sizeof(intervalBits));
+        parameters = @{@"version": @(SceneAlgorithmVersion),
+                       @"threshold": @(thresholdBits), @"sampleInterval": @(intervalBits)};
+        key = SpliceKitAnalysisCache_key(@"scene", path, parameters, nil);
+    }
+
+    NSDictionary *cached = SpliceKitAnalysisCache_get(key);
+    if ([cached isKindOfClass:NSDictionary.class] &&
+        [cached[@"cuts"] isKindOfClass:NSArray.class] &&
+        [cached[@"duration"] isKindOfClass:NSNumber.class] &&
+        [cached[@"sampledFrames"] isKindOfClass:NSNumber.class]) {
+        *duration = [cached[@"duration"] doubleValue];
+        *sampledFrames = [cached[@"sampledFrames"] intValue];
+        return cached[@"cuts"];
+    }
+
+    BOOL complete = NO;
+    NSString *readError = nil;
+    NSArray<NSDictionary *> *cuts =
+        SceneAnalyze(mediaURL, threshold, sampleInterval, duration, sampledFrames, &readError, &complete);
+    if (readError && errorMessage) *errorMessage = readError;
+    if (key && cuts && complete && !readError &&
+        [key isEqualToString:SpliceKitAnalysisCache_key(@"scene", path, parameters, nil)]) {
+        SpliceKitAnalysisCache_put(key, @{@"cuts": cuts, @"duration": @(*duration), @"sampledFrames": @(*sampledFrames)});
+    }
+    return cuts;
 }
 
 #pragma clang diagnostic pop

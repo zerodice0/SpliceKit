@@ -14,6 +14,8 @@
 
 #import "SpliceKitCommandPalette.h"
 #import "SpliceKit.h"
+#import "SpliceKitAnalysisCache.h"
+#import "SpliceKitTranscriptPanel.h"
 #import "SpliceKitURLImport.h"
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
@@ -28,11 +30,26 @@
 #import <netinet/in.h>
 #import <arpa/inet.h>
 
+#if defined(__x86_64__)
+#define STRET_MSG objc_msgSend_stret
+#else
+#define STRET_MSG objc_msgSend
+#endif
+
 // These are defined in SpliceKitServer.m — we call them directly to avoid
 // going through the TCP socket when executing commands from within the process.
 extern NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params);
 extern NSDictionary *SpliceKit_handlePlayback(NSDictionary *params);
 extern NSDictionary *SpliceKit_handleRequest(NSDictionary *request);
+
+static NSString *FCPPaletteEffectName(NSString *name) {
+    if ([name isKindOfClass:[NSString class]] &&
+        ([name caseInsensitiveCompare:@"Keyer"] == NSOrderedSame ||
+         [name caseInsensitiveCompare:@"Chroma Keyer"] == NSOrderedSame)) {
+        return @"Green Screen Keyer";
+    }
+    return name;
+}
 
 #pragma mark - Fuzzy Search
 
@@ -373,7 +390,7 @@ static void FCPSelectSingleTableRow(NSTableView *tableView, NSInteger row) {
 }
 
 - (BOOL)canBecomeMainWindow {
-    return YES;
+    return NO;
 }
 
 @end
@@ -2062,6 +2079,14 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
     }
 }
 
+// Palette feedback must keep running when a command enters a nested modal loop.
+static void FCPPaletteAfter(NSTimeInterval delay, dispatch_block_t block) {
+    NSTimer *timer = [NSTimer timerWithTimeInterval:delay repeats:NO block:^(NSTimer *unused) {
+        block();
+    }];
+    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+}
+
 - (void)populateBubbleStack:(NSStackView *)stack
                withCommands:(NSArray<SpliceKitCommand *> *)commands
                    animated:(BOOL)animated
@@ -2077,7 +2102,7 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
             bubble.hidden = NO;
             bubble.wantsLayer = YES;
             bubble.layer.transform = CATransform3DMakeTranslation(0.0, 10.0, 0.0);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * idx * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            FCPPaletteAfter(0.03 * idx, ^{
                 [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
                     context.duration = 0.22;
                     context.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
@@ -2107,7 +2132,7 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
         return;
     }
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    FCPPaletteAfter(delay, ^{
         if (visible) {
             view.hidden = NO;
             view.alphaValue = 0.0;
@@ -2332,13 +2357,18 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
         self.scrollView.animator.alphaValue = 0.70;
     } completionHandler:nil];
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.22 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    [self relinquishPaletteFocus];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self executeCommand:cmd.action type:cmd.type];
+    });
+
+    FCPPaletteAfter(0.22, ^{
         if (generation != self.presentationGeneration) return;
         NSArray<SpliceKitCommand *> *continuer = [self continuerCommandsForCommand:cmd limit:3];
         [self.heroResultPlatterView configureWithTitle:(cmd.name ?: @"Ready")
                                               subtitle:(cmd.detail ?: @"Command prepared.")
                                                  badge:(cmd.categoryName ?: @"Command")
-                                              footnote:@"Executing now"
+                                              footnote:@"Command sent"
                                             symbolName:FCPCommandSymbolName(cmd)
                                                 accent:FCPCommandAccentColor(cmd)];
         [self populateBubbleStack:self.heroContinuerStackView withCommands:continuer animated:YES emphasis:YES];
@@ -2347,11 +2377,9 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
         [self animatePresentationView:self.heroContinuerStackView visible:YES animated:YES delay:0.06 yOffset:8.0 scale:0.98];
     });
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.64 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    FCPPaletteAfter(0.64, ^{
         if (generation != self.presentationGeneration) return;
-        self.commandCommitAnimating = NO;
         [self hidePalette];
-        [self executeCommand:cmd.action type:cmd.type];
     });
 }
 
@@ -2371,6 +2399,7 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
 }
 
 - (void)animatePaletteShow {
+    self.panel.ignoresMouseEvents = NO;
     self.panel.alphaValue = 0.0;
     self.backgroundView.layer.transform = CATransform3DMakeScale(0.985, 0.985, 1.0);
     [self.panel makeKeyAndOrderFront:nil];
@@ -2386,12 +2415,13 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
 }
 
 - (void)animatePaletteHideWithCompletion:(dispatch_block_t)completion {
+    const NSTimeInterval duration = 0.12;
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
-        context.duration = 0.12;
+        context.duration = duration;
         self.panel.animator.alphaValue = 0.0;
-    } completionHandler:^{
-        if (completion) completion();
-    }];
+    } completionHandler:nil];
+    // Order out after the fade without depending on animation callback delivery in modal mode.
+    FCPPaletteAfter(duration, completion);
 }
 
 #pragma mark - Show / Hide
@@ -2448,7 +2478,7 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
         __weak typeof(self) weakSelf = self;
         self.localEventMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
             handler:^NSEvent *(NSEvent *event) {
-                if (!weakSelf.panel.isVisible) return event;
+                if (!weakSelf.panel.isKeyWindow) return event;
 
                 // Escape -> cancel Gemma if running, go back to main if in browse mode, else close
                 if (event.keyCode == 53) {
@@ -2506,13 +2536,25 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
     }
 }
 
+- (void)relinquishPaletteFocus {
+    self.panel.ignoresMouseEvents = YES;
+    if (!self.panel.isKeyWindow) return;
+
+    // Transfer key status before nil-target actions look up the responder chain.
+    [NSApp.mainWindow makeKeyWindow];
+    if (self.panel.isKeyWindow) [self.panel orderOut:nil];
+}
+
 - (void)hidePalette {
     [[NSUserDefaults standardUserDefaults] setObject:[self.panel stringWithSavedFrame]
                                               forKey:@"SpliceKitCommandPaletteFrame"];
     self.presentationGeneration += 1;
+    NSUInteger generation = self.presentationGeneration;
     self.commandCommitAnimating = NO;
+    [self relinquishPaletteFocus];
     [self stopDictation];
     [self animatePaletteHideWithCompletion:^{
+        if (generation != self.presentationGeneration) return;
         [self.panel orderOut:nil];
         if (self.localEventMonitor) {
             [NSEvent removeMonitor:self.localEventMonitor];
@@ -2530,7 +2572,7 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
 }
 
 - (BOOL)isVisible {
-    return self.panel.isVisible;
+    return self.panel.isVisible && !self.panel.ignoresMouseEvents;
 }
 
 #pragma mark - NSWindowDelegate
@@ -3797,17 +3839,53 @@ static NSString *FCPStripStopWords(NSString *query) {
                 return;
             }
 
-            __block NSArray *items = nil;
-            __block double fps = 24.0;
+            NSMutableArray<NSDictionary *> *clips = [NSMutableArray array];
+            __block id timeline = nil, root = nil;
+            __block NSUInteger itemCount = 0;
             SpliceKit_executeOnMainThread(^{
-                extern NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params);
-                NSDictionary *s = SpliceKit_handleTimelineGetDetailedState(@{@"limit": @500});
-                if (s[@"error"]) return;
-                items = s[@"items"];
-                if (s[@"frameRate"]) fps = [s[@"frameRate"] doubleValue];
+                timeline = SpliceKit_getActiveTimelineModule();
+                if (!timeline) return;
+                id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
+                root = ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject));
+                SEL editableSel = @selector(effectiveRangeOfObjectClippedByTransitions:);
+                if (![root respondsToSelector:editableSel] || ![root respondsToSelector:@selector(containedItems)]) return;
+                NSArray *items = ((id (*)(id, SEL))objc_msgSend)(root, @selector(containedItems));
+                itemCount = items.count;
+                for (id item in items) {
+                    @try {
+                        if (((BOOL (*)(id, SEL))objc_msgSend)(item, @selector(isTransition))) continue;
+                        if ([item respondsToSelector:@selector(anchoredLane)] &&
+                            ((long long (*)(id, SEL))objc_msgSend)(item, @selector(anchoredLane)) != 0) continue;
+
+                        id mediaObj = item;
+                        if ([NSStringFromClass([item class]) containsString:@"Collection"]) {
+                            NSArray *children = [item valueForKey:@"containedItems"];
+                            if ([children isKindOfClass:[NSArray class]] && children.count) mediaObj = children.firstObject;
+                        }
+                        NSURL *url = [[[mediaObj valueForKey:@"media"] valueForKey:@"originalMediaRep"] valueForKey:@"fileURL"];
+                        NSString *path = url.path;
+                        if (!path.length) continue;
+
+                        CMTimeRange range = ((CMTimeRange (*)(id, SEL, id))STRET_MSG)(root, editableSel, item);
+                        CMTimeRange fullRange = ((CMTimeRange (*)(id, SEL, id))STRET_MSG)(
+                            root, @selector(effectiveRangeOfObject:), item);
+                        CMTime trim = [item respondsToSelector:@selector(trimmedOffset)]
+                            ? ((CMTime (*)(id, SEL))STRET_MSG)(item, @selector(trimmedOffset)) : kCMTimeZero;
+
+                        // Analyze the part of the clip the native range edit can remove,
+                        // excluding the overlap accounted for by an adjacent transition.
+                        double sourceStart = CMTimeGetSeconds(CMTimeAdd(trim, CMTimeSubtract(range.start, fullRange.start)));
+                        double start = CMTimeGetSeconds(range.start);
+                        double end = CMTimeGetSeconds(CMTimeRangeGetEnd(range));
+                        if (!isfinite(sourceStart) || !isfinite(start) || !isfinite(end) || end <= start) continue;
+                        [clips addObject:@{@"file": path, @"start": @(start), @"end": @(end), @"trim": @(sourceStart)}];
+                    } @catch (NSException *e) {
+                        SpliceKit_log(@"[Palette] Could not read clip for silence detection: %@", e.reason);
+                    }
+                }
             });
 
-            if (!items.count) {
+            if (!itemCount) {
                 [self dismissProcessingHUD:hud];
                 dispatch_async(dispatch_get_main_queue(), ^{
                     NSAlert *a = [[NSAlert alloc] init];
@@ -3820,74 +3898,50 @@ static NSString *FCPStripStopWords(NSString *query) {
             NSString *minDurStr = [NSString stringWithFormat:@"%.2f", minDuration];
             NSString *padStr = [NSString stringWithFormat:@"%.2f", padding];
 
-            NSMutableArray *silRanges = [NSMutableArray array];
-            double tlOff = 0;
+            NSMutableArray<NSValue *> *silRanges = [NSMutableArray array];
             NSInteger analyzed = 0;
 
-            for (NSDictionary *item in items) {
-                NSString *cls = item[@"class"] ?: @"";
-                double dur = [item[@"duration"][@"seconds"] doubleValue];
-                long long lane = [item[@"lane"] longLongValue];
-                if (lane != 0 || [cls containsString:@"Transition"]) {
-                    if (lane == 0) tlOff += dur;
-                    continue;
-                }
-                NSString *mp = nil;
-                NSString *handle = item[@"handle"];
-                double trim = [item[@"trimmedOffset"][@"seconds"] doubleValue];
-                if (handle) {
-                    extern id SpliceKit_resolveHandle(NSString *handleId);
-                    id obj = SpliceKit_resolveHandle(handle);
-                    if (obj) {
-                        @try {
-                            id mediaObj = obj;
-                            if ([cls containsString:@"Collection"]) {
-                                id contained = [obj valueForKey:@"containedItems"];
-                                if ([contained isKindOfClass:[NSArray class]] && [(NSArray *)contained count] > 0)
-                                    mediaObj = [(NSArray *)contained objectAtIndex:0];
-                            }
-                            id media = [mediaObj valueForKey:@"media"];
-                            if (media) {
-                                id rep = [media valueForKey:@"originalMediaRep"];
-                                if (rep) {
-                                    id url = [rep valueForKey:@"fileURL"];
-                                    if (url && [url respondsToSelector:@selector(path)])
-                                        mp = ((id (*)(id, SEL))objc_msgSend)(url, @selector(path));
-                                }
-                            }
-                        } @catch (NSException *e) {}
+            for (NSDictionary *clip in clips) {
+                NSString *file = clip[@"file"];
+                double start = [clip[@"start"] doubleValue], end = [clip[@"end"] doubleValue];
+                double trim = [clip[@"trim"] doubleValue];
+                NSArray *options = @[@"--threshold", threshold, @"--min-duration", minDurStr, @"--padding", padStr,
+                                     @"--start", [NSString stringWithFormat:@"%.4f", trim],
+                                     @"--end", [NSString stringWithFormat:@"%.4f", trim + (end - start)]];
+                NSDictionary *parameters = @{@"arguments": options};
+                NSString *key = SpliceKitAnalysisCache_key(@"silence", file, parameters, detector);
+                NSDictionary *result = SpliceKitAnalysisCache_get(key);
+                if (!result) {
+                    if (!key && ![[NSFileManager defaultManager] fileExistsAtPath:file]) continue;
+                    NSTask *task = [[NSTask alloc] init];
+                    task.executableURL = [NSURL fileURLWithPath:detector];
+                    task.arguments = [@[file] arrayByAddingObjectsFromArray:options];
+                    NSPipe *output = [NSPipe pipe];
+                    task.standardOutput = output;
+                    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+                    if (![task launchAndReturnError:nil]) continue;
+                    NSData *data = [output.fileHandleForReading readDataToEndOfFile];
+                    [task waitUntilExit];
+                    if (task.terminationStatus != 0) continue;
+
+                    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                    if (![json isKindOfClass:[NSDictionary class]] || json[@"error"] ||
+                        ![json[@"silentRanges"] isKindOfClass:[NSArray class]]) continue;
+                    result = json;
+                    if (key && [key isEqualToString:SpliceKitAnalysisCache_key(@"silence", file, parameters, detector)]) {
+                        SpliceKitAnalysisCache_put(key, result);
                     }
                 }
-                if (!mp || ![[NSFileManager defaultManager] fileExistsAtPath:mp]) {
-                    tlOff += dur; continue;
-                }
 
-                NSTask *t = [[NSTask alloc] init];
-                t.executableURL = [NSURL fileURLWithPath:detector];
-                t.arguments = @[mp, @"--threshold", threshold, @"--min-duration", minDurStr,
-                                @"--padding", padStr,
-                                @"--start", [NSString stringWithFormat:@"%.4f", trim],
-                                @"--end", [NSString stringWithFormat:@"%.4f", trim + dur]];
-                NSPipe *op = [NSPipe pipe];
-                t.standardOutput = op;
-                t.standardError = [NSPipe pipe];
-                NSError *e = nil;
-                [t launchAndReturnError:&e];
-                if (e) { tlOff += dur; continue; }
-                [t waitUntilExit];
-
-                if (t.terminationStatus == 0) {
-                    NSData *d = [op.fileHandleForReading readDataToEndOfFile];
-                    NSDictionary *r = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-                    for (NSDictionary *rng in r[@"silentRanges"]) {
-                        double ss = [rng[@"start"] doubleValue], se = [rng[@"end"] doubleValue];
-                        double ts = MAX(tlOff + (ss - trim), tlOff);
-                        double te = MIN(tlOff + (se - trim), tlOff + dur);
-                        if (te > ts) [silRanges addObject:@{@"start": @(ts), @"end": @(te)}];
+                for (NSDictionary *range in result[@"silentRanges"]) {
+                    double silenceStart = MAX(start + ([range[@"start"] doubleValue] - trim), start);
+                    double silenceEnd = MIN(start + ([range[@"end"] doubleValue] - trim), end);
+                    if (silenceEnd > silenceStart) {
+                        [silRanges addObject:[NSValue valueWithCMTimeRange:CMTimeRangeFromTimeToTime(
+                            CMTimeMakeWithSeconds(silenceStart, 1000000000), CMTimeMakeWithSeconds(silenceEnd, 1000000000))]];
                     }
-                    analyzed++;
                 }
-                tlOff += dur;
+                analyzed++;
             }
 
             if (!silRanges.count) {
@@ -3903,44 +3957,31 @@ static NSString *FCPStripStopWords(NSString *query) {
                 return;
             }
 
-            [silRanges sortUsingComparator:^(NSDictionary *a, NSDictionary *b) {
-                return [b[@"start"] compare:a[@"start"]];
-            }];
-
-            __block NSInteger done = 0;
-            NSInteger total = silRanges.count;
-            SpliceKit_executeOnMainThread(^{
-                id app = [NSApplication sharedApplication];
-                SEL gs = @selector(gotoStart:), s10 = @selector(stepForward10Frames:), s1 = @selector(stepForward:);
-                for (NSDictionary *rng in silRanges) {
-                    double silEnd = [rng[@"end"] doubleValue], silStart = [rng[@"start"] doubleValue];
-                    [app sendAction:gs to:nil from:nil];
-                    int f = (int)round(silEnd * fps);
-                    for (int j=0;j<f/10;j++) [app sendAction:s10 to:nil from:nil];
-                    for (int j=0;j<f%10;j++) [app sendAction:s1 to:nil from:nil];
-                    SpliceKit_handleTimelineAction(@{@"action": @"blade"});
-                    [app sendAction:gs to:nil from:nil];
-                    f = (int)round(silStart * fps);
-                    for (int j=0;j<f/10;j++) [app sendAction:s10 to:nil from:nil];
-                    for (int j=0;j<f%10;j++) [app sendAction:s1 to:nil from:nil];
-                    SpliceKit_handleTimelineAction(@{@"action": @"blade"});
-                    [NSThread sleepForTimeInterval:0.03];
-                    SpliceKit_handleTimelineAction(@{@"action": @"selectClipAtPlayhead"});
-                    SpliceKit_handleTimelineAction(@{@"action": @"delete"});
-                    done++;
+            __block NSDictionary *edit = nil;
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                id currentTimeline = SpliceKit_getActiveTimelineModule();
+                id currentRoot = ((id (*)(id, SEL))objc_msgSend)(currentTimeline, @selector(rootItem));
+                if (currentTimeline != timeline || currentRoot != root) {
+                    edit = @{@"error": @"The active storyline changed during silence analysis."};
+                    return;
                 }
+                edit = SpliceKitTranscript_deleteTimelineSilenceRanges(timeline, silRanges);
             });
 
             [self dismissProcessingHUD:hud];
-            double totSil = 0;
-            for (NSDictionary *r in silRanges) totSil += [r[@"end"] doubleValue] - [r[@"start"] doubleValue];
+            NSInteger done = [edit[@"deletedCount"] integerValue], total = silRanges.count;
+            double totSil = [edit[@"timeRemoved"] doubleValue];
+            NSString *failure = edit[@"error"];
             dispatch_async(dispatch_get_main_queue(), ^{
                 NSAlert *a = [[NSAlert alloc] init];
-                a.messageText = @"Silences Removed";
-                a.informativeText = [NSString stringWithFormat:
-                    @"Removed %ld of %ld silent segment%@ (%.1fs total).\nThreshold: %@, Min: %@s, Pad: %@s\n\nUse Cmd+Z to undo.",
+                a.messageText = totSil > 0 ? @"Silences Removed" : @"Silences Not Removed";
+                NSMutableString *message = [NSMutableString stringWithFormat:
+                    @"Removed %ld of %ld silent segment%@ (%.1fs total).\nThreshold: %@, Min: %@s, Pad: %@s",
                     (long)done, (long)total, total==1?@"":@"s", totSil, threshold, minDurStr, padStr];
-                a.alertStyle = NSAlertStyleInformational;
+                if (failure) [message appendFormat:@"\n\n%@", failure];
+                if (totSil > 0) [message appendString:@"\n\nUse Cmd+Z to undo."];
+                a.informativeText = message;
+                a.alertStyle = failure ? NSAlertStyleWarning : NSAlertStyleInformational;
                 [a runModal];
             });
         }
@@ -4701,9 +4742,9 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
             continue;
         }
 
-        // Handle effect apply: {"type":"effect","name":"Keyer"}
+        // Handle effect apply: {"type":"effect","name":"Green Screen Keyer"}
         if ([type isEqualToString:@"effect"]) {
-            NSString *effectName = action[@"name"];
+            NSString *effectName = FCPPaletteEffectName(action[@"name"]);
             if (effectName) {
                 // Select clip first
                 [self executeCommand:@"selectClipAtPlayhead" type:@"timeline"];
@@ -4737,6 +4778,19 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
         }
 
         int repeats = repeatCount ? repeatCount.intValue : 1;
+        if (repeats > 1 && [type isEqualToString:@"playback"] &&
+            ([name isEqualToString:@"nextFrame"] || [name isEqualToString:@"prevFrame"] ||
+             [name isEqualToString:@"nextFrame10"] || [name isEqualToString:@"prevFrame10"])) {
+            NSDictionary *step = @{@"type": type, @"action": name, @"repeat": @(repeats)};
+            NSDictionary *response = SpliceKit_handleRequest(@{
+                @"method": @"timeline.batchActions", @"params": @{@"actions": @[step]},
+            });
+            NSArray<NSDictionary *> *errors = response[@"result"][@"errors"];
+            SpliceKit_log(@"Command palette executed: %@ x%d (%@) -> %@", name, repeats, type,
+                          response[@"error"][@"message"] ?: errors.firstObject[@"error"] ?: @"ok");
+            continue;
+        }
+
         for (int i = 0; i < repeats; i++) {
             [self executeCommand:name type:type];
             if (repeats > 1 && i < repeats - 1) {
@@ -5082,7 +5136,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
     dispatch_once(&onceToken, ^{
         effectNames = [NSSet setWithArray:@[
             @"Gaussian Blur", @"Zoom Blur", @"Radial Blur", @"Prism Blur", @"Channel Blur", @"Soft Focus",
-            @"Sharpen", @"Unsharp Mask", @"Keyer", @"Luma Keyer", @"Chroma Keyer",
+            @"Sharpen", @"Unsharp Mask", @"Green Screen Keyer", @"Luma Keyer",
             @"Black & White", @"Sepia", @"Tint", @"Negative", @"Color Monochrome",
             @"Vignette", @"Bloom", @"Glow", @"Gloom", @"Aged Film", @"Bad TV", @"Vintage", @"Film Grain",
             @"Underwater", @"Earthquake", @"Fisheye", @"Mirror", @"Kaleidoscope", @"Pixellate",
@@ -5228,9 +5282,9 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
             @"addRadialBlur": @"Radial Blur", @"addPrismBlur": @"Prism Blur",
             @"addChannelBlur": @"Channel Blur",
             // Keyers
-            @"addKeyer": @"Keyer", @"addLumaKeyer": @"Luma Keyer",
-            @"addChromaKeyer": @"Chroma Keyer", @"chromaKey": @"Chroma Keyer",
-            @"greenScreen": @"Keyer", @"removeBackground": @"Keyer",
+            @"addKeyer": @"Green Screen Keyer", @"addLumaKeyer": @"Luma Keyer",
+            @"addChromaKeyer": @"Green Screen Keyer", @"chromaKey": @"Green Screen Keyer",
+            @"greenScreen": @"Green Screen Keyer", @"removeBackground": @"Green Screen Keyer",
             // Color looks
             @"addVignette": @"Vignette", @"addSharpen": @"Sharpen",
             @"sharpenVideo": @"Sharpen", @"addUnsharpMask": @"Unsharp Mask",
@@ -5325,15 +5379,17 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
         }
         // Fix 2: timeline action with "name" field that matches an effect name
         else if ([type isEqualToString:@"timeline"] && name) {
-            if ([effectNames containsObject:name]) {
-                fixed = [@{@"type": @"effect", @"name": name} mutableCopy];
-                SpliceKit_log(@"[AppleAI-fix] timeline.%@(name=%@) -> effect(%@)", action, name, name);
+            NSString *effectName = FCPPaletteEffectName(name);
+            if ([effectNames containsObject:effectName]) {
+                fixed = [@{@"type": @"effect", @"name": effectName} mutableCopy];
+                SpliceKit_log(@"[AppleAI-fix] timeline.%@(name=%@) -> effect(%@)", action, name, effectName);
             }
         }
         // Fix 3: timeline action whose action name IS an effect name
-        else if ([type isEqualToString:@"timeline"] && action && [effectNames containsObject:action]) {
-            fixed = [@{@"type": @"effect", @"name": action} mutableCopy];
-            SpliceKit_log(@"[AppleAI-fix] timeline.action(%@) -> effect(%@)", action, action);
+        else if ([type isEqualToString:@"timeline"] && action && [effectNames containsObject:FCPPaletteEffectName(action)]) {
+            NSString *effectName = FCPPaletteEffectName(action);
+            fixed = [@{@"type": @"effect", @"name": effectName} mutableCopy];
+            SpliceKit_log(@"[AppleAI-fix] timeline.action(%@) -> effect(%@)", action, effectName);
         }
         // Fix 4: hallucinated timeline action name maps to an effect
         else if ([type isEqualToString:@"timeline"] && action && hallToEffect[action]) {
@@ -5506,7 +5562,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
         "3. Seek: {\"type\":\"seek\",\"seconds\":N} — jump to exact timestamp\n"
         "\n"
         "4. Effect: {\"type\":\"effect\",\"name\":\"NAME\"} — apply a video effect\n"
-        "   Gaussian Blur, Sharpen, Keyer, Luma Keyer, Vignette, Noise Reduction,\n"
+        "   Gaussian Blur, Sharpen, Green Screen Keyer, Luma Keyer, Vignette, Noise Reduction,\n"
         "   Letterbox, Flipped, Black & White, Sepia, Aged Film, Film Grain,\n"
         "   Bloom, Glow, Pixellate, Posterize, Invert, Tilt-Shift, Drop Shadow,\n"
         "   Lens Flare, Stabilization, Rolling Shutter, Underwater\n"
@@ -6041,10 +6097,8 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
     // ── Effects (by keyword) ──
     else if ([q containsString:@"luma keyer"]) {
         [actions addObject:@{@"type": @"effect", @"name": @"Luma Keyer"}];
-    } else if ([q containsString:@"chroma keyer"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Chroma Keyer"}];
     } else if ([q containsString:@"keyer"] || [q containsString:@"green screen"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Keyer"}];
+        [actions addObject:@{@"type": @"effect", @"name": @"Green Screen Keyer"}];
     } else if ([q containsString:@"blur"] || [q containsString:@"gaussian"]) {
         [actions addObject:@{@"type": @"effect", @"name": @"Gaussian Blur"}];
     } else if ([q containsString:@"vignette"]) {
@@ -6678,13 +6732,13 @@ static NSString *SpliceKit_tailLogFile(NSString *path, NSUInteger maxBytes) {
     // Effects
     addTool(@"apply_effect",
         @"Apply a video/audio effect to the selected clip. Common effects: "
-        @"Gaussian Blur, Sharpen, Keyer, Luma Keyer, Vignette, Noise Reduction, Stabilization, "
+        @"Gaussian Blur, Sharpen, Green Screen Keyer, Luma Keyer, Vignette, Noise Reduction, Stabilization, "
         @"Black & White, Sepia, Aged Film, Film Grain, Bloom, Glow, Pixellate, Posterize, "
         @"Invert, Flipped, Tilt-Shift, Drop Shadow, Letterbox, Lens Flare, Underwater, Rolling Shutter. "
         @"Use list_effects() to discover all available effects.",
         @{@"type": @"object",
           @"properties": @{
-              @"name": @{@"type": @"string", @"description": @"Effect name (e.g. Gaussian Blur, Keyer, Vignette)"},
+              @"name": @{@"type": @"string", @"description": @"Effect name (e.g. Gaussian Blur, Green Screen Keyer, Vignette)"},
               @"effectID": @{@"type": @"string", @"description": @"Effect ID (alternative to name)"}
           }});
 
@@ -7033,6 +7087,8 @@ static NSDictionary *SpliceKit_gemmaMapArgs(NSString *toolName, NSDictionary *ar
         // Bridge expects: type -> type, role -> role (same)
     } else if ([toolName isEqualToString:@"share_project"]) {
         // Bridge expects: destination -> destination (same)
+    } else if ([toolName isEqualToString:@"apply_effect"]) {
+        mapped[@"name"] = FCPPaletteEffectName(mapped[@"name"]);
     } else if ([toolName isEqualToString:@"apply_transition"]) {
         if (mapped[@"freeze_extend"]) {
             mapped[@"freezeExtend"] = mapped[@"freeze_extend"];
@@ -7095,7 +7151,7 @@ static NSString * const kGemmaSystemPrompt =
     @"- Compound clips: createCompoundClip, breakApartClipItems, openClip (enter), backToParent (exit)\n"
     @"- Storylines: createStoryline, liftFromPrimaryStoryline, overwriteToPrimaryStoryline\n"
     @"- Transitions: apply_transition (Cross Dissolve, Flow, Wipe, etc.) with freeze_extend option\n"
-    @"- Effects: apply_effect (Gaussian Blur, Keyer, Vignette, etc.), removeEffects, pasteEffects/Attributes\n"
+    @"- Effects: apply_effect (Gaussian Blur, Green Screen Keyer, Vignette, etc.), removeEffects, pasteEffects/Attributes\n"
     @"- Inspector: get/set_inspector_property (opacity, volume, positionX/Y, rotation, scaleX/Y)\n"
     @"- Transcript: open_transcript, get_transcript, delete_transcript_silences (remove pauses)\n"
     @"- Scene detection: detect_scene_changes (add markers or blade at cuts)\n"
@@ -7323,7 +7379,7 @@ static NSString * const kGemmaSystemPrompt =
         "import Foundation\n"
         "import FoundationModels\n"
         "\n"
-        "func bridge(_ method: String, _ params: [String: Any] = [:]) -> String {\n"
+        "func bridge(_ method: String, _ params: [String: Any] = [:], summarize: ((Any) -> String)? = nil) -> String {\n"
         "    let req: [String: Any] = [\"jsonrpc\":\"2.0\",\"id\":1,\"method\":method,\"params\":params]\n"
         "    guard let d = try? JSONSerialization.data(withJSONObject: req) else { return \"error\" }\n"
         "    var m = d; m.append(0x0a)\n"
@@ -7337,7 +7393,18 @@ static NSString * const kGemmaSystemPrompt =
         "        p.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }\n"
         "    }\n"
         "    guard ok == 0 else { close(fd); return \"error\" }\n"
-        "    m.withUnsafeBytes { _ = write(fd, $0.baseAddress!, m.count) }\n"
+        "    let sent = m.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) -> Bool in\n"
+        "        guard let base = buffer.baseAddress else { return false }\n"
+        "        var offset = 0\n"
+        "        while offset < buffer.count {\n"
+        "            let n = write(fd, base.advanced(by: offset), buffer.count - offset)\n"
+        "            if n < 0 && errno == EINTR { continue }\n"
+        "            if n <= 0 { return false }\n"
+        "            offset += n\n"
+        "        }\n"
+        "        return true\n"
+        "    }\n"
+        "    guard sent else { close(fd); return \"error: could not send bridge request\" }\n"
         "    var b = [UInt8](repeating: 0, count: 65536)\n"
         "    var r = Data()\n"
         "    while true { let n = read(fd, &b, b.count); if n <= 0 { break }; r.append(contentsOf: b[0..<n]); if r.contains(0x0a) { break } }\n"
@@ -7346,6 +7413,7 @@ static NSString * const kGemmaSystemPrompt =
         "        if let j = try? JSONSerialization.jsonObject(with: r) as? [String:Any], let e = j[\"error\"] as? [String:Any] { return \"error: \\(e[\"message\"] ?? \"\")\" }\n"
         "        return \"error\"\n"
         "    }\n"
+        "    if let summarize { return summarize(res) }\n"
         "    guard let rd = try? JSONSerialization.data(withJSONObject: res) else { return \"{}\" }\n"
         "    var s = String(data: rd, encoding: .utf8) ?? \"{}\"\n"
         "    if s.count > 4000 { s = String(s.prefix(3900)) + \"...\" }\n"
@@ -7400,7 +7468,7 @@ static NSString * const kGemmaSystemPrompt =
         "    case blade, addMarker, addChapterMarker, addTodoMarker\n"
         "}\n"
         "@Generable enum EffectName: String {\n"
-        "    case gaussianBlur = \"Gaussian Blur\", sharpen = \"Sharpen\", keyer = \"Keyer\", lumaKeyer = \"Luma Keyer\"\n"
+        "    case gaussianBlur = \"Gaussian Blur\", sharpen = \"Sharpen\", keyer = \"Green Screen Keyer\", lumaKeyer = \"Luma Keyer\"\n"
         "    case vignette = \"Vignette\", noiseReduction = \"Noise Reduction\", stabilization = \"Stabilization\"\n"
         "    case blackAndWhite = \"Black & White\", sepia = \"Sepia\", agedFilm = \"Aged Film\", filmGrain = \"Film Grain\"\n"
         "    case bloom = \"Bloom\", glow = \"Glow\", pixellate = \"Pixellate\", posterize = \"Posterize\"\n"
@@ -7444,18 +7512,39 @@ static NSString * const kGemmaSystemPrompt =
         "    let name = \"repeat_action\"\n"
         "    let description = \"Repeat blade/marker at intervals. For: cut/blade/marker every N seconds.\"\n"
         "    func call(arguments: RepeatArgs) async throws -> String {\n"
-        "        let state = bridge(\"timeline.getDetailedState\", [\"limit\": 1])\n"
+        "        let interval = arguments.interval\n"
+        "        guard interval.isFinite && interval > 0 else { return \"error: interval must be positive and finite\" }\n"
         "        var dur = arguments.duration ?? 0\n"
-        "        if dur <= 0, let d = try? JSONSerialization.jsonObject(with: Data(state.utf8)) as? [String:Any],\n"
-        "           let ds = d[\"duration\"] as? [String:Any], let s = ds[\"seconds\"] as? Double { dur = s }\n"
-        "        if dur <= 0 { return \"error: could not determine timeline duration\" }\n"
-        "        var t = arguments.interval; var count = 0\n"
-        "        while t < dur {\n"
-        "            _ = bridge(\"playback.seekToTime\", [\"seconds\": t])\n"
-        "            _ = bridge(\"timeline.action\", [\"action\": arguments.action.rawValue])\n"
-        "            count += 1; t += arguments.interval\n"
+        "        if dur <= 0 {\n"
+        "            let state = bridge(\"timeline.getDetailedState\", [\"limit\": 1]) { res in\n"
+        "                let duration = (res as? [String: Any])?[\"duration\"] as? [String: Any]\n"
+        "                return String(duration?[\"seconds\"] as? Double ?? 0)\n"
+        "            }\n"
+        "            dur = Double(state) ?? 0\n"
         "        }\n"
-        "        return \"Applied \\(arguments.action.rawValue) \\(count) times at \\(arguments.interval)s intervals\"\n"
+        "        guard dur.isFinite && dur > 0 else { return \"error: could not determine timeline duration\" }\n"
+        "        let kind: String?\n"
+        "        switch arguments.action {\n"
+        "        case .blade: kind = nil\n"
+        "        case .addMarker: kind = \"standard\"\n"
+        "        case .addChapterMarker: kind = \"chapter\"\n"
+        "        case .addTodoMarker: kind = \"todo\"\n"
+        "        }\n"
+        "        var entries: [Any] = []\n"
+        "        var t = interval\n"
+        "        while t < dur {\n"
+        "            if let kind { entries.append([\"time\": t, \"kind\": kind] as [String: Any]) } else { entries.append(t) }\n"
+        "            t += interval\n"
+        "        }\n"
+        "        let method = kind == nil ? \"timeline.bladeAtTimes\" : \"timeline.addMarkers\"\n"
+        "        let key = kind == nil ? \"times\" : \"markers\"\n"
+        "        return bridge(method, [key: entries]) { res in\n"
+        "            guard let result = res as? [String: Any], let applied = result[\"applied\"] as? Int,\n"
+        "                  let count = result[\"count\"] as? Int else { return \"error: invalid batch result\" }\n"
+        "            let failed = count - applied\n"
+        "            let suffix = failed > 0 ? \" (\\(failed) failed)\" : \"\"\n"
+        "            return \"Applied \\(arguments.action.rawValue) \\(applied) times at \\(interval)s intervals\\(suffix)\"\n"
+        "        }\n"
         "    }\n"
         "}\n"
         "struct Fx: Tool {\n"
@@ -7505,10 +7594,23 @@ static NSString * const kGemmaSystemPrompt =
 
     NSString *intervalStr = [lq substringWithRange:[match rangeAtIndex:1]];
     double interval = [intervalStr doubleValue];
-    BOOL isMarker = [lq containsString:@"mark"];
-    NSString *action = isMarker ? @"addMarker" : @"blade";
-    if ([lq containsString:@"chapter"]) action = @"addChapterMarker";
-    else if ([lq containsString:@"todo"]) action = @"addTodoMarker";
+    if (!isfinite(interval) || interval <= 0) {
+        completion(nil, @"Interval must be positive and finite");
+        return YES;
+    }
+
+    NSString *action = @"blade";
+    NSString *kind = nil;
+    if ([lq containsString:@"chapter"]) {
+        action = @"addChapterMarker";
+        kind = @"chapter";
+    } else if ([lq containsString:@"todo"]) {
+        action = @"addTodoMarker";
+        kind = @"todo";
+    } else if ([lq containsString:@"mark"]) {
+        action = @"addMarker";
+        kind = @"standard";
+    }
 
     SpliceKit_log(@"[AI] Intercepted repeat pattern: %@ every %.1fs", action, interval);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -7528,24 +7630,35 @@ static NSString * const kGemmaSystemPrompt =
                 }
             } @catch (NSException *e) {}
         });
-        if (duration <= 0) {
+        if (!isfinite(duration) || duration <= 0) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(nil, @"Could not determine timeline duration");
             });
             return;
         }
 
-        NSInteger count = 0;
+        NSMutableArray *entries = [NSMutableArray array];
         for (double t = interval; t < duration; t += interval) {
-            NSDictionary *seekReq = @{@"method": @"playback.seekToTime", @"params": @{@"seconds": @(t)}};
-            SpliceKit_handleRequest(seekReq);
-            NSDictionary *actionReq = @{@"method": @"timeline.action", @"params": @{@"action": action}};
-            SpliceKit_handleRequest(actionReq);
-            count++;
+            NSNumber *time = @(t);
+            [entries addObject:kind ? (id)@{@"time": time, @"kind": kind} : time];
+        }
+        NSString *method = kind ? @"timeline.addMarkers" : @"timeline.bladeAtTimes";
+        NSString *key = kind ? @"markers" : @"times";
+        NSDictionary *response = SpliceKit_handleRequest(@{@"method": method, @"params": @{key: entries}});
+        NSDictionary *result = response[@"result"];
+        if (!result) {
+            NSString *error = response[@"error"][@"message"] ?: @"No batch result";
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(nil, error);
+            });
+            return;
         }
 
-        NSString *summary = [NSString stringWithFormat:@"Applied %@ %ld times at %.0fs intervals (%.1fs timeline)",
-                             action, (long)count, interval, duration];
+        NSInteger applied = [result[@"applied"] integerValue];
+        NSInteger failed = [result[@"count"] integerValue] - applied;
+        NSString *suffix = failed > 0 ? [NSString stringWithFormat:@" (%ld failed)", (long)failed] : @"";
+        NSString *summary = [NSString stringWithFormat:@"Applied %@ %ld times at %.0fs intervals (%.1fs timeline)%@",
+                             action, (long)applied, interval, duration, suffix];
         SpliceKit_log(@"[AI] Repeat done: %@", summary);
         dispatch_async(dispatch_get_main_queue(), ^{
             completion(summary, nil);

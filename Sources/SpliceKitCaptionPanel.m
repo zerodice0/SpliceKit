@@ -9,8 +9,7 @@
 //  word in a segment gets its own sequential title where that word is
 //  highlighted and the rest are dimmed.
 //
-//  Transcription is handled directly via the Parakeet engine (no dependency
-//  on the Transcript Editor panel).
+//  Transcription uses the configured Parakeet or Whisper engine.
 //
 
 #import "SpliceKitCaptionPanel.h"
@@ -2390,54 +2389,35 @@ static void SpliceKit_installDragSpy(void) {
         }
     });
 
-    // Build batch manifest — deduplicate source files
-    NSString *manifestPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"splicekit_caption_batch.json"];
-    NSMutableOrderedSet *uniqueFiles = [NSMutableOrderedSet orderedSet];
-    for (NSDictionary *clipInfo in transcribableClips) {
-        NSURL *mediaURL = clipInfo[@"mediaURL"];
-        [uniqueFiles addObject:mediaURL.path];
-    }
-    NSMutableArray *manifestEntries = [NSMutableArray array];
-    for (NSString *file in uniqueFiles) {
-        [manifestEntries addObject:@{@"file": file}];
-    }
-    NSData *manifestData = [NSJSONSerialization dataWithJSONObject:manifestEntries options:0 error:nil];
-    [manifestData writeToFile:manifestPath atomically:YES];
-    SpliceKitTranscriptDiag_logBatchManifest(manifestEntries);
+    SpliceKitTranscriptionBatch *batch = [[SpliceKitTranscriptionBatch alloc]
+        initWithClips:transcribableClips engine:binaryName model:modelArg speakers:NO toolPath:binaryPath];
+    if (batch.manifestEntries.count &&
+        ![self transcribeBatch:batch binaryPath:binaryPath model:modelArg engineLabel:engineLabel]) return;
+    NSMutableArray<SpliceKitTranscriptWord *> *allWords = [NSMutableArray array];
+    [batch appendWordsForClips:transcribableClips to:allWords forTranscript:NO];
 
-    SpliceKit_log(@"[Captions] %@ batch: %lu clips, %lu unique source files",
-        engineLabel, (unsigned long)transcribableClips.count, (unsigned long)uniqueFiles.count);
+    SpliceKit_log(@"[Captions] %@ transcription complete: %lu words", engineLabel, (unsigned long)allWords.count);
+    [self transcriptionFinishedWithWords:allWords];
+}
+
+- (BOOL)transcribeBatch:(SpliceKitTranscriptionBatch *)batch binaryPath:(NSString *)binaryPath
+                  model:(NSString *)modelArg engineLabel:(NSString *)engineLabel {
+    NSString *manifestPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"splicekit_caption_batch.json"];
+    NSData *manifestData = [NSJSONSerialization dataWithJSONObject:batch.manifestEntries options:0 error:nil];
+    if (![manifestData writeToFile:manifestPath atomically:YES]) {
+        [self transcriptionFailedWithError:[NSString stringWithFormat:@"Could not write the %@ batch manifest.", engineLabel]];
+        return NO;
+    }
+    SpliceKitTranscriptDiag_logBatchManifest(batch.manifestEntries);
 
     // Run transcriber binary
-    NSMutableArray *taskArgs = [NSMutableArray arrayWithObjects:@"--batch", manifestPath, @"--progress", @"--model", modelArg, nil];
+    NSArray *taskArgs = @[@"--batch", manifestPath, @"--progress", @"--model", modelArg];
 
     NSTask *task = [[NSTask alloc] init];
     task.launchPath = binaryPath;
     task.arguments = taskArgs;
 
-    NSPipe *stdoutPipe = [NSPipe pipe];
-    NSPipe *stderrPipe = [NSPipe pipe];
-    task.standardOutput = stdoutPipe;
-    task.standardError = stderrPipe;
-
-    __block NSMutableData *stdoutAccum = [NSMutableData data];
-    __block NSMutableData *stderrAccum = [NSMutableData data];
-    stdoutPipe.fileHandleForReading.readabilityHandler = ^(NSFileHandle *handle) {
-        NSData *data = handle.availableData;
-        if (data.length > 0) {
-            @synchronized (stdoutAccum) {
-                [stdoutAccum appendData:data];
-            }
-        }
-    };
-
-    // Stream stderr for progress updates
-    stderrPipe.fileHandleForReading.readabilityHandler = ^(NSFileHandle *handle) {
-        NSData *data = handle.availableData;
-        if (data.length == 0) return;
-        @synchronized (stderrAccum) {
-            [stderrAccum appendData:data];
-        }
+    void (^onDiagnostic)(NSData *) = ^(NSData *data) {
         NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
         if (!text) return;
         for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
@@ -2461,44 +2441,16 @@ static void SpliceKit_installDragSpy(void) {
 
     NSTimeInterval taskStart = [NSDate timeIntervalSinceReferenceDate];
     SpliceKitTranscriptDiag_logProcessLaunch(binaryPath, taskArgs);
+    NSData *stdoutData = nil, *stderrData = nil;
     @try {
-        [task launch];
-        SpliceKit_log(@"[Captions] %@ process started (PID %d)", engineLabel, task.processIdentifier);
-        [task waitUntilExit];
+        stdoutData = [batch runTask:task standardError:&stderrData onDiagnostic:onDiagnostic];
     } @catch (NSException *e) {
-        stdoutPipe.fileHandleForReading.readabilityHandler = nil;
-        stderrPipe.fileHandleForReading.readabilityHandler = nil;
         [self transcriptionFailedWithError:[NSString stringWithFormat:@"Could not launch %@: %@", engineLabel, e.reason]];
-        return;
-    }
-
-    stdoutPipe.fileHandleForReading.readabilityHandler = nil;
-    stderrPipe.fileHandleForReading.readabilityHandler = nil;
-
-    NSData *remaining = [stdoutPipe.fileHandleForReading readDataToEndOfFile];
-    if (remaining.length > 0) {
-        @synchronized (stdoutAccum) {
-            [stdoutAccum appendData:remaining];
-        }
-    }
-    NSData *remainingStderr = [stderrPipe.fileHandleForReading readDataToEndOfFile];
-    if (remainingStderr.length > 0) {
-        @synchronized (stderrAccum) {
-            [stderrAccum appendData:remainingStderr];
-        }
+        return NO;
+    } @finally {
+        [[NSFileManager defaultManager] removeItemAtPath:manifestPath error:nil];
     }
     NSTimeInterval taskElapsed = [NSDate timeIntervalSinceReferenceDate] - taskStart;
-
-    [[NSFileManager defaultManager] removeItemAtPath:manifestPath error:nil];
-
-    NSData *stdoutData;
-    NSData *stderrData;
-    @synchronized (stdoutAccum) {
-        stdoutData = [stdoutAccum copy];
-    }
-    @synchronized (stderrAccum) {
-        stderrData = [stderrAccum copy];
-    }
     // -[NSTask terminationStatus] throws if task is still running. Defensively
     // ensure exit before reading. See APPLE-MACOS-1D / APPLE-MACOS-17.
     int exitCode = -1;
@@ -2518,7 +2470,7 @@ static void SpliceKit_installDragSpy(void) {
     if (exitCode != 0) {
         SpliceKit_log(@"[Captions] %@ failed (exit code %d)", engineLabel, exitCode);
         [self transcriptionFailedWithError:[NSString stringWithFormat:@"%@ transcription failed (exit code %d). Check log for details.", engineLabel, exitCode]];
-        return;
+        return NO;
     }
 
     // Parse JSON output
@@ -2526,14 +2478,15 @@ static void SpliceKit_installDragSpy(void) {
 
     if (jsonData.length == 0) {
         [self transcriptionFailedWithError:[NSString stringWithFormat:@"%@ produced no output. The audio may be silent or too short.", engineLabel]];
-        return;
+        return NO;
     }
     SpliceKitTranscriptDiag_inspectRawOutput(jsonData);
 
     // CoreML's E5RT runtime can print error messages to stdout before the JSON.
     // Detect and strip any non-JSON prefix so parsing succeeds.
     NSString *rawOutput = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-    if (rawOutput && [rawOutput hasPrefix:@"E5RT "]) {
+    BOOL hadCoreMLWarning = [rawOutput hasPrefix:@"E5RT "];
+    if (hadCoreMLWarning) {
         NSRange bracketRange = [rawOutput rangeOfString:@"["];
         if (bracketRange.location != NSNotFound) {
             NSString *errPrefix = [rawOutput substringToIndex:bracketRange.location];
@@ -2547,69 +2500,11 @@ static void SpliceKit_installDragSpy(void) {
     NSArray *batchResults = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:&jsonError];
     if (![batchResults isKindOfClass:[NSArray class]]) {
         [self transcriptionFailedWithError:[NSString stringWithFormat:@"%@ returned unexpected output. Check the log for details.", engineLabel]];
-        return;
+        return NO;
     }
-
-    // Map results back to clips
     SpliceKitTranscriptDiag_logParsedResults(batchResults);
-    NSMutableDictionary *resultsByFile = [NSMutableDictionary dictionary];
-    for (NSDictionary *result in batchResults) {
-        NSString *file = result[@"file"];
-        NSArray *words = result[@"words"];
-        if (file && [words isKindOfClass:[NSArray class]]) {
-            resultsByFile[file] = words;
-        }
-    }
-
-    // Build words array
-    NSMutableArray<SpliceKitTranscriptWord *> *allWords = [NSMutableArray array];
-    for (NSDictionary *clipInfo in transcribableClips) {
-        NSURL *mediaURL = clipInfo[@"mediaURL"];
-        double timelineStart = [clipInfo[@"timelineStart"] doubleValue];
-        double trimStart = [clipInfo[@"trimStart"] doubleValue];
-        double clipDuration = [clipInfo[@"duration"] doubleValue];
-        double mediaOrigin = [clipInfo[@"mediaOrigin"] doubleValue];
-        NSString *clipHandle = clipInfo[@"handle"];
-
-        NSArray *wordDicts = resultsByFile[mediaURL.path];
-        if (!wordDicts) {
-            SpliceKitTranscriptDiag_logWordFiltering(mediaURL.lastPathComponent,
-                @[], trimStart, mediaOrigin, clipDuration, 0);
-            continue;
-        }
-
-        // Convert trimStart from FCP's timecode coordinate space to file-relative
-        double fileRelativeTrimStart = trimStart - mediaOrigin;
-        NSUInteger wordsAddedForClip = 0;
-
-        for (NSDictionary *wd in wordDicts) {
-            NSString *text = wd[@"word"];
-            double startTime = [wd[@"startTime"] doubleValue];
-            double endTime = [wd[@"endTime"] doubleValue];
-            double confidence = [wd[@"confidence"] doubleValue];
-
-            if (startTime >= fileRelativeTrimStart && startTime < fileRelativeTrimStart + clipDuration) {
-                SpliceKitTranscriptWord *word = [[SpliceKitTranscriptWord alloc] init];
-                word.text = text;
-                word.startTime = timelineStart + (startTime - fileRelativeTrimStart);
-                word.duration = MIN(endTime - startTime, (fileRelativeTrimStart + clipDuration) - startTime);
-                word.endTime = word.startTime + word.duration;
-                word.confidence = confidence;
-                word.clipHandle = clipHandle;
-                word.clipTimelineStart = timelineStart;
-                word.sourceMediaOffset = trimStart;
-                word.sourceMediaTime = startTime + mediaOrigin;
-                word.sourceMediaPath = mediaURL.path;
-                [allWords addObject:word];
-                wordsAddedForClip++;
-            }
-        }
-        SpliceKitTranscriptDiag_logWordFiltering(mediaURL.lastPathComponent,
-            wordDicts, trimStart, mediaOrigin, clipDuration, wordsAddedForClip);
-    }
-
-    SpliceKit_log(@"[Captions] %@ transcription complete: %lu words", engineLabel, (unsigned long)allWords.count);
-    [self transcriptionFinishedWithWords:allWords];
+    [batch mergeResults:batchResults standardError:stderrData cacheEmptyWords:!hadCoreMLWarning];
+    return YES;
 }
 
 - (void)setWordsManually:(NSArray<NSDictionary *> *)wordDicts {

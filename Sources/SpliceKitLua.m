@@ -394,12 +394,32 @@ static int sk_go_to_end(lua_State *L) {
 
 static int sk_step_frames(lua_State *L, NSString *action) {
     int count = (int)luaL_optinteger(L, 1, 1);
-    NSDictionary *params = @{@"action": action};
-    NSDictionary *result = SpliceKitLua_callHandler(^{
-        NSDictionary *last = nil;
-        for (int i = 0; i < count; i++) last = SpliceKit_handlePlayback(params);
-        return last;
-    });
+    if (count <= 0) {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    NSDictionary *result;
+    if (count == 1) {
+        result = SpliceKitLua_callHandler(^{
+            return SpliceKit_handlePlayback(@{@"action": action});
+        });
+    } else {
+        NSDictionary *step = @{@"type": @"playback", @"action": action, @"repeat": @(count)};
+        NSDictionary *response = SpliceKitLua_request(@{
+            @"method": @"timeline.batchActions", @"params": @{@"actions": @[step]},
+        });
+        BOOL *dialogCheck = SpliceKit_getRPCDialogCheck();
+        if (dialogCheck) *dialogCheck = NO;
+
+        // Keep the Lua return value shaped like the original single action.
+        NSArray<NSDictionary *> *errors = response[@"result"][@"errors"];
+        id rpcError = response[@"error"];
+        NSString *error = [rpcError isKindOfClass:[NSDictionary class]] ? rpcError[@"message"] : rpcError;
+        error = error ?: errors.firstObject[@"error"];
+        NSString *selector = [action isEqualToString:@"nextFrame"] ? @"stepForward:" : @"stepBackward:";
+        result = error ? @{@"error": error} : @{@"action": selector, @"status": @"ok"};
+    }
     SpliceKitLua_pushValue(L, result);
     return 1;
 }

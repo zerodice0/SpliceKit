@@ -252,53 +252,73 @@ class BridgeConnectionTests(unittest.TestCase):
             call("browser.listClips", event="Rushes", fields=["name"], limit=1, offset=0, name="장"),
         ])
 
-    def test_failed_clip_navigation_never_applies_more_edits(self):
-        requests = []
-        error = {"code": -32000, "message": "no next edit"}
-        expected = ["selectClipAtPlayhead", "addColorWheels", "nextEdit"]
+    def test_batch_effect_sends_one_native_edit_and_preserves_its_result(self):
+        response = {"applied": 1, "errors": 0, "total": 1,
+                    "results": [{"clip": 0, "success": True, "effect": "Blur"}],
+                    "effect": "Blur", "effectID": "blur-id"}
+        with patch.object(self.module.bridge, "call_with_timeout", return_value=response) as rpc:
+            result = json.loads(self.module.batch_apply_effect(name="Blur", clip_count=1200))
+        rpc.assert_called_once()
+        self.assertGreaterEqual(rpc.call_args.args[0], 120)
+        self.assertEqual(rpc.call_args.args[1:], ("timeline.batchClipEdit",))
+        self.assertEqual(rpc.call_args.kwargs, {"clipCount": 1200, "name": "Blur"})
+        self.assertEqual(result, response)
 
-        def rpc(timeout, method, *, calls, stopOnError):
-            self.assertEqual(method, "rpc.batch")
-            self.assertTrue(stopOnError)
-            executed = [entry["params"]["action"] for entry in calls[:3]]
-            requests.extend(executed)
-            return {"results": [{"result": {}}, {"result": {}}, {"error": error}], "stoppedAt": 2}
+    def test_batch_effect_id_takes_precedence_and_zero_means_through_the_end(self):
+        with patch.object(self.module.bridge, "call_with_timeout", return_value={}) as rpc:
+            self.module.batch_apply_effect(name="Blur", effectID="blur-id")
+        rpc.assert_called_once()
+        self.assertEqual(rpc.call_args.args[1:], ("timeline.batchClipEdit",))
+        self.assertEqual(rpc.call_args.kwargs, {"clipCount": 0, "effectID": "blur-id"})
 
-        with patch.object(self.module.bridge, "call_with_timeout", side_effect=rpc):
+    def test_batch_color_correction_sends_one_native_edit_and_preserves_its_result(self):
+        response = {"applied": 1, "errors": 0, "total": 1,
+                    "results": [{"clip": 0, "success": True, "correction": "addColorWheels"}],
+                    "correction": "addColorWheels"}
+        with patch.object(self.module.bridge, "call_with_timeout", return_value=response) as rpc:
             result = json.loads(self.module.batch_color_correct(correction="addColorWheels", clip_count=4))
-        self.assertEqual(requests, expected)
-        self.assertEqual(result["results"], [{"clip": 0, "success": True, "correction": "addColorWheels"}])
+        rpc.assert_called_once()
+        self.assertEqual(rpc.call_args.args[1:], ("timeline.batchClipEdit",))
+        self.assertEqual(rpc.call_args.kwargs, {"clipCount": 4, "action": "addColorWheels"})
+        self.assertEqual(result, response)
 
-    def test_clip_batch_returns_completed_edit_on_later_timeout(self):
+    def test_native_clip_batch_does_not_retry_an_unconfirmed_edit(self):
+        timeout = {"error": "Bridge call timed out", "deliveryUnknown": True}
+        with patch.object(self.module.bridge, "call_with_timeout", return_value=timeout) as rpc:
+            result = json.loads(self.module.batch_apply_effect(name="Blur", clip_count=3))
+        rpc.assert_called_once()
+        self.assertIn("unknown", result["error"])
+        self.assertIn("Check the timeline before retrying.", result["error"])
+
+    def test_failed_clip_navigation_never_applies_more_balance_color_edits(self):
+        error = {"code": -32000, "message": "no next edit"}
+        with patch.object(self.module.bridge, "call_with_timeout", return_value={
+            "results": [{"result": {}}, {"result": {}}, {"error": error}], "stoppedAt": 2,
+        }) as rpc:
+            result = json.loads(self.module.batch_color_correct(correction="balanceColor", clip_count=4))
+        rpc.assert_called_once()
+        self.assertEqual(rpc.call_args.args[1:], ("rpc.batch",))
+        self.assertEqual(
+            [entry["params"]["action"] for entry in rpc.call_args.kwargs["calls"][:3]],
+            ["selectClipAtPlayhead", "balanceColor", "nextEdit"],
+        )
+        self.assertEqual(result["results"], [{"clip": 0, "success": True, "correction": "balanceColor"}])
+
+    def test_match_color_returns_completed_clip_on_later_timeout(self):
         with (
             patch.object(self.module, "_BATCH_CHUNK_SIZE", 4),
             patch.object(self.module.bridge, "call_with_timeout", side_effect=[
-                {"results": [{"result": {}}, {"result": {"effect": "Blur"}}, {"result": {}}]},
+                {"results": [{"result": {}}, {"result": {}}, {"result": {}}]},
                 {"error": "Bridge call timed out", "deliveryUnknown": True},
             ]) as rpc,
         ):
-            result = json.loads(self.module.batch_apply_effect(name="Blur", clip_count=3))
+            result = json.loads(self.module.batch_color_correct(correction="matchColor", clip_count=3))
         self.assertEqual(rpc.call_count, 2)
+        self.assertEqual(rpc.call_args.args[1:], ("rpc.batch",))
+        self.assertEqual(rpc.call_args.kwargs["calls"][1]["params"], {"action": "matchColor"})
         self.assertEqual(result["applied"], 1)
-        self.assertEqual(result["results"], [{"clip": 0, "success": True, "effect": "Blur"}])
+        self.assertEqual(result["results"], [{"clip": 0, "success": True, "correction": "matchColor"}])
         self.assertIn("Check the timeline before retrying.", result["interrupted"])
-
-    def test_batch_effect_without_count_stops_when_the_playhead_stalls(self):
-        error = {"code": -32000, "message": "effect unavailable"}
-        with patch.object(self.module.bridge, "call_with_timeout", side_effect=[
-            {"results": [{"result": {"seconds": 5}}, {"result": {}}, {"error": error}], "stoppedAt": 2},
-            {"results": [{"result": {}}, {"result": {"seconds": 6}}]},
-            {"results": [{"result": {"seconds": 6}}, {"result": {}}, {"result": {"effect": "Blur"}},
-                         {"result": {}}, {"result": {"seconds": 6}}]},
-        ]) as rpc:
-            result = json.loads(self.module.batch_apply_effect(name="Blur"))
-        self.assertEqual(rpc.call_count, 3)
-        self.assertEqual([entry["method"] for entry in rpc.call_args_list[1].kwargs["calls"]],
-                         ["timeline.action", "playback.getPosition"])
-        self.assertEqual(result["results"], [
-            {"clip": 0, "success": False, "error": error},
-            {"clip": 1, "success": True, "effect": "Blur"},
-        ])
 
     def test_ai_command_skips_remaining_repeats_after_item_error(self):
         plan = {"actions": [{"type": "playback", "action": "nextFrame", "repeat": 3}, {"action": "addMarker"}]}

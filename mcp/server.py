@@ -17,6 +17,11 @@ import sys
 import time
 import functools
 import threading
+import hashlib
+import os
+import subprocess
+import tempfile
+from pathlib import Path
 
 try:
     from mcp.server.fastmcp import FastMCP
@@ -1506,9 +1511,11 @@ def set_object_property(handle: str, key: str, value: str, value_type: str = "st
 
 @mcp.tool(annotations=_tool_annotations("import_fcpxml"))
 def import_fcpxml(xml: str, internal: bool = True) -> str:
-    """Import FCPXML into FCP. If internal=True, uses PEAppController's import method
-    (imports into the running instance without restart). If internal=False, opens via NSWorkspace.
-    Provide valid FCPXML as a string.
+    """Import FCPXML into Final Cut Pro.
+
+    Pass valid FCPXML as a string. If internal=True, use Final Cut Pro's pasteboard
+    importer. Full project imports preserve the XML's volume and opacity adjustments.
+    If internal=False, open the XML as a file instead.
     """
     r = bridge.call("fcpxml.import", xml=xml, internal=internal)
     if _err(r):
@@ -3061,7 +3068,8 @@ def list_effects(type: str = "filter", filter: str = "") -> str:
         filter: Optional search string to filter by name or category.
 
     Returns effect name, effectID, category, and type for each.
-    Use the effectID or name with apply_effect() to add one.
+    Use apply_effect() for video filters and audio effects, or insert_title()
+    for titles and generators.
     """
     params = {"type": type}
     if filter:
@@ -3090,10 +3098,10 @@ def list_effects(type: str = "filter", filter: str = "") -> str:
 
 @mcp.tool(annotations=_tool_annotations("apply_effect"))
 def apply_effect(name: str = "", effectID: str = "") -> str:
-    """Apply a video effect, generator, or title to the selected clip(s).
+    """Apply a video filter or audio effect to the selected clip(s).
 
     Select a clip first with timeline_action("selectClipAtPlayhead").
-    Use list_effects() to see available effects.
+    Use list_effects() to see available effects or insert_title() for titles and generators.
 
     Args:
         name: Display name of the effect (e.g. "Gaussian Blur", "Vignette")
@@ -5239,6 +5247,112 @@ def set_bridge_option_value(option: str, value: str) -> str:
 # deadlocks inside FCP's hardened runtime). Returns beat/bar/section
 # timestamps for syncing video cuts to music.
 
+_ANALYSIS_CACHE_VERSION = 1
+_ANALYSIS_CACHE_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _analysis_cache_key(kind: str, tool: str, file_path: str, args: tuple[str, ...]) -> str | None:
+    try:
+        tool_path = os.path.realpath(tool, strict=True)
+        media_path = os.path.realpath(file_path, strict=True)
+        tool_stat = os.stat(tool_path)
+        media_stat = os.stat(media_path)
+    except (OSError, ValueError):
+        return None
+
+    # Both tools echo the original filePath, so aliases cannot reuse each other's stdout.
+    identity = (
+        _ANALYSIS_CACHE_VERSION, kind, tool_path, tool_stat.st_size, tool_stat.st_mtime_ns,
+        media_path, media_stat.st_dev, media_stat.st_ino, media_stat.st_size, media_stat.st_mtime_ns,
+        file_path, args,
+    )
+    return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _reject_analysis_json_constant(value: str):
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _parse_analysis_output(stdout: str) -> dict:
+    data = json.loads(stdout, parse_constant=_reject_analysis_json_constant)
+    if not isinstance(data, dict):
+        raise ValueError("expected a JSON object")
+    return data
+
+
+def _store_analysis_cache(entry: Path, stdout: str):
+    try:
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        pending = None
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=entry.parent, delete=False) as stream:
+                pending = Path(stream.name)
+                stream.write(stdout)
+            os.replace(pending, entry)
+        finally:
+            if pending is not None:
+                pending.unlink(missing_ok=True)
+
+        entries = []
+        total = 0
+        for path in entry.parent.glob("*.json"):
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                continue
+            entries.append((info.st_mtime_ns, info.st_size, path))
+            total += info.st_size
+        if total > _ANALYSIS_CACHE_MAX_BYTES:
+            for _, size, path in sorted(entries):
+                path.unlink(missing_ok=True)
+                total -= size
+                if total <= _ANALYSIS_CACHE_MAX_BYTES:
+                    break
+    except (OSError, UnicodeError):
+        pass
+
+
+def _run_audio_analyzer(kind: str, tool: str, file_path: str, sensitivity: float,
+                        min_bpm: float, max_bpm: float) -> tuple[str | None, dict]:
+    args = tuple(str(float(value)) for value in (sensitivity, min_bpm, max_bpm))
+    key = _analysis_cache_key(kind, tool, file_path, args)
+    entry = None
+    if key is not None:
+        try:
+            entry = Path.home() / "Library/Caches/SpliceKit/analysis-mcp" / f"{key}.json"
+            stdout = entry.read_text(encoding="utf-8")
+            data = _parse_analysis_output(stdout)
+        except (OSError, ValueError, RuntimeError):
+            pass
+        else:
+            if "error" not in data:
+                try:
+                    os.utime(entry, None)
+                except OSError:
+                    pass
+                return stdout, data
+
+    try:
+        result = subprocess.run(
+            [tool, file_path, *args], capture_output=True, text=True, timeout=60
+        )
+    except subprocess.TimeoutExpired:
+        return None, {"error": f"{kind} timed out"}
+    except (OSError, ValueError) as e:
+        return None, {"error": str(e)}
+
+    if result.returncode != 0:
+        return None, {"error": f"{kind} failed: {result.stderr}"}
+    try:
+        data = _parse_analysis_output(result.stdout)
+    except (ValueError, RecursionError) as e:
+        return result.stdout, {"error": f"{kind} returned invalid JSON: {e}"}
+
+    if entry is not None and "error" not in data and key == _analysis_cache_key(kind, tool, file_path, args):
+        _store_analysis_cache(entry, result.stdout)
+    return result.stdout, data
+
+
 @mcp.tool(annotations=_tool_annotations("detect_beats"))
 def detect_beats(file_path: str, sensitivity: float = 0.5, min_bpm: float = 60.0, max_bpm: float = 200.0) -> str:
     """Detect beats, bars, and sections in any audio file (MP3, WAV, M4A, etc.).
@@ -5257,34 +5371,25 @@ def detect_beats(file_path: str, sensitivity: float = 0.5, min_bpm: float = 60.0
 
     Returns beat timestamps, bar timestamps, section timestamps, BPM, and duration.
     """
-    import subprocess, os
-    # Search common install locations for the beat-detector binary
-    tool_paths = [
-        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build", "beat-detector"),
-        os.path.expanduser("~/Applications/SpliceKit/tools/beat-detector"),
-        os.path.expanduser("~/Library/Application Support/SpliceKit/tools/beat-detector"),
-        "/usr/local/bin/beat-detector",
-    ]
-    tool = None
-    for p in tool_paths:
-        if os.path.isfile(p) and os.access(p, os.X_OK):
-            tool = p
-            break
+    tool = _find_audio_analyzer("beat-detector")
     if not tool:
         return "Error: beat-detector tool not found. Re-run the SpliceKit patcher to install tools, or build from source with: swiftc -O -o build/beat-detector tools/beat-detector.swift"
 
-    try:
-        result = subprocess.run(
-            [tool, file_path, str(sensitivity), str(min_bpm), str(max_bpm)],
-            capture_output=True, text=True, timeout=60
-        )
-        if result.returncode != 0:
-            return f"Error: beat-detector failed: {result.stderr}"
-        return result.stdout.strip()
-    except subprocess.TimeoutExpired:
-        return "Error: beat-detector timed out"
-    except Exception as e:
-        return f"Error: {e}"
+    stdout, data = _run_audio_analyzer("beat-detector", tool, file_path, sensitivity, min_bpm, max_bpm)
+    return stdout.strip() if stdout is not None else f"Error: {data['error']}"
+
+
+def _find_audio_analyzer(kind: str) -> str | None:
+    tool_paths = [
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build", kind),
+        os.path.expanduser(f"~/Applications/SpliceKit/tools/{kind}"),
+        os.path.expanduser(f"~/Library/Application Support/SpliceKit/tools/{kind}"),
+        f"/usr/local/bin/{kind}",
+    ]
+    for p in tool_paths:
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
 
 
 # ============================================================
@@ -5294,42 +5399,15 @@ def detect_beats(file_path: str, sensitivity: float = 0.5, min_bpm: float = 60.0
 # chorus, bridge, intro, outro) using energy contour + spectral
 # features. Also returns drop points and per-bar energy.
 
-def _find_structure_analyzer():
-    """Find the structure-analyzer binary."""
-    import os
-    tool_paths = [
-        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build", "structure-analyzer"),
-        os.path.expanduser("~/Applications/SpliceKit/tools/structure-analyzer"),
-        os.path.expanduser("~/Library/Application Support/SpliceKit/tools/structure-analyzer"),
-        "/usr/local/bin/structure-analyzer",
-    ]
-    for p in tool_paths:
-        if os.path.isfile(p) and os.access(p, os.X_OK):
-            return p
-    return None
-
 
 def _run_structure_analyzer(file_path: str, sensitivity: float = 0.5,
                              min_bpm: float = 60.0, max_bpm: float = 200.0) -> dict:
     """Run structure-analyzer and return parsed JSON dict (or dict with 'error' key)."""
-    import subprocess
-    tool = _find_structure_analyzer()
+    tool = _find_audio_analyzer("structure-analyzer")
     if not tool:
         return {"error": "structure-analyzer tool not found. Build with: swiftc -O -o build/structure-analyzer tools/structure-analyzer.swift"}
-    try:
-        result = subprocess.run(
-            [tool, file_path, str(sensitivity), str(min_bpm), str(max_bpm)],
-            capture_output=True, text=True, timeout=60
-        )
-        if result.returncode != 0:
-            return {"error": f"structure-analyzer failed: {result.stderr}"}
-        return json.loads(result.stdout)
-    except subprocess.TimeoutExpired:
-        return {"error": "structure-analyzer timed out"}
-    except json.JSONDecodeError as e:
-        return {"error": f"structure-analyzer returned invalid JSON: {e}"}
-    except Exception as e:
-        return {"error": str(e)}
+    _, data = _run_audio_analyzer("structure-analyzer", tool, file_path, sensitivity, min_bpm, max_bpm)
+    return data
 
 
 @mcp.tool(annotations=_tool_annotations("analyze_song_structure"))
@@ -6827,11 +6905,11 @@ def braw_probe(path: str = "",
 def paste_fcpxml(xml: str = "") -> str:
     """Import FCPXML content via the pasteboard (no file I/O, no dialogs).
 
-    Puts FCPXML data on the system pasteboard and triggers FCP's internal
-    paste-from-XML handler. Faster and cleaner than file-based import.
+    Uses Final Cut Pro's native XML importer. Full project imports preserve the XML's
+    volume and opacity adjustments without editing the currently open timeline.
 
     Args:
-        xml: FCPXML content string
+        xml: FCPXML content string, or empty to import FCPXML already on the pasteboard.
     """
     params = {}
     if xml:
@@ -7875,7 +7953,19 @@ Task: Edit a documentary{f' about "{topic}"' if topic else ''}.
 # reducing round-trips for common bulk operations.
 
 
-def _batch_clip_edits(edit: dict, clip_count: int, details) -> dict:
+def _batch_native_clip_edit(clip_count: int, **params) -> str:
+    if clip_count < 0:
+        return "Error: clip_count must be non-negative"
+
+    timeout = _batch_timeout(clip_count) if clip_count else _BATCH_TIMEOUT_MAX
+    result = bridge.call_with_timeout(timeout, "timeline.batchClipEdit", clipCount=clip_count, **params)
+    if _err(result) and (result.get("deliveryUnknown") or _batch_item_timed_out(result["error"])):
+        result["error"] = _batch_interruption(result["error"])
+    return _fmt(result)
+
+
+def _batch_clip_edits(correction: str, clip_count: int) -> dict:
+    edit = _batch_entry("timeline.action", action=correction)
     select = _batch_entry("timeline.action", action="selectClipAtPlayhead")
     advance = _batch_entry("timeline.action", action="nextEdit")
     position = _batch_entry("playback.getPosition")
@@ -7886,7 +7976,7 @@ def _batch_clip_edits(edit: dict, clip_count: int, details) -> dict:
 
     def summary(interrupted=None):
         result = {"applied": applied, "errors": len(results) - applied,
-                  "total": len(results), "results": results}
+                  "total": len(results), "results": results, "correction": correction}
         if interrupted:
             result["interrupted"] = interrupted
         return result
@@ -7925,7 +8015,7 @@ def _batch_clip_edits(edit: dict, clip_count: int, details) -> dict:
                         result["error"] = entry["error"]
                     else:
                         applied += 1
-                        result.update(details(entry["result"]))
+                        result["correction"] = correction
                     results.append(result)
                 elif _err(entry):
                     if not results:
@@ -7944,33 +8034,36 @@ def _batch_clip_edits(edit: dict, clip_count: int, details) -> dict:
 @mcp.tool(annotations=_tool_annotations("batch_apply_effect"))
 @bridge_tool
 def batch_apply_effect(name: str = "", effectID: str = "", clip_count: int = 0) -> str:
-    """Apply the same effect to multiple clips sequentially.
+    """Apply the same effect to primary storyline clips in one edit and one undo step.
 
-    Selects each clip at the playhead, applies the effect, then moves
-    to the next edit point. Starts from the current playhead position.
+    Starts at the clip under the playhead. Gaps and transitions are skipped
+    and do not count toward clip_count. Afterward the playhead moves to the
+    start of the item after the last edited clip, or stays put if there is none.
 
     Args:
         name: Display name of the effect (e.g. "Gaussian Blur").
-        effectID: The effect ID string (alternative to name).
+        effectID: The effect ID string. Takes precedence over name if both are supplied.
         clip_count: Number of clips to process (0 = all clips from playhead to end).
-
-    Select the starting clip first, or position the playhead at the first clip.
     """
-    if not name and not effectID:
-        return "Error: provide either name or effectID"
-
-    params = {key: value for key, value in (("effectID", effectID), ("name", name)) if value}
-    edit = _batch_entry("effects.apply", **params)
-    return _fmt(_batch_clip_edits(edit, clip_count, lambda result: {"effect": result.get("effect", "?")}))
+    if effectID:
+        return _batch_native_clip_edit(clip_count, effectID=effectID)
+    if name:
+        return _batch_native_clip_edit(clip_count, name=name)
+    return "Error: provide either name or effectID"
 
 
 @mcp.tool(annotations=_tool_annotations("batch_color_correct"))
 @bridge_tool
 def batch_color_correct(correction: str = "addColorBoard", clip_count: int = 0) -> str:
-    """Apply the same color correction to multiple clips sequentially.
+    """Add the same color correction to primary storyline clips in one edit and one undo step.
 
-    Selects each clip at the playhead, applies the correction, then moves
-    to the next edit point. Starts from the current playhead position.
+    Starts at the clip under the playhead. Gaps and transitions are skipped
+    and do not count toward clip_count. Afterward the playhead moves to the
+    start of the item after the last edited clip, or stays put if there is none.
+
+    Exceptions: balanceColor toggles a setting and matchColor opens a panel.
+    They still select and act on clips one at a time, moving to the next edit
+    point after each clip, rather than making one undoable edit.
 
     Args:
         correction: The color correction action. One of:
@@ -7987,10 +8080,9 @@ def batch_color_correct(correction: str = "addColorBoard", clip_count: int = 0) 
     if correction not in valid_corrections:
         return f"Error: correction must be one of: {', '.join(sorted(valid_corrections))}"
 
-    edit = _batch_entry("timeline.action", action=correction)
-    result = _batch_clip_edits(edit, clip_count, lambda _: {"correction": correction})
-    result["correction"] = correction
-    return _fmt(result)
+    if correction in {"balanceColor", "matchColor"}:
+        return _fmt(_batch_clip_edits(correction, clip_count))
+    return _batch_native_clip_edit(clip_count, action=correction)
 
 
 # ============================================================

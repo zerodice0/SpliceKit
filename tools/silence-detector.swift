@@ -184,6 +184,11 @@ func readRMSValues(
         }
     }
 
+    guard reader.status == .completed else {
+        fputs("Error reading audio samples: \(reader.error?.localizedDescription ?? "unknown")\n", stderr)
+        return nil
+    }
+
     return (rmsValues, totalDuration)
 }
 
