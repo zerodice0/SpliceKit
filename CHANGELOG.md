@@ -36,6 +36,9 @@ same page or via `appcast.xml`.
   of them.
 - **Scene detection is faster**, most of all for ProRes and other all-intra media.
   Detected cuts are unchanged.
+- **`make launch` and `Scripts/launch.sh` open Final Cut Pro as a separate app.**
+  Quitting it can no longer make macOS terminate the terminal session that
+  started it.
 - The mixer uses about half the CPU while it is open, command palette search is
   faster, and long transcripts refresh and highlight faster.
 - MKV and WebM files open faster, and beat and song structure analysis of long

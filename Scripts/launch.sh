@@ -26,5 +26,6 @@ echo "  Socket: /tmp/splicekit.sock"
 echo "  PID will appear in Console.app under [SpliceKit]"
 echo ""
 
-export DYLD_INSERT_LIBRARIES="$DYLIB"
-exec "$MODDED_APP/Contents/MacOS/Final Cut Pro"
+# Use `open` rather than running the binary: macOS can terminate the terminal (or the herdr
+# server) that directly started an app when that app exits.
+exec open -n --env DYLD_INSERT_LIBRARIES="$DYLIB" "$MODDED_APP"

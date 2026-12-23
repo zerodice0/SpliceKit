@@ -529,7 +529,6 @@ deploy: $(OUTPUT) $(SILENCE_DETECTOR) $(STRUCTURE_ANALYZER) $(MIXER_APP) braw-pr
 
 launch: deploy
 	@echo "=== Launching modded FCP with SpliceKit ==="
-	DYLD_INSERT_LIBRARIES="$(FW_DIR)/Versions/A/SpliceKit" \
-		"$(MODDED_APP)/Contents/MacOS/Final Cut Pro" &
+	open -n --env DYLD_INSERT_LIBRARIES="$(FW_DIR)/Versions/A/SpliceKit" "$(MODDED_APP)"
 	@echo "FCP launched. Check Console.app for [SpliceKit] messages."
 	@echo "Connect: echo '{\"jsonrpc\":\"2.0\",\"method\":\"system.version\",\"id\":1}' | nc -U /tmp/splicekit.sock"
