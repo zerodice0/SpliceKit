@@ -14167,9 +14167,10 @@ static NSDictionary *SpliceKit_browserAppendExplicitClipToTimelineEnd(id timelin
         currentSequenceSeconds = CMTimeGetSeconds(SpliceKit_readEditTime(timelineModule, @selector(currentSequenceTime)));
         playheadSeconds = CMTimeGetSeconds(SpliceKit_readEditTime(timelineModule, @selector(playheadTime)));
         committedSeconds = CMTimeGetSeconds(SpliceKit_readEditTime(timelineModule, committedSel));
+        // An empty timeline has no committed playhead yet and reports an invalid time.
         return fabs(currentSequenceSeconds - targetSeconds) <= tolerance &&
             fabs(playheadSeconds - targetSeconds) <= tolerance &&
-            (![timelineModule respondsToSelector:committedSel] || fabs(committedSeconds - targetSeconds) <= tolerance);
+            (!isfinite(committedSeconds) || fabs(committedSeconds - targetSeconds) <= tolerance);
     });
 
     NSDictionary *seekSettled = SpliceKit_browserPlacementSnapshot(timelineModule, clip);
