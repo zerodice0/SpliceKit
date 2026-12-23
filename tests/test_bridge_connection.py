@@ -252,6 +252,34 @@ class BridgeConnectionTests(unittest.TestCase):
             call("browser.listClips", event="Rushes", fields=["name"], limit=1, offset=0, name="장"),
         ])
 
+    def test_browser_place_clips_sends_one_edit_for_each_placement(self):
+        clips = [{"handle": "obj_5", "start": 0.0, "end": 2.5}, {"index": 0}, {"name": "Rushes"}]
+        for placement, method in (
+            ("append", "browser.appendClip"),
+            ("insert", "browser.insertClip"),
+            ("connect", "browser.connectClip"),
+        ):
+            with self.subTest(placement=placement):
+                response = {"status": "ok", "action": placement, "clip": "First",
+                            "count": len(clips), "placementVerified": True}
+                with patch.object(self.module.bridge, "call", return_value=response) as rpc:
+                    result = self.module.browser_place_clips(clips, placement=placement)
+                rpc.assert_called_once_with(method, clips=clips)
+                self.assertEqual(json.loads(result), response)
+
+    def test_browser_place_clips_rejects_invalid_placement_and_empty_batches(self):
+        with patch.object(self.module.bridge, "call") as rpc:
+            self.assertTrue(self.module.browser_place_clips([{"index": 0}], "replace").startswith("Error:"))
+            self.assertTrue(self.module.browser_place_clips([]).startswith("Error:"))
+        rpc.assert_not_called()
+
+    def test_browser_place_clips_defaults_to_append_and_returns_clip_errors(self):
+        clips = [{"name": "Missing"}]
+        with patch.object(self.module.bridge, "call", return_value={"error": "clips[0]: Clip not found"}) as rpc:
+            result = self.module.browser_place_clips(clips)
+        rpc.assert_called_once_with("browser.appendClip", clips=clips)
+        self.assertEqual(result, "Error: clips[0]: Clip not found")
+
     def test_batch_effect_sends_one_native_edit_and_preserves_its_result(self):
         response = {"applied": 1, "errors": 0, "total": 1,
                     "results": [{"clip": 0, "success": True, "effect": "Blur"}],
