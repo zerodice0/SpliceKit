@@ -25463,6 +25463,16 @@ static NSDictionary *SpliceKit_handleDebugResetConfig(NSDictionary *params) {
              @"count": @(removedKeys.count)};
 }
 
+// The timeline view observes these defaults and reloads synchronously on the thread
+// that changes them. Off the main thread that deadlocks with model writes, and leaves
+// a CATransaction that lays the timeline out when the worker thread exits.
+static NSDictionary *SpliceKit_changeDebugDefaults(NSDictionary *(*handler)(NSDictionary *),
+                                                   NSDictionary *params) {
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{ result = handler(params); });
+    return result;
+}
+
 // Framerate monitor state
 static id sFramerateMonitor = nil;
 
@@ -27779,11 +27789,11 @@ static NSDictionary *SpliceKit_dispatchMethod(NSString *method, NSDictionary *pa
     else if ([method isEqualToString:@"debug.getConfig"]) {
         result = SpliceKit_handleDebugGetConfig(params);
     } else if ([method isEqualToString:@"debug.setConfig"]) {
-        result = SpliceKit_handleDebugSetConfig(params);
+        result = SpliceKit_changeDebugDefaults(SpliceKit_handleDebugSetConfig, params);
     } else if ([method isEqualToString:@"debug.resetConfig"]) {
-        result = SpliceKit_handleDebugResetConfig(params);
+        result = SpliceKit_changeDebugDefaults(SpliceKit_handleDebugResetConfig, params);
     } else if ([method isEqualToString:@"debug.enablePreset"]) {
-        result = SpliceKit_handleDebugEnablePreset(params);
+        result = SpliceKit_changeDebugDefaults(SpliceKit_handleDebugEnablePreset, params);
     } else if ([method isEqualToString:@"debug.startFramerateMonitor"]) {
         result = SpliceKit_handleDebugStartFramerateMonitor(params);
     } else if ([method isEqualToString:@"debug.stopFramerateMonitor"]) {
