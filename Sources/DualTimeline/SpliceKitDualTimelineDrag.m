@@ -82,13 +82,17 @@ static void SpliceKit_dualTimelineDragRestoreSelectionIfNeeded(id handler, id ti
         dataSourceProxy = ((id (*)(id, SEL))objc_msgSend)(layoutDatabase, NSSelectorFromString(@"dataSourceProxy"));
     }
 
-    if (dataSourceProxy && [dataSourceProxy respondsToSelector:NSSelectorFromString(@"beginDataAccess:")]) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(dataSourceProxy, NSSelectorFromString(@"beginDataAccess:"), YES);
-        if ([dataSourceProxy respondsToSelector:NSSelectorFromString(@"endBeginTimelineHandlerTransaction")]) {
-            ((void (*)(id, SEL))objc_msgSend)(dataSourceProxy, NSSelectorFromString(@"endBeginTimelineHandlerTransaction"));
-        }
-        if ([dataSourceProxy respondsToSelector:NSSelectorFromString(@"endDataAccess:")]) {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(dataSourceProxy, NSSelectorFromString(@"endDataAccess:"), YES);
+    SEL beginSel = @selector(beginDataAccess:);
+    SEL endSel = @selector(endDataAccess:);
+    if ([dataSourceProxy respondsToSelector:beginSel] && [dataSourceProxy respondsToSelector:endSel]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(dataSourceProxy, beginSel, YES);
+        @try {
+            SEL endTransaction = @selector(endBeginTimelineHandlerTransaction);
+            if ([dataSourceProxy respondsToSelector:endTransaction]) {
+                ((void (*)(id, SEL))objc_msgSend)(dataSourceProxy, endTransaction);
+            }
+        } @finally {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(dataSourceProxy, endSel, YES);
         }
     }
 
@@ -124,19 +128,23 @@ static BOOL SpliceKit_dualTimelineDragWriteItemsToPasteboard(id timelineView, id
     SEL beginSel = NSSelectorFromString(@"beginDataAccess:");
     SEL addSel = NSSelectorFromString(@"addItems:toPasteboardWithName:");
     SEL endSel = NSSelectorFromString(@"endDataAccess:");
-    if (![dataSourceProxy respondsToSelector:addSel]) {
+    if (![dataSourceProxy respondsToSelector:addSel] ||
+        ![dataSourceProxy respondsToSelector:beginSel] ||
+        ![dataSourceProxy respondsToSelector:endSel]) {
         return NO;
     }
 
-    if ([dataSourceProxy respondsToSelector:beginSel]) {
+    @try {
         ((void (*)(id, SEL, BOOL))objc_msgSend)(dataSourceProxy, beginSel, NO);
+        @try {
+            return ((BOOL (*)(id, SEL, id, id))objc_msgSend)(dataSourceProxy, addSel, items, NSPasteboardNameDrag);
+        } @finally {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(dataSourceProxy, endSel, NO);
+        }
+    } @catch (NSException *exception) {
+        SpliceKit_log(@"[DualTimelineDrag] Pasteboard write failed: %@", exception.reason);
+        return NO;
     }
-    BOOL wrote = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(dataSourceProxy, addSel, items, NSPasteboardNameDrag);
-    if ([dataSourceProxy respondsToSelector:endSel]) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(dataSourceProxy, endSel, NO);
-    }
-
-    return wrote;
 }
 
 @interface SpliceKitDualTimelineDragSource : NSObject <NSDraggingSource>
@@ -183,7 +191,7 @@ static BOOL SpliceKit_dualTimelineDragWriteItemsToPasteboard(id timelineView, id
     }
 
     if (success && (operation & NSDragOperationMove) != 0) {
-        dispatch_async(dispatch_get_main_queue(), ^{
+        SpliceKit_executeOnMainThreadAsync(^{
             id timelineModule = SpliceKit_dualTimelineDragTimelineModuleForContainer(sourceContainer);
             NSArray *selectedItems = SpliceKit_dualTimelineDragSelectedItemsForTimeline(timelineModule);
             if (timelineModule && selectedItems.count > 0 &&

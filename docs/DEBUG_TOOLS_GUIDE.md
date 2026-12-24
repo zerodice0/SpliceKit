@@ -14,7 +14,7 @@ All debug tools are accessed via JSON-RPC on `127.0.0.1:9876`.
 | `debug.breakpoint` | True breakpoints: pause execution, inspect state, continue/step |
 | `debug.traceMethod` | Swizzle methods to log calls, args, and call stacks |
 | `debug.watch` | KVO-based property change observation |
-| `debug.crashHandler` | Catch uncaught exceptions and signals |
+| `debug.crashHandler` | Enable local crash diagnostics |
 | `debug.threads` | Inspect all threads with CPU usage and stack traces |
 | `debug.eval` | Evaluate ObjC property chains in FCP's process |
 | `debug.loadPlugin` | Hot-load dylibs/bundles into FCP without restart |
@@ -33,12 +33,11 @@ All debug tools are accessed via JSON-RPC on `127.0.0.1:9876`.
 
 ## Breakpoints (`debug.breakpoint`)
 
-True breakpoints that pause FCP execution at any ObjC method, let you inspect the
-full object state while paused, then continue or step. FCP's UI freezes while
-paused — exactly like Xcode's debugger, but controlled entirely through MCP.
-
-The JSON-RPC server runs on a separate thread, so it keeps accepting commands
-while FCP is paused. This is what makes inspect/continue/step possible.
+Breakpoints pause the calling thread at a supported ObjC method. If that is the
+main thread, the FCP UI pauses, but the server still accepts breakpoint controls.
+Keep the JSON-RPC connection that set the breakpoint open until you are done.
+Closing it removes its breakpoints and resumes its paused calls. Each paused
+call also resumes automatically after 30 seconds.
 
 ### Set a breakpoint
 
@@ -50,7 +49,7 @@ debug.breakpoint(action="add", className="FFAnchoredTimelineModule", selector="b
 debug.breakpoint(action="add", className="FFAnchoredTimelineModule",
                  selector="blade:", condition="sequence.hasContainedItems")
 
-# Hit count — only fires on the Nth call
+# Hit count — starts firing on the Nth qualifying call
 debug.breakpoint(action="add", className="FFAnchoredTimelineModule",
                  selector="blade:", hitCount=3)
 
@@ -75,7 +74,7 @@ debug.breakpoint(action="add", className="FFAnchoredTimelineModule",
       "selfClass": "FFAnchoredTimelineModule",
       "self": "<FFAnchoredTimelineModule: 0x...>",
       "selfHandle": "obj_42",
-      "firstArg": "<sender description>",
+      "firstArg": "<NSMenuItem: 0x...>",
       "firstArgHandle": "obj_43",
       "callStack": ["0 SpliceKit ...", "1 Flexo ...", ...],
       "timestamp": 1743811200.123,
@@ -104,14 +103,13 @@ debug.breakpoint(action="inspectSelf", keyPath="sequence.primaryObject.contained
 debug.breakpoint(action="inspectSelf", keyPath="sequence", storeResult=True)
 # Returns: {keyPath: "sequence", value: "...", class: "FFAnchoredSequence", handle: "obj_44"}
 
-# Use debug.eval with the stored handle
-debug.eval(target="obj_44", chain=["primaryObject", "containedItems", "count"])
+# Resume before using debug.eval or other tools that need the main thread.
 ```
 
 ### Resume execution
 
 ```python
-# Continue — resume normal execution
+# Continue — resume the oldest paused call
 debug.breakpoint(action="continue")
 
 # Step — resume but auto-break on the next call to any breakpointed method
@@ -127,15 +125,16 @@ debug.breakpoint(action="list")       # list all breakpoints + paused state
 debug.breakpoint(action="disable", className="...", selector="...")  # keep but don't fire
 debug.breakpoint(action="enable", className="...", selector="...")   # re-enable
 debug.breakpoint(action="remove", className="...", selector="...")   # remove + unswizzle
-debug.breakpoint(action="removeAll")  # remove all + resume if paused
+debug.breakpoint(action="removeAll")  # remove all + resume every paused call
 ```
 
-### Breakpoint modes
+### Supported methods
 
-| Args | Mode | Behavior |
-|------|------|----------|
-| 0-1 object args (after self+_cmd) | `swizzle` | Full breakpoint — pauses, inspects, forwards to original |
-| 2+ object args | `trace_only` | Registered but not swizzled (can't safely forward args). Use `debug.traceMethod` instead |
+The class must implement the method itself. It can take up to four integer,
+pointer, or object arguments and return nothing or one such value. Methods with
+floating-point or struct values, variadic methods, and object-lifetime methods
+return an error. Pass `classMethod=True` for a class
+method, including when enabling, disabling, or removing it.
 
 ### Workflow: Reverse-engineering how FCP implements blade
 
@@ -162,66 +161,52 @@ debug.breakpoint(action="continue")
 ### Workflow: Debugging the freeze-extend crash
 
 ```python
-# 1. Set breakpoint on the method that crashes
+# 1. Enable crash diagnostics before setting the breakpoint
+debug.crashHandler(action="install")
 debug.breakpoint(action="add", className="FFAnchoredTimelineModule",
                  selector="retimeHold:")
 
-# 2. Trigger the operation
-timeline_action("retimeHold")
-# → Breakpoint fires BEFORE the crash
+# 2. Trigger Hold using the FCP UI (breakpoints skip RPC calls)
+# → Breakpoint fires before the original method runs
 
 # 3. Inspect state to understand what's wrong
 debug.breakpoint(action="inspectSelf", keyPath="selectedItems")
 debug.breakpoint(action="inspectSelf", keyPath="sequence.primaryObject")
 
-# 4. Continue to let it crash (crash handler will catch the details)
-debug.crashHandler(action="install")
+# 4. Continue; if the operation fails, the crash diagnostics are written locally
 debug.breakpoint(action="continue")
-# → Crash handler captures the exception + stack trace
-debug.crashHandler(action="getLog")
 ```
 
 ### Safety notes
 
-- Breakpoints on the JSON-RPC server thread are automatically skipped (prevents deadlock)
-- `removeAll` auto-resumes if execution is paused (prevents stuck threads)
-- One-shot breakpoints auto-unswizzle after firing
-- Disabled breakpoints still intercept but call the original without pausing
+- Breakpoints skip calls made as part of an RPC.
+- `inspect`, `inspectSelf`, `continue`, and `step` work on the oldest paused call.
+- Removing or disabling a breakpoint resumes calls paused at that breakpoint; `removeAll` resumes every call.
+- A one-shot breakpoint stops intercepting after its first hit.
 
 ## Method Tracing (`debug.traceMethod`)
 
-Swizzle any ObjC method to log every call. Traces are stored in a circular buffer
-(500 entries) and broadcast to connected MCP clients in real-time via JSON-RPC
-notifications.
+Trace a supported ObjC method without changing the argument passed to it. The
+latest 500 entries are available in the trace log and events are sent to
+subscribed JSON-RPC clients. Tracing and breakpoints support the same method
+signatures; only one can intercept a given method at a time.
 
 ### Add a trace
 
 ```python
-# Trace a simple method (0-1 args) - uses swizzle mode
+# Trace a supported method
 debug.traceMethod(
     action="add",
     className="FFAnchoredTimelineModule",
-    selector="bladeAtPlayhead",
-    logStack=True    # include call stack in trace entries
-)
-
-# Trace a multi-arg method - uses notification_only mode
-# (logs registration but can't intercept args directly via swizzle)
-debug.traceMethod(
-    action="add",
-    className="FFAnchoredTimelineModule",
-    selector="actionRetimeSetRatePreset:rate:ripple:allowVariableSpeedRetiming:objectsAndNewRanges:error:",
+    selector="blade:",
     logStack=True,
     logArgs=True
 )
 ```
 
-**Swizzle mode** (0-1 object args): Replaces the method implementation with a
-trampoline that logs the call and forwards to the original. Full interception.
-
-**Notification-only mode** (2+ args): Registers the trace but can't safely swizzle
-due to varargs limitations. Use `call_method` with `store_result` for full arg
-inspection of multi-arg methods, or use `debug.eval` to inspect state before/after.
+`logArgs=True` includes `firstArg` when a non-nil argument is present. Strings
+and numbers are reported directly; other objects are identified by class name.
+Use `classMethod=True` when adding or removing a trace on a class method.
 
 ### Read the trace log
 
@@ -231,7 +216,7 @@ debug.traceMethod(action="getLog", limit=50)
 #   "log": [
 #     {
 #       "class": "FFAnchoredTimelineModule",
-#       "selector": "bladeAtPlayhead",
+#       "selector": "blade:",
 #       "timestamp": 1743811200.123,
 #       "selfClass": "FFAnchoredTimelineModule",
 #       "self": "<FFAnchoredTimelineModule: 0x...>",
@@ -277,8 +262,9 @@ debug.traceMethod(action="list")        # list active traces
 
 ## Property Watching (`debug.watch`)
 
-Observe property changes on any object via KVO (Key-Value Observing). When a
-watched property changes, the old and new values are broadcast to MCP clients.
+Observe properties that support KVO (Key-Value Observing). The target stays
+alive until you remove the watch. Watch events report strings, finite numbers,
+or class names instead of calling the observed objects' descriptions.
 
 ### Watch a property
 
@@ -305,8 +291,8 @@ When a watched property changes, clients receive:
     "watchKey": "PEApplication.mainWindow",
     "keyPath": "mainWindow",
     "objectClass": "PEApplication",
-    "oldValue": "<NSWindow: 0x...>",
-    "newValue": "<NSWindow: 0x...>",
+    "oldValue": "NSWindow",
+    "newValue": "NSWindow",
     "timestamp": 1743811200.456
   }
 }
@@ -331,9 +317,9 @@ debug.watch(action="removeAll")                     # remove all watches
 
 ## Crash Handler (`debug.crashHandler`)
 
-Catches uncaught NSExceptions and Unix signals (SIGABRT, SIGSEGV, SIGBUS, SIGFPE,
-SIGILL) inside FCP's process. Captures full stack traces and broadcasts crash info
-to connected MCP clients before the process terminates.
+Records uncaught Objective-C exceptions and supports local diagnostics for fatal
+signals (SIGABRT, SIGSEGV, SIGBUS, SIGFPE, SIGILL). It preserves existing crash
+handlers and does not send crash events over RPC.
 
 ### Install
 
@@ -346,16 +332,10 @@ Install once at the start of a session. Idempotent -- calling again is safe.
 
 ### When a crash occurs
 
-**Exception crashes** are caught by `NSSetUncaughtExceptionHandler`. The handler:
-1. Captures exception name, reason, call stack symbols, and userInfo
-2. Logs to `~/Library/Logs/SpliceKit/splicekit.log`
-3. Broadcasts to connected MCP clients
-4. Stores in crash log buffer
-
-**Signal crashes** (SIGSEGV, SIGABRT, etc.) are caught by `signal()` handlers. The handler:
-1. Captures signal name and call stack
-2. Logs to SpliceKit log
-3. Re-raises the signal so the default handler runs (or Xcode debugger catches it)
+For exceptions, SpliceKit records the name, reason, and stack when available,
+then runs the previously installed exception handler. For fatal signals, it
+leaves existing signal handlers in place and only installs a logging handler
+where the signal previously had its default disposition.
 
 ### Read crash log
 
@@ -388,16 +368,14 @@ debug.crashHandler(action="clearLog")  # clear the crash log
    ```python
    timeline.directAction(action="retimeHoldPreset")
    ```
-3. If FCP crashes, check the log (on next launch):
-   ```python
-   debug.crashHandler(action="getLog")
-   ```
-4. The crash entry shows the exact exception, reason, and call stack
+3. If FCP crashes, read `~/Library/Logs/SpliceKit/splicekit.log`, or
+   `splicekit.previous.log` in the same directory after relaunch. The RPC
+   `getLog` buffer is in memory and does not survive a restart.
 
 ## Thread Inspection (`debug.threads`)
 
-Lists all threads in FCP's process with CPU usage, run state, and optional stack
-traces. Uses Mach kernel APIs for accurate thread counts and performance data.
+Reports the thread count with CPU usage, run state, and optional stack traces.
+The request returns a timeout if the main thread cannot respond within 20 seconds.
 
 ### Basic inspection
 
@@ -526,7 +504,7 @@ functionality, then load it without restarting FCP.
 
 ```python
 debug.loadPlugin(action="load", path="/path/to/MyPlugin.bundle")
-# Returns: {"status": "ok", "path": "...", "type": "bundle", "principalClass": "MyPlugin"}
+# Returns: {"status": "ok", "path": "...", "type": "dylib"}
 ```
 
 ### Unload
@@ -536,8 +514,11 @@ debug.loadPlugin(action="unload", path="/path/to/patch.dylib")
 # Returns: {"status": "ok", "path": "...", "type": "dylib"}
 ```
 
-**Note**: ObjC classes registered by a bundle can't be fully unloaded from the
-runtime. Dylibs can be unloaded via `dlclose` if no symbols are still referenced.
+For legacy images, `unload` deactivates their registered RPC methods and removes
+the image from the active list. The native image stays loaded until FCP restarts:
+existing swizzles, timers, and observers can still execute. Restart FCP to fully
+remove the plugin or reload the same image. Pinned SDK v2 images cannot be
+deactivated.
 
 ### List loaded plugins
 
@@ -570,7 +551,7 @@ debug.loadPlugin(action="list")
    debug.loadPlugin(action="load", path="/tmp/patch.dylib")
    ```
 4. Test the change
-5. Unload when done:
+5. Restart FCP to remove the patch. To deactivate only its RPC methods:
    ```python
    debug.loadPlugin(action="unload", path="/tmp/patch.dylib")
    ```
@@ -593,8 +574,10 @@ debug.observeNotification(action="add", name="FFEffectsChangedNotification")
 debug.observeNotification(action="add", name="*", logObject=True)
 ```
 
-**Warning**: Wildcard observation generates high volume. Use for short discovery
-sessions, then switch to specific notification names.
+**Warning**: Wildcard observation generates high volume. Use it for short
+discovery sessions, then switch to specific names. Under load, diagnostic events
+can be dropped. `logObject=True` includes the posting object as a string, finite
+number, or class name. String-keyed `userInfo` entries use the same format.
 
 ### Notification events
 
@@ -609,7 +592,7 @@ Connected clients receive:
     "timestamp": 1743811200.123,
     "objectClass": "FFEffectStack",
     "userInfo": {
-      "FFEffectAlertTypeKey": "0"
+      "FFEffectAlertTypeKey": 0
     }
   }
 }
@@ -672,8 +655,11 @@ timeline.directAction(action="retimeBladeSpeedPreset")
 # Reverse clip
 timeline.directAction(action="retimeReverse")
 
-# Set interpolation on retime segments
-timeline.directAction(action="retimeSetInterpolation", interpolation="optical")
+# Set the curve between speed segments: linear (0), smoothBezier (1), smoothTransition (2)
+timeline.directAction(action="retimeSetInterpolation", interpolation="smoothBezier")
+
+# Set frame sampling to Optical Flow, if supported by this Final Cut Pro version
+timeline.directAction(action="retimeSetInterpolation", interpolation="opticalFlow")  # "optical" also works
 ```
 
 ### Markers
@@ -966,9 +952,8 @@ debug.crashHandler(action="install")
 # 2. Try the operation
 timeline.directAction(action="retimeHoldPreset")
 
-# 3. If it crashes, on next launch check the log
-debug.crashHandler(action="getLog")
-# Shows: exception name, reason, full call stack
+# 3. If it crashes, read ~/Library/Logs/SpliceKit/splicekit.log
+# After relaunch, the previous session is in splicekit.previous.log.
 ```
 
 ### Hot-patch a fix without restarting FCP
@@ -990,9 +975,7 @@ clang -dynamiclib -framework Foundation -undefined dynamic_lookup \
 ```python
 # 2. Load into running FCP
 debug.loadPlugin(action="load", path="/tmp/fix.dylib")
-# 3. Test
-# 4. Unload
-debug.loadPlugin(action="unload", path="/tmp/fix.dylib")
+# 3. Test, then restart FCP to remove the patch.
 ```
 
 ### Find hidden feature flags

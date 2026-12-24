@@ -165,9 +165,10 @@ typedef struct { int64_t value; int32_t timescale; uint32_t flags; int64_t epoch
     };
 
     for (SpliceKitSection *sec in _sections) {
+        if (sec == _dragGhostSection && _dragInsertIndex != NSNotFound) continue;
         CGFloat x1 = [self xForTime:sec.startTime];
         CGFloat x2 = [self xForTime:sec.endTime];
-        if (x2 < 0 || x1 > bounds.size.width) continue;
+        if (!isfinite(x1) || !isfinite(x2) || x2 < 0 || x1 > bounds.size.width) continue;
         x1 = MAX(x1, 0);
         x2 = MIN(x2, bounds.size.width);
         CGFloat width = x2 - x1;
@@ -184,7 +185,8 @@ typedef struct { int64_t value; int32_t timescale; uint32_t flags; int64_t epoch
 
             CGContextSaveGState(cgCtx);
             CGRect cgRect = CGRectMake(x1, 1, width, bounds.size.height - 2);
-            CGPathRef roundedPath = CGPathCreateWithRoundedRect(cgRect, 3, 3, NULL);
+            CGFloat radius = MIN(3.0, width / 2.0);
+            CGPathRef roundedPath = CGPathCreateWithRoundedRect(cgRect, radius, radius, NULL);
             CGContextAddPath(cgCtx, roundedPath);
             CGContextSetRGBFillColor(cgCtx, cr, cg2, cb, 0.5);
             CGContextFillPath(cgCtx);
@@ -223,14 +225,15 @@ typedef struct { int64_t value; int32_t timescale; uint32_t flags; int64_t epoch
 
     // During a move drag: draw the ghost (transparent copy) at the cursor position
     // and a yellow insertion line showing where it will land
-    if (_isDragging && _dragGhostSection) {
+    if (_isDragging && _dragGhostSection && _dragInsertIndex != NSNotFound &&
+        [_sections indexOfObjectIdenticalTo:_dragGhostSection] != NSNotFound) {
         CGContextRef cgCtx = [[NSGraphicsContext currentContext] CGContext];
         if (cgCtx) {
             // Compute ghost dimensions
             double ghostDur = _dragGhostSection.endTime - _dragGhostSection.startTime;
             double tpp = [self timePerPixelSeconds];
-            if (tpp <= 0) tpp = 0.05;
-            CGFloat ghostW = MAX(10, (CGFloat)(ghostDur / tpp));
+            if (!isfinite(tpp) || tpp <= 0) tpp = 0.05;
+            CGFloat ghostW = MIN(bounds.size.width, MAX(10, (CGFloat)(ghostDur / tpp)));
             CGFloat ghostX = _dragGhostX - _dragAnchorOffset;
 
             // Draw ghost section (semi-transparent)
@@ -271,11 +274,13 @@ typedef struct { int64_t value; int32_t timescale; uint32_t flags; int64_t epoch
 
             // Draw insertion line at the target position
             CGFloat insertX = 0;
-            if (_dragInsertIndex != NSNotFound) {
-                if (_dragInsertIndex < _sections.count) {
-                    insertX = [self xForTime:_sections[_dragInsertIndex].startTime];
-                } else if (_sections.count > 0) {
-                    insertX = [self xForTime:_sections.lastObject.endTime];
+            if (_dragInsertIndex < _sections.count && _sections[_dragInsertIndex] != _dragGhostSection) {
+                insertX = [self xForTime:_sections[_dragInsertIndex].startTime];
+            } else {
+                for (SpliceKitSection *section in [_sections reverseObjectEnumerator]) {
+                    if (section == _dragGhostSection) continue;
+                    insertX = [self xForTime:section.endTime];
+                    break;
                 }
             }
 

@@ -11,12 +11,44 @@ extern NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params);
 extern NSDictionary *SpliceKit_handlePlayback(NSDictionary *params);
 
 NSString *FCPPaletteEffectName(NSString *name) {
-    if ([name isKindOfClass:[NSString class]] &&
-        ([name caseInsensitiveCompare:@"Keyer"] == NSOrderedSame ||
-         [name caseInsensitiveCompare:@"Chroma Keyer"] == NSOrderedSame)) {
+    name = SpliceKit_jsonString(name);
+    if (name && ([name caseInsensitiveCompare:@"Keyer"] == NSOrderedSame ||
+                 [name caseInsensitiveCompare:@"Chroma Keyer"] == NSOrderedSame)) {
         return @"Green Screen Keyer";
     }
     return name;
+}
+
+static const NSUInteger kPaletteActionBudget = 2000;
+
+static NSUInteger FCPPaletteActionCount(id value) {
+    double count = SpliceKit_jsonNumber(value).doubleValue;
+    return count >= 1 && count <= kPaletteActionBudget && count == trunc(count) ? (NSUInteger)count : 0;
+}
+
+BOOL FCPPaletteActionIsValid(NSDictionary *action) {
+    if (![action isKindOfClass:[NSDictionary class]]) return NO;
+    NSString *type = SpliceKit_jsonString(action[@"type"] ?: @"timeline");
+    if (!type.length || (action[@"repeat"] && !FCPPaletteActionCount(action[@"repeat"]))) return NO;
+
+    if ([type isEqualToString:@"repeat_pattern"]) {
+        NSArray *innerActions = action[@"actions"];
+        return FCPPaletteActionCount(action[@"count"]) &&
+            [innerActions isKindOfClass:[NSArray class]] && innerActions.count > 0;
+    }
+    if ([type isEqualToString:@"seek"]) return SpliceKit_jsonNumber(action[@"seconds"]) != nil;
+    if ([type isEqualToString:@"effect"] || [type isEqualToString:@"transition"]) {
+        return SpliceKit_jsonString(action[@"name"]).length > 0;
+    }
+    if ([type isEqualToString:@"menu"]) {
+        NSArray *path = action[@"path"];
+        if (![path isKindOfClass:[NSArray class]] || !path.count) return NO;
+        for (id component in path) {
+            if (!SpliceKit_jsonString(component).length) return NO;
+        }
+        return YES;
+    }
+    return SpliceKit_jsonString(action[@"action"]).length > 0;
 }
 
 @implementation SpliceKitCommandPalette (Execution)
@@ -40,7 +72,7 @@ NSString *FCPPaletteEffectName(NSString *name) {
 
     // Don't hide palette for browse commands — they repopulate it
     if ([cmd.type isEqualToString:@"transition_browse"]) {
-        [self enterTransitionBrowseMode];
+        [self executeCommand:cmd.action type:cmd.type];
         return;
     }
     if ([cmd.type isEqualToString:@"effect_browse"]) {
@@ -62,8 +94,8 @@ NSString *FCPPaletteEffectName(NSString *name) {
     [self performAnimatedExecutionForCommand:cmd];
 }
 
-- (NSDictionary *)executeCommand:(NSString *)action type:(NSString *)type {
-    __block NSDictionary *result = nil;
+- (NSDictionary *)dispatchCommand:(NSString *)action type:(NSString *)type {
+    NSDictionary *result = nil;
 
     if ([type isEqualToString:@"timeline"]) {
         result = SpliceKit_handleTimelineAction(@{@"action": action});
@@ -134,17 +166,15 @@ NSString *FCPPaletteEffectName(NSString *name) {
         extern NSDictionary *SpliceKit_handleEffectsApply(NSDictionary *params);
         result = SpliceKit_handleEffectsApply(@{@"name": action});
     } else if ([type isEqualToString:@"subject_stabilize"]) {
-        // Run on background thread — tracking takes time
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            extern NSDictionary *SpliceKit_handleSubjectStabilize(NSDictionary *params);
-            NSDictionary *r = SpliceKit_handleSubjectStabilize(@{});
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (r[@"error"]) {
-                    SpliceKit_log(@"[Stabilize] Error: %@", r[@"error"]);
-                } else {
-                    SpliceKit_log(@"[Stabilize] Complete: %@ keyframes applied", r[@"keyframesApplied"]);
-                }
-            });
+            NSDictionary *response = SpliceKit_handleRequest(@{@"method": @"stabilize.subject", @"params": @{}});
+            NSDictionary *r = response[@"result"];
+            NSString *error = response[@"error"][@"message"] ?: r[@"error"];
+            if (error || !r) {
+                SpliceKit_log(@"[Stabilize] Error: %@", error ?: @"No stabilization result");
+            } else {
+                SpliceKit_log(@"[Stabilize] Complete: %@ keyframes applied", r[@"keyframesApplied"]);
+            }
         });
         result = @{@"action": action, @"status": @"started"};
     } else if ([type isEqualToString:@"silence_options"]) {
@@ -320,103 +350,99 @@ NSString *FCPPaletteEffectName(NSString *name) {
         result = @{@"error": [NSString stringWithFormat:@"Unknown command type: %@", type]};
     }
 
-    SpliceKit_log(@"Command palette executed: %@ (%@) -> %@", action, type,
-                  result[@"error"] ?: @"ok");
     return result;
+}
+
+- (NSDictionary *)executeCommand:(NSString *)action type:(NSString *)type {
+    if (!SpliceKit_jsonString(action).length) return @{@"error": @"A nonempty command action is required"};
+    if (!SpliceKit_jsonString(type).length) return @{@"error": @"A nonempty command type is required"};
+    NSDictionary *result;
+    @try {
+        result = [self dispatchCommand:action type:type];
+    } @catch (NSException *e) {
+        result = @{@"error": e.reason ?: e.name};
+    }
+    SpliceKit_log(@"Command palette executed: %@ (%@) -> %@", action, type, result[@"error"] ?: @"ok");
+    return result;
+}
+
+- (void)executeActionList:(NSArray<NSDictionary *> *)actions
+               remaining:(NSUInteger *)remaining depth:(NSUInteger)depth {
+    for (NSDictionary *action in actions) {
+        if (*remaining == 0) return;
+        --*remaining;
+        @try {
+            if (!FCPPaletteActionIsValid(action)) continue;
+            NSString *type = action[@"type"] ?: @"timeline";
+            NSString *name = action[@"action"];
+
+            if ([type isEqualToString:@"repeat_pattern"]) {
+                if (depth >= 15) continue;
+                NSUInteger count = FCPPaletteActionCount(action[@"count"]);
+                for (NSUInteger i = 0; i < count && *remaining > 0; i++) {
+                    [self executeActionList:action[@"actions"] remaining:remaining depth:depth + 1];
+                }
+                continue;
+            }
+
+            if ([type isEqualToString:@"seek"]) {
+                extern NSDictionary *SpliceKit_handlePlaybackSeek(NSDictionary *params);
+                SpliceKit_handlePlaybackSeek(@{@"seconds": action[@"seconds"]});
+                continue;
+            }
+
+            if ([type isEqualToString:@"effect"]) {
+                if ([self executeCommand:@"selectClipAtPlayhead" type:@"timeline"][@"error"]) continue;
+                [NSThread sleepForTimeInterval:0.1];
+                [self executeCommand:FCPPaletteEffectName(action[@"name"]) type:@"effect_apply_by_name"];
+                continue;
+            }
+
+            if ([type isEqualToString:@"transition"]) {
+                extern NSDictionary *SpliceKit_handleTransitionsApply(NSDictionary *params);
+                NSDictionary *result = SpliceKit_handleTransitionsApply(@{@"name": action[@"name"]});
+                SpliceKit_log(@"AI applied transition: %@ -> %@", action[@"name"], result[@"error"] ?: @"ok");
+                continue;
+            }
+
+            if ([type isEqualToString:@"menu"]) {
+                extern NSDictionary *SpliceKit_handleMenuExecute(NSDictionary *params);
+                NSArray *menuPath = action[@"path"];
+                NSDictionary *result = SpliceKit_handleMenuExecute(@{@"menuPath": menuPath});
+                SpliceKit_log(@"AI executed menu: %@ -> %@", [menuPath componentsJoinedByString:@" > "], result);
+                continue;
+            }
+
+            NSUInteger repeats = MIN(FCPPaletteActionCount(action[@"repeat"] ?: @1), *remaining + 1);
+            *remaining -= repeats - 1;
+            if (repeats > 1 && [type isEqualToString:@"playback"] &&
+                ([name isEqualToString:@"nextFrame"] || [name isEqualToString:@"prevFrame"] ||
+                 [name isEqualToString:@"nextFrame10"] || [name isEqualToString:@"prevFrame10"])) {
+                NSDictionary *step = @{@"type": type, @"action": name, @"repeat": @(repeats)};
+                NSDictionary *response = SpliceKit_handleRequest(@{
+                    @"method": @"timeline.batchActions", @"params": @{@"actions": @[step]},
+                });
+                NSArray<NSDictionary *> *errors = response[@"result"][@"errors"];
+                SpliceKit_log(@"Command palette executed: %@ x%lu (%@) -> %@", name, (unsigned long)repeats, type,
+                              response[@"error"][@"message"] ?: errors.firstObject[@"error"] ?: @"ok");
+                continue;
+            }
+
+            for (NSUInteger i = 0; i < repeats; i++) {
+                if ([self executeCommand:name type:type][@"error"]) break;
+                if (i + 1 < repeats) [NSThread sleepForTimeInterval:0.03];
+            }
+        } @catch (NSException *e) {
+            SpliceKit_log(@"[Palette AI] Skipped action: %@", e.reason ?: e.name);
+        }
+    }
 }
 
 - (void)executeAIResults:(NSArray<NSDictionary *> *)actions {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        [self executeActionList:actions];
+        NSUInteger remaining = kPaletteActionBudget;
+        [self executeActionList:actions remaining:&remaining depth:0];
     });
-}
-
-- (void)executeActionList:(NSArray<NSDictionary *> *)actions {
-    for (NSDictionary *action in actions) {
-        NSString *type = action[@"type"] ?: @"timeline";
-        NSString *name = action[@"action"];
-        NSNumber *repeatCount = action[@"repeat"];
-
-        // Handle repeat_pattern: loop through inner actions N times
-        if ([type isEqualToString:@"repeat_pattern"]) {
-            int patternCount = [action[@"count"] intValue];
-            NSArray *innerActions = action[@"actions"];
-            if (patternCount > 0 && [innerActions isKindOfClass:[NSArray class]]) {
-                SpliceKit_log(@"Executing repeat_pattern x%d (%lu inner actions)",
-                              patternCount, (unsigned long)innerActions.count);
-                for (int p = 0; p < patternCount; p++) {
-                    [self executeActionList:innerActions];
-                }
-            }
-            continue;
-        }
-
-        // Handle seek: {"type":"seek","seconds":3.0}
-        if ([type isEqualToString:@"seek"]) {
-            NSNumber *secs = action[@"seconds"];
-            if (secs) {
-                extern NSDictionary *SpliceKit_handlePlaybackSeek(NSDictionary *params);
-                SpliceKit_handlePlaybackSeek(@{@"seconds": secs});
-            }
-            continue;
-        }
-
-        // Handle effect apply: {"type":"effect","name":"Green Screen Keyer"}
-        if ([type isEqualToString:@"effect"]) {
-            NSString *effectName = FCPPaletteEffectName(action[@"name"]);
-            if (effectName) {
-                // Select clip first
-                [self executeCommand:@"selectClipAtPlayhead" type:@"timeline"];
-                [NSThread sleepForTimeInterval:0.1];
-                // Apply the effect
-                [self executeCommand:effectName type:@"effect_apply_by_name"];
-            }
-            continue;
-        }
-
-        // Handle transition apply: {"type":"transition","name":"Flow"}
-        if ([type isEqualToString:@"transition"]) {
-            NSString *transitionName = action[@"name"];
-            if (transitionName) {
-                extern NSDictionary *SpliceKit_handleTransitionsApply(NSDictionary *params);
-                SpliceKit_handleTransitionsApply(@{@"name": transitionName});
-                SpliceKit_log(@"AI applied transition: %@", transitionName);
-            }
-            continue;
-        }
-
-        // Handle menu command: {"type":"menu","path":["File","New","Project..."]}
-        if ([type isEqualToString:@"menu"]) {
-            NSArray *menuPath = action[@"path"];
-            if ([menuPath isKindOfClass:[NSArray class]] && menuPath.count > 0) {
-                extern NSDictionary *SpliceKit_handleMenuExecute(NSDictionary *params);
-                NSDictionary *result = SpliceKit_handleMenuExecute(@{@"menuPath": menuPath});
-                SpliceKit_log(@"AI executed menu: %@ -> %@", [menuPath componentsJoinedByString:@" > "], result);
-            }
-            continue;
-        }
-
-        int repeats = repeatCount ? repeatCount.intValue : 1;
-        if (repeats > 1 && [type isEqualToString:@"playback"] &&
-            ([name isEqualToString:@"nextFrame"] || [name isEqualToString:@"prevFrame"] ||
-             [name isEqualToString:@"nextFrame10"] || [name isEqualToString:@"prevFrame10"])) {
-            NSDictionary *step = @{@"type": type, @"action": name, @"repeat": @(repeats)};
-            NSDictionary *response = SpliceKit_handleRequest(@{
-                @"method": @"timeline.batchActions", @"params": @{@"actions": @[step]},
-            });
-            NSArray<NSDictionary *> *errors = response[@"result"][@"errors"];
-            SpliceKit_log(@"Command palette executed: %@ x%d (%@) -> %@", name, repeats, type,
-                          response[@"error"][@"message"] ?: errors.firstObject[@"error"] ?: @"ok");
-            continue;
-        }
-
-        for (int i = 0; i < repeats; i++) {
-            [self executeCommand:name type:type];
-            if (repeats > 1 && i < repeats - 1) {
-                [NSThread sleepForTimeInterval:0.03];
-            }
-        }
-    }
 }
 
 @end

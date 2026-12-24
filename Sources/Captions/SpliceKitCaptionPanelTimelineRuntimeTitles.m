@@ -306,7 +306,7 @@ static NSDictionary *SpliceKitCaption_storylineVerification(id storyline) {
     SEL effectSel = NSSelectorFromString(@"effect");
     id effect = [firstTitle respondsToSelector:effectSel] ? ((id (*)(id, SEL))objc_msgSend)(firstTitle, effectSel) : nil;
     NSAttributedString *actualText = SpliceKitCaption_effectFieldAttributedText(effect);
-    NSFont *font = [actualText attribute:NSFontAttributeName atIndex:0 effectiveRange:NULL];
+    NSFont *font = actualText.length ? [actualText attribute:NSFontAttributeName atIndex:0 effectiveRange:NULL] : nil;
     return @{
         @"text": [actualText.string copy] ?: @"",
         @"fontSize": @(font.pointSize),
@@ -315,29 +315,22 @@ static NSDictionary *SpliceKitCaption_storylineVerification(id storyline) {
     };
 }
 
-- (NSDictionary *)addCaptionTitlesDirectlyToTimeline {
-    SpliceKitCaptionStyle *s = self.style;
-    NSArray<NSDictionary *> *runtimeEntries = [self runtimeEntriesForStyle:s];
-    int fdN = MAX(self.fdNum, 1), fdD = MAX(self.fdDen, 1);
-    CMTime frame = CMTimeMake(fdN, fdD);
-    double frameDuration = (double)fdN / fdD;
+- (NSDictionary *)addCaptionTitlesWithEntries:(NSArray<NSDictionary *> *)runtimeEntries
+                                       style:(SpliceKitCaptionStyle *)s frame:(CMTime)frame yOffset:(CGFloat)yOffset {
+    if (runtimeEntries.count == 0) return @{@"error": @"No non-empty caption segments to insert"};
+    int fdN = (int)frame.value, fdD = frame.timescale;
+    double frameDuration = CMTimeGetSeconds(frame);
     BOOL needsPosition = (s.position != SpliceKitCaptionPositionCenter || s.customYOffset != 0);
-    CGFloat yOffset = needsPosition ? [self yOffsetForStyle:s] : 0;
-
     __block NSUInteger removedExistingCaptionCollections = 0;
     __block NSUInteger titleCount = 0;
-    __block NSDictionary *verification = nil;
-    __block NSString *error = @"Final Cut Pro is busy and did not start the edit";
+    __block id connectedStoryline = nil;
 
-    SpliceKit_executeOnMainThread(^{
-        __block id connectedStoryline = nil;
-        error = SpliceKit_performTimelineEdit(@"Add Captions", ^NSString *(__unused id timeline, id sequence, id root) {
+    NSString *error = SpliceKit_performTimelineEdit(@"Add Captions",
+        ^NSString *(__unused id timeline, id sequence, id root) {
             removedExistingCaptionCollections = SpliceKitCaption_removeExistingCaptionStorylines(
                 sequence, SpliceKitLegacyCaptionStorylineName());
             removedExistingCaptionCollections += SpliceKitCaption_removeExistingCaptionStorylines(
                 sequence, kSpliceKitCaptionStorylineName);
-            if (runtimeEntries.count == 0) return @"No non-empty caption segments to insert";
-
             id prototype = SpliceKit_newTitlePrototype(kSpliceKitRuntimeCaptionTemplateMatch, frame);
             if (!prototype) return @"Failed to create the caption title prototype";
 
@@ -354,7 +347,7 @@ static NSDictionary *SpliceKitCaption_storylineVerification(id storyline) {
 
             // Keep the original template attributes, not the previous caption's first run.
             NSAttributedString *template = SpliceKitCaption_effectFieldAttributedText(effect);
-            NSDictionary *templateAttrs = [[template attributesAtIndex:0 effectiveRange:NULL] copy];
+            NSDictionary *templateAttrs = template.length ? [[template attributesAtIndex:0 effectiveRange:NULL] copy] : nil;
 
             Class collectionClass = objc_getClass("FFAnchoredCollection");
             SEL initSel = NSSelectorFromString(@"initWithDisplayName:");
@@ -425,11 +418,14 @@ static NSDictionary *SpliceKitCaption_storylineVerification(id storyline) {
             if (!connectError) connectedStoryline = storyline;
             return connectError;
         });
-
-        if (!error) verification = SpliceKitCaption_storylineVerification(connectedStoryline);
-    });
-
     if (error) return @{@"error": error};
+
+    NSDictionary *verification = nil;
+    @try {
+        verification = SpliceKitCaption_storylineVerification(connectedStoryline);
+    } @catch (NSException *e) {
+        SpliceKit_log(@"[Captions] Verification failed: %@", e.reason);
+    }
 
     SpliceKit_log(@"[Captions] Added %lu styled titles, verified %lu connected, removed %lu previous storylines",
                   (unsigned long)titleCount, [verification[@"connectedTitleCount"] unsignedLongValue],
@@ -440,7 +436,7 @@ static NSDictionary *SpliceKitCaption_storylineVerification(id storyline) {
         @"message": [NSString stringWithFormat:@"Added %lu captions to timeline", (unsigned long)titleCount],
         @"importMethod": @"directStoryline",
         @"textAppliedCount": @(titleCount),
-        @"verification": verification,
+        @"verification": verification ?: @{},
     } mutableCopy];
     if (removedExistingCaptionCollections > 0) {
         result[@"removedExistingCaptionCollections"] = @(removedExistingCaptionCollections);

@@ -4,62 +4,9 @@
 //
 
 #import "SpliceKitBRAWSettingsHudInternal.h"
+#import "SpliceKitTimelineEdit.h"
 
-static void SpliceKitBRAWHudForceRefresh(id asset) {
-    if (!asset) return;
-    // Defer ALL invalidation calls. -[FFAsset invalidate] takes the
-    // FFSharedLock write lock by way of -[FFAnchoredSequence _actionBeginEditing].
-    // If we're called inline from a slider action that's already inside an
-    // active edit-action context (FCP's own NSControl gesture handler holds
-    // a sequence write lock while dispatching the action), invalidate will
-    // try to begin a NESTED edit action, fail to re-acquire the same lock,
-    // and deadlock waiting on a pthread condvar. We saw this in the
-    // 2026-04-17 15:53 crash report (faulting thread 0, _writeLock at +368).
-    //
-    // dispatch_async(main) lets the current action context unwind first;
-    // when our refresh fires the next runloop tick, the lock is free and
-    // invalidate cleanly begins its own action.
-    // Use ONLY the light-touch -invalidateSourceRange: refresh. The heavier
-    // -[FFAsset invalidate] and -[FFAnchoredSequence forcePlayerContextChangeForSequence]
-    // cascaded into FFSourceVideoEffect._invalidateCachedMD5: which then
-    // crashed on FFSynchronizable::Lock() against a nil object — see crash
-    // 2026-04-17 16:44:35 (EXC_BAD_ACCESS at 0x70 from
-    // SpliceKitBRAWHudForceRefresh deferred block).
-    //
-    // FCP's own -[FFAsset setRawProcessorSettings:] (which we call right
-    // before this) already invalidates internal state enough to trigger a
-    // re-decode on the next frame request. invalidateSourceRange: is the
-    // belt-and-suspenders nudge — safe and sufficient.
-    id retainedAsset = asset;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        SEL invalidateRange = NSSelectorFromString(@"invalidateSourceRange:");
-        if ([retainedAsset respondsToSelector:invalidateRange]) {
-            CMTimeRange fullRange = CMTimeRangeMake(kCMTimeZero, kCMTimePositiveInfinity);
-            ((void (*)(id, SEL, CMTimeRange))objc_msgSend)(retainedAsset, invalidateRange, fullRange);
-        }
-    });
-}
-
-#pragma mark - Undo helper
-
-// We deliberately do NOT wrap settings commits in FFEditActionMgr begin/end
-// scopes. Two reasons:
-//   1. Slider events from NSControl are already dispatched inside FCP's own
-//      action context (NSGestureRecognizer holds a sequence write lock while
-//      sending). Nesting a begin/end inside that context caused
-//      -[FFAsset invalidate] to deadlock on FFSharedLock — see crash report
-//      2026-04-17 15:53 at /Users/briantate/Library/Logs/DiagnosticReports.
-//   2. -[FFAsset setRawProcessorSettings:] already triggers FCP's internal
-//      undo coordination via the per-asset KVO + invalidation path. We don't
-//      need to redundantly wrap it.
-//
-// If we ever need explicit "Modify BRAW Settings" undo grouping, it should be
-// done via FFAsset's own undoRegisterRedoWithTarget pattern, not by opening
-// a top-level edit action that conflicts with the in-flight gesture.
-static inline void SpliceKitBRAWHudRunInUndoAction(NSString *label, void (^block)(void)) {
-    (void)label;
-    block();
-}
+static const NSUInteger kSpliceKitBRAWMaxPersistRetries = 4;
 
 @implementation SpliceKitBRAWSettingsHud (Edits)
 
@@ -165,10 +112,8 @@ static inline void SpliceKitBRAWHudRunInUndoAction(NSString *label, void (^block
 }
 
 - (void)resetAllPressed:(id)sender {
-    SpliceKitBRAWHudRunInUndoAction(@"Reset BRAW Settings", ^{
-        self.adjustmentInfo = [SpliceKitBRAWAdjustmentInfo infoWithSettings:nil];
-        [self writeSettingsToAssetAndCache];
-    });
+    self.adjustmentInfo = [SpliceKitBRAWAdjustmentInfo infoWithSettings:nil];
+    [self writeSettingsToAssetAndCache];
     [self refreshControlValues];
 }
 
@@ -177,28 +122,13 @@ static inline void SpliceKitBRAWHudRunInUndoAction(NSString *label, void (^block
 }
 
 - (void)commitValue:(id)value forKey:(NSString *)key {
-    NSTimeInterval t0 = [NSDate timeIntervalSinceReferenceDate];
-
     SpliceKitBRAWControlDescriptor *descriptor = nil;
     for (SpliceKitBRAWControlDescriptor *d in SpliceKitBRAWBuildDescriptors()) {
         if ([d.key isEqualToString:key]) { descriptor = d; break; }
     }
 
-    SpliceKitBRAWHudRunInUndoAction(@"Modify BRAW Settings", ^{
-        self.adjustmentInfo = [self.adjustmentInfo infoBySetting:key value:value];
-        [self writeSettingsToAssetAndCache];
-    });
-
-    NSTimeInterval t1 = [NSDate timeIntervalSinceReferenceDate];
-    FILE *f = fopen("/tmp/splicekit-braw.log", "a");
-    if (f) {
-        fprintf(f, "%s [perf] commitValue %s=%s sliderChanged→cacheWritten=%.1fms\n",
-            [NSDate date].description.UTF8String,
-            key.UTF8String,
-            [value description].UTF8String,
-            (t1 - t0) * 1000);
-        fclose(f);
-    }
+    self.adjustmentInfo = [self.adjustmentInfo infoBySetting:key value:value];
+    [self writeSettingsToAssetAndCache];
 
     // Live readout update without rebuilding the whole grid. String popups
     // don't show a numeric readout — leave the readout empty.
@@ -211,76 +141,76 @@ static inline void SpliceKitBRAWHudRunInUndoAction(NSString *label, void (^block
 }
 
 - (void)writeSettingsToAssetAndCache {
-    // PART 1 — live cache write (every tick)
-    //
-    // The host-side BRAW decoder reads SpliceKitBRAWRAWSettingsMap per decode
-    // job. Writing here is cheap, NSLock-protected, and never races with FCP's
-    // own state. The viewer reflects the change on the next decoded frame.
-    if (_currentPath.length > 0) {
-        NSDictionary *settings = _adjustmentInfo.settings;
-        if (settings.count > 0) {
-            SpliceKitBRAW_SetRAWSettingsForPath((__bridge CFStringRef)_currentPath,
-                                                (__bridge CFDictionaryRef)settings);
-        } else {
-            SpliceKitBRAW_SetRAWSettingsForPath((__bridge CFStringRef)_currentPath, NULL);
-        }
-    }
+    if (!self.currentAsset || _currentPath.length == 0) return;
 
-    // PART 2 — coalesced asset persistence (~150ms after last edit)
-    //
-    // Writing FFAsset.rawProcessorSettings on every slider tick caused a
-    // crash (BG thumbnail thread reading FFAsset._copyVideoOverridesDict
-    // raced our dict swap; objc_retain'd a freed value — see crash 2026-04-17
-    // 15:31 + 15:58 at /Users/briantate/Library/Logs/DiagnosticReports/).
-    // The race is a pre-existing FCP issue but we trigger it by mutating at
-    // every continuous-slider tick. The OLD VT-RAW path didn't hit it because
-    // FCP itself drove the writes inside its own action context.
-    //
-    // Fix: coalesce. Bump a generation counter, schedule a delayed dispatch;
-    // when it fires, only run if generation hasn't moved. Slider drags cancel
-    // pending writes and only the final value gets persisted.
+    // The decoder cache is safe to update during a drag; the asset is not.
+    [self updateDecoderSettingsCache];
+    self.persistRetriesRemaining = kSpliceKitBRAWMaxPersistRetries;
     [self schedulePersistAssetWrite];
 }
 
-// Generation counter to coalesce asset writes during slider drags. Each
-// schedulePersistAssetWrite bumps this; the deferred block only runs if
-// no newer write came in. 350ms delay is long enough that the slider's
-// continuous events all settle on the same generation, but short enough
-// that the user perceives "instant" persistence after they release the
-// mouse.
+- (void)updateDecoderSettingsCache {
+    if (_currentPath.length == 0) return;
+    NSDictionary *settings = _adjustmentInfo.settings;
+    SpliceKitBRAW_SetRAWSettingsForPath((__bridge CFStringRef)_currentPath,
+        settings.count > 0 ? (__bridge CFDictionaryRef)settings : NULL);
+}
+
 - (void)schedulePersistAssetWrite {
-    static NSUInteger sGeneration = 0;
-    NSUInteger myGen = ++sGeneration;
+    self.persistPending = YES;
+    NSUInteger generation = ++self.persistGeneration;
     __weak SpliceKitBRAWSettingsHud *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        if (myGen != sGeneration) return; // newer write coalesced this one
-        [weakSelf persistAssetSettingsNow];
+        SpliceKitBRAWSettingsHud *hud = weakSelf;
+        if (hud.persistPending && hud.persistGeneration == generation) [hud persistAssetSettingsNow];
     });
 }
 
 - (void)persistAssetSettingsNow {
-    if (!_currentAsset || ![_currentAsset respondsToSelector:@selector(setRawProcessorSettings:)]) return;
-    NSTimeInterval t0 = [NSDate timeIntervalSinceReferenceDate];
-    id base = nil;
-    if ([_currentAsset respondsToSelector:@selector(rawProcessorSettings)]) {
-        base = ((id (*)(id, SEL))objc_msgSend)(_currentAsset, @selector(rawProcessorSettings));
+    id asset = self.currentAsset;
+    id library = self.currentLibrary;
+    NSString *failure;
+    if (!library || ![asset respondsToSelector:@selector(setRawProcessorSettings:)]) {
+        failure = @"The BRAW asset is no longer available";
+    } else if ((failure = SpliceKit_openEditError(asset))) {
+        if (self.persistRetriesRemaining > 0) {
+            self.persistRetriesRemaining--;
+            [self schedulePersistAssetWrite];
+            return;
+        }
+    } else {
+        failure = SpliceKit_performLibraryEdit(asset, @"Modify BRAW Settings", ^NSString *{
+            id base = [asset respondsToSelector:@selector(rawProcessorSettings)]
+                ? ((id (*)(id, SEL))objc_msgSend)(asset, @selector(rawProcessorSettings)) : nil;
+            NSDictionary *baseDict = [base isKindOfClass:[NSDictionary class]] ? base : nil;
+            NSDictionary *settings = [self.adjustmentInfo mergedIntoRawProcessorSettings:baseDict];
+            ((void (*)(id, SEL, id))objc_msgSend)(asset, @selector(setRawProcessorSettings:), settings);
+            return nil;
+        });
     }
-    NSDictionary *baseDict = [base isKindOfClass:[NSDictionary class]] ? base : nil;
-    NSDictionary *merged = [_adjustmentInfo mergedIntoRawProcessorSettings:baseDict];
-    ((void (*)(id, SEL, id))objc_msgSend)(_currentAsset,
-                                          @selector(setRawProcessorSettings:),
-                                          merged);
-    NSTimeInterval t1 = [NSDate timeIntervalSinceReferenceDate];
-    SpliceKitBRAWHudForceRefresh(_currentAsset);
-    NSTimeInterval t2 = [NSDate timeIntervalSinceReferenceDate];
-    FILE *f = fopen("/tmp/splicekit-braw.log", "a");
-    if (f) {
-        fprintf(f, "%s [perf] persistAsset setRPS=%.1fms forceRefresh-dispatch=%.1fms\n",
-            [NSDate date].description.UTF8String,
-            (t1 - t0) * 1000, (t2 - t1) * 1000);
-        fclose(f);
+
+    self.persistPending = NO;
+    if (failure) {
+        SpliceKit_log(@"[BRAW] Cannot save settings: %@", failure);
+        [self reloadAdjustmentInfoFromAsset];
+        [self updateDecoderSettingsCache];
+        [self refreshControlValues];
+        return;
     }
+
+    // The setter does not invalidate rendered frames. Wait until the edit is closed.
+    __weak id savedAsset = asset;
+    __weak id savedLibrary = library;
+    SpliceKit_executeOnMainThreadAsync(^{
+        id asset = savedAsset;
+        id library = savedLibrary;
+        SEL invalidate = @selector(invalidateSourceRange:);
+        if (library && ![self.closingLibraries containsObject:library] && [asset respondsToSelector:invalidate]) {
+            CMTimeRange range = CMTimeRangeMake(kCMTimeZero, kCMTimePositiveInfinity);
+            ((void (*)(id, SEL, CMTimeRange))objc_msgSend)(asset, invalidate, range);
+        }
+    });
 }
 
 @end

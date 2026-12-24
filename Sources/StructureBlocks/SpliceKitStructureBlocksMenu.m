@@ -50,31 +50,40 @@ static id SB_findTextChannel(id generator) {
 }
 
 // Apply a new font color to a structure block generator
-static void SB_applyColorToGenerator(id generator, CGFloat r, CGFloat g, CGFloat b) {
+static NSString *SB_applyColorToGenerator(id generator, NSDictionary *preset) {
     id textChannel = SB_findTextChannel(generator);
-    if (!textChannel) return;
-
     SEL getAttrSel = NSSelectorFromString(@"attributedString");
-    if (![textChannel respondsToSelector:getAttrSel]) return;
-    NSAttributedString *existing = ((id (*)(id, SEL))objc_msgSend)(textChannel, getAttrSel);
-    if (!existing || existing.length == 0) return;
-
-    NSString *text = existing.string;
-    NSColor *newColor = [NSColor colorWithSRGBRed:r green:g blue:b alpha:1.0];
-
-    NSMutableDictionary *attrs = [NSMutableDictionary dictionary];
-    // Preserve existing font
-    NSDictionary *existingAttrs = [existing attributesAtIndex:0 effectiveRange:NULL];
-    if (existingAttrs[NSFontAttributeName]) attrs[NSFontAttributeName] = existingAttrs[NSFontAttributeName];
-    else attrs[NSFontAttributeName] = [NSFont boldSystemFontOfSize:36];
-    attrs[NSForegroundColorAttributeName] = newColor;
-
-    NSAttributedString *newAttr = [[NSAttributedString alloc] initWithString:text attributes:attrs];
-
     SEL setAttrSel = NSSelectorFromString(@"setAttributedString:");
-    if ([textChannel respondsToSelector:setAttrSel]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(textChannel, setAttrSel, newAttr);
+    if (![textChannel respondsToSelector:getAttrSel] || ![textChannel respondsToSelector:setAttrSel])
+        return @"The structure block does not have editable text";
+    NSAttributedString *existing = ((id (*)(id, SEL))objc_msgSend)(textChannel, getAttrSel);
+    if (existing.length == 0) return @"The structure block has no text";
+
+    NSColor *color = [NSColor colorWithSRGBRed:[preset[@"r"] doubleValue]
+                                        green:[preset[@"g"] doubleValue]
+                                         blue:[preset[@"b"] doubleValue] alpha:1.0];
+    NSMutableAttributedString *updated = [existing mutableCopy];
+    [updated addAttribute:NSForegroundColorAttributeName value:color range:NSMakeRange(0, updated.length)];
+    ((void (*)(id, SEL, id))objc_msgSend)(textChannel, setAttrSel, updated);
+    return nil;
+}
+
+static BOOL SB_containsStructureGenerator(id sequence, id generator) {
+    if (!generator) return NO;
+    id primary = ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject));
+    NSArray *items = ((id (*)(id, SEL))objc_msgSend)(primary, @selector(containedItems));
+    Class collectionClass = objc_getClass("FFAnchoredCollection");
+    for (id item in items) {
+        if (![item respondsToSelector:@selector(anchoredItems)]) continue;
+        for (id anchored in ((id (*)(id, SEL))objc_msgSend)(item, @selector(anchoredItems))) {
+            if (![anchored isKindOfClass:collectionClass]) continue;
+            NSString *name = SpliceKit_jsonString(((id (*)(id, SEL))objc_msgSend)(anchored, @selector(displayName)));
+            if (![name isEqualToString:kStructureStorylineName]) continue;
+            NSArray *contents = ((id (*)(id, SEL))objc_msgSend)(anchored, @selector(containedItems));
+            if (contents && [contents indexOfObjectIdenticalTo:generator] != NSNotFound) return YES;
+        }
     }
+    return NO;
 }
 
 // --- Context menu target (handles color change actions) ---
@@ -85,10 +94,6 @@ static void SB_applyColorToGenerator(id generator, CGFloat r, CGFloat g, CGFloat
 
 @implementation SpliceKitStructureMenuHandler
 
-{
-    id _targetGenerator;
-}
-
 + (instancetype)shared {
     static SpliceKitStructureMenuHandler *instance;
     static dispatch_once_t onceToken;
@@ -96,19 +101,20 @@ static void SB_applyColorToGenerator(id generator, CGFloat r, CGFloat g, CGFloat
     return instance;
 }
 
-- (void)setTargetGenerator:(id)gen { _targetGenerator = gen; }
-
 - (void)changeColor:(NSMenuItem *)sender {
-    if (!_targetGenerator) return;
-    NSDictionary *preset = sender.representedObject;
-    if (!preset) return;
-
-    CGFloat r = [preset[@"r"] doubleValue];
-    CGFloat g = [preset[@"g"] doubleValue];
-    CGFloat b = [preset[@"b"] doubleValue];
-    SB_applyColorToGenerator(_targetGenerator, r, g, b);
-    SpliceKit_log(@"[Structure] Changed block color to %@ (%.1f, %.1f, %.1f)",
-                  preset[@"name"], r, g, b);
+    @try {
+        NSDictionary *choice = sender.representedObject;
+        id generator = choice[@"generator"];
+        NSDictionary *preset = choice[@"preset"];
+        NSString *error = SpliceKit_performTimelineEdit(@"Change Structure Block Color",
+            ^NSString *(__unused id timeline, id sequence, __unused id root) {
+                if (!SB_containsStructureGenerator(sequence, generator)) return @"The structure block is no longer in the timeline";
+                return SB_applyColorToGenerator(generator, preset);
+            });
+        if (error) SpliceKit_log(@"[Structure] %@", error);
+    } @catch (NSException *e) {
+        SpliceKit_log(@"[Structure] Could not change the block color: %@", e.reason);
+    }
 }
 
 @end
@@ -116,52 +122,16 @@ static void SB_applyColorToGenerator(id generator, CGFloat r, CGFloat g, CGFloat
 // --- TLKTimelineView menuForEvent: swizzle ---
 static IMP sOrigMenuForEvent = NULL;
 
-// Check if a clicked item belongs to the structure storyline
-static id SB_findStructureGeneratorAtClick(id timelineView, NSEvent *event) {
-    // Get the timeline module and check selected items
-    id tm = SpliceKit_getActiveTimelineModule();
-    if (!tm) return nil;
-
-    SEL selItemsSel = NSSelectorFromString(@"selectedItems");
-    if (![tm respondsToSelector:selItemsSel]) return nil;
-    NSArray *selectedItems = ((id (*)(id, SEL))objc_msgSend)(tm, selItemsSel);
-    if (![selectedItems isKindOfClass:[NSArray class]] || selectedItems.count == 0) return nil;
-
-    // Check if any selected item is a generator inside our structure storyline
-    SEL displayNameSel = NSSelectorFromString(@"displayName");
-    SEL parentSel = NSSelectorFromString(@"anchoredToObject");
-    for (id item in selectedItems) {
-        NSString *className = NSStringFromClass([item class]) ?: @"";
-        if (![className containsString:@"Generator"]) continue;
-
-        // Walk up to find the parent storyline
-        if ([item respondsToSelector:parentSel]) {
-            id parent = ((id (*)(id, SEL))objc_msgSend)(item, parentSel);
-            // The parent might be a collection (our storyline) or a clip in the primary
-            // Check if the parent collection is our structure storyline
-            while (parent) {
-                NSString *pClass = NSStringFromClass([parent class]) ?: @"";
-                if ([pClass containsString:@"Collection"]) {
-                    @try {
-                        if ([parent respondsToSelector:displayNameSel]) {
-                            id name = ((id (*)(id, SEL))objc_msgSend)(parent, displayNameSel);
-                            if ([name isKindOfClass:[NSString class]] &&
-                                [name isEqualToString:kStructureStorylineName]) {
-                                return item;
-                            }
-                        }
-                    } @catch (NSException *e) {}
-                }
-                // Walk up further
-                if ([parent respondsToSelector:parentSel]) {
-                    id nextParent = ((id (*)(id, SEL))objc_msgSend)(parent, parentSel);
-                    if (nextParent == parent) break; // avoid infinite loop
-                    parent = nextParent;
-                } else {
-                    break;
-                }
-            }
-        }
+static id SB_selectedStructureGenerator(void) {
+    id timeline = SpliceKit_getActiveTimelineModule();
+    SEL selectedSel = NSSelectorFromString(@"selectedItems");
+    if (![timeline respondsToSelector:selectedSel]) return nil;
+    NSArray *selected = ((id (*)(id, SEL))objc_msgSend)(timeline, selectedSel);
+    if (![selected isKindOfClass:[NSArray class]] || selected.count == 0) return nil;
+    id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
+    for (id item in selected) {
+        if ([NSStringFromClass([item class]) containsString:@"Generator"] &&
+            SB_containsStructureGenerator(sequence, item)) return item;
     }
     return nil;
 }
@@ -172,15 +142,9 @@ static NSMenu *SB_swizzled_menuForEvent(id self, SEL _cmd, NSEvent *event) {
         ? ((NSMenu *(*)(id, SEL, NSEvent *))sOrigMenuForEvent)(self, _cmd, event)
         : nil;
 
-    // Check if we right-clicked a structure block
-    id structGen = SB_findStructureGeneratorAtClick(self, event);
-    if (structGen) {
-        [[SpliceKitStructureMenuHandler shared] setTargetGenerator:structGen];
-
-        if (!menu) menu = [[NSMenu alloc] initWithTitle:@""];
-
-        // Add separator if menu already has items
-        if (menu.numberOfItems > 0) [menu addItem:[NSMenuItem separatorItem]];
+    @try {
+        id structGen = SB_selectedStructureGenerator();
+        if (!structGen) return menu;
 
         // Add "Section Color" submenu
         NSMenuItem *colorItem = [[NSMenuItem alloc] initWithTitle:@"Section Color"
@@ -193,26 +157,28 @@ static NSMenu *SB_swizzled_menuForEvent(id self, SEL _cmd, NSEvent *event) {
                                                           action:@selector(changeColor:)
                                                    keyEquivalent:@""];
             item.target = [SpliceKitStructureMenuHandler shared];
-            item.representedObject = preset;
+            item.representedObject = @{@"preset": preset, @"generator": structGen};
 
-            // Create a color swatch image for the menu item
-            NSImage *swatch = [[NSImage alloc] initWithSize:NSMakeSize(14, 14)];
-            [swatch lockFocus];
-            NSColor *c = [NSColor colorWithSRGBRed:[preset[@"r"] doubleValue]
-                                             green:[preset[@"g"] doubleValue]
-                                              blue:[preset[@"b"] doubleValue]
-                                             alpha:1.0];
-            [c setFill];
-            [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(1, 1, 12, 12)
-                                            xRadius:2 yRadius:2] fill];
-            [swatch unlockFocus];
-            item.image = swatch;
+            NSColor *color = [NSColor colorWithSRGBRed:[preset[@"r"] doubleValue]
+                                                green:[preset[@"g"] doubleValue]
+                                                 blue:[preset[@"b"] doubleValue] alpha:1.0];
+            item.image = [NSImage imageWithSize:NSMakeSize(14, 14) flipped:NO
+                                drawingHandler:^BOOL(NSRect rect) {
+                [color setFill];
+                [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(rect, 1, 1)
+                                                 xRadius:2 yRadius:2] fill];
+                return YES;
+            }];
 
             [colorMenu addItem:item];
         }
 
         colorItem.submenu = colorMenu;
+        if (!menu) menu = [[NSMenu alloc] initWithTitle:@""];
+        if (menu.numberOfItems > 0) [menu addItem:[NSMenuItem separatorItem]];
         [menu addItem:colorItem];
+    } @catch (NSException *e) {
+        SpliceKit_log(@"[Structure] Could not extend the context menu: %@", e.reason);
     }
 
     return menu;
@@ -232,7 +198,9 @@ void SpliceKit_installStructureBlockContextMenu(void) {
         return;
     }
 
-    sOrigMenuForEvent = method_getImplementation(m);
+    IMP original = method_getImplementation(m);
+    if (original == (IMP)SB_swizzled_menuForEvent) return;
+    sOrigMenuForEvent = original;
     method_setImplementation(m, (IMP)SB_swizzled_menuForEvent);
     SpliceKit_log(@"[Structure] Installed TLKTimelineView menuForEvent: swizzle for section colors");
 }

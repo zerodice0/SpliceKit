@@ -8,16 +8,8 @@
 #if SPLICEKIT_HAS_BRAW_SDK
 
 static int kSpliceKitBRAWWorkQueueSpecificKey = 0;
-static void SpliceKitBRAWHostInvalidateEntry(NSString *path);
 
 namespace {
-
-static NSLock *SpliceKitBRAWHostClipLock() {
-    static NSLock *lock;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ lock = [[NSLock alloc] init]; });
-    return lock;
-}
 
 static NSMutableDictionary<NSString *, NSValue *> *SpliceKitBRAWHostClipMap() {
     static NSMutableDictionary *map;
@@ -33,9 +25,7 @@ SpliceKitBRAWHostClipEntry *SpliceKitBRAWHostAcquireEntry(NSString *path, std::s
         error = "empty path";
         return nullptr;
     }
-    [SpliceKitBRAWHostClipLock() lock];
     NSValue *boxed = SpliceKitBRAWHostClipMap()[path];
-    [SpliceKitBRAWHostClipLock() unlock];
     if (boxed) {
         return static_cast<SpliceKitBRAWHostClipEntry *>([boxed pointerValue]);
     }
@@ -121,65 +111,39 @@ SpliceKitBRAWHostClipEntry *SpliceKitBRAWHostAcquireEntry(NSString *path, std::s
         SpliceKitBRAWTrace([NSString stringWithFormat:@"[host-decode] immersive clip detected for %@", path]);
     }
     entry->callback = new SpliceKitBRAWHostDecodeCallback();
-    codec->SetCallback(entry->callback);
-
-    [SpliceKitBRAWHostClipLock() lock];
-    // Check again in case another thread inserted one in the meantime.
-    NSValue *existing = SpliceKitBRAWHostClipMap()[path];
-    if (existing) {
-        auto *other = static_cast<SpliceKitBRAWHostClipEntry *>([existing pointerValue]);
-        // Tear down the entry we just built; use the existing one.
-        if (entry->immersiveClip) entry->immersiveClip->Release();
-        if (entry->audioClip) entry->audioClip->Release();
-        if (entry->clip) entry->clip->Release();
-        if (entry->config) entry->config->Release();
-        if (entry->codec) entry->codec->Release();
-        if (entry->factory) entry->factory->Release();
-        entry->path = nil;
-        delete entry->callback;
-        delete entry;
-        [SpliceKitBRAWHostClipLock() unlock];
-        return other;
+    if (codec->SetCallback(entry->callback) != S_OK) {
+        SpliceKitBRAWHostRetireEntry(entry);
+        error = "SetCallback failed";
+        return nullptr;
     }
     SpliceKitBRAWHostClipMap()[path] = [NSValue valueWithPointer:entry];
-    [SpliceKitBRAWHostClipLock() unlock];
 
     SpliceKitBRAWTrace([NSString stringWithFormat:@"[host-decode] opened clip %@", path]);
     return entry;
 }
 
-namespace {
-
-static void SpliceKitBRAWHostReleaseEntry(NSString *path) {
-    if (path.length == 0) return;
-    [SpliceKitBRAWHostClipLock() lock];
-    NSValue *boxed = SpliceKitBRAWHostClipMap()[path];
-    [SpliceKitBRAWHostClipMap() removeObjectForKey:path];
-    [SpliceKitBRAWHostClipLock() unlock];
-    if (!boxed) return;
-    auto *entry = static_cast<SpliceKitBRAWHostClipEntry *>([boxed pointerValue]);
-    if (!entry) return;
-    entry->callback->Unbind();
-    if (entry->codec) entry->codec->FlushJobs();
-    if (entry->immersiveClip) entry->immersiveClip->Release();
-    if (entry->audioClip) entry->audioClip->Release();
-    if (entry->clip) entry->clip->Release();
-    if (entry->config) entry->config->Release();
-    if (entry->codec) entry->codec->Release();
-    if (entry->factory) entry->factory->Release();
-    entry->path = nil;
-    delete entry->callback;
-    delete entry;
-    SpliceKitBRAWTrace([NSString stringWithFormat:@"[host-decode] released clip %@", path]);
+void SpliceKitBRAWHostRetireEntry(SpliceKitBRAWHostClipEntry *entry) {
+    NSString *path = entry->path;
+    if (SpliceKitBRAWHostClipMap()[path].pointerValue == entry) {
+        [SpliceKitBRAWHostClipMap() removeObjectForKey:path];
+    }
+    // A stalled volume can block the SDK drain. The retired codec is never reused.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        entry->codec->FlushJobs();
+        entry->codec->SetCallback(nullptr);
+        if (entry->immersiveClip) entry->immersiveClip->Release();
+        if (entry->audioClip) entry->audioClip->Release();
+        entry->clip->Release();
+        if (entry->config) entry->config->Release();
+        entry->codec->Release();
+        entry->factory->Release();
+        delete entry->callback;
+        delete entry;
+        SpliceKitBRAWTrace([NSString stringWithFormat:@"[host-decode] released clip %@", path]);
+    });
 }
 
-} // namespace
-
-// Dedicated serial queue for all BRAW SDK calls. The SDK's worker threads
-// appear to be sensitive to the thread context that issues jobs — calling
-// from VT worker threads triggers PAC-style failures in VTable dispatch.
-// Serializing on a single queue (our own thread) produces a stable context
-// that matches the one the probe uses successfully.
+// Serialize the cache and job submission; VT-thread submission has crashed in SDK dispatch.
 dispatch_queue_t SpliceKitBRAWWorkQueue(void) {
     static dispatch_queue_t queue;
     static dispatch_once_t once;
@@ -193,30 +157,6 @@ dispatch_queue_t SpliceKitBRAWWorkQueue(void) {
     return queue;
 }
 
-static void SpliceKitBRAWHostInvalidateEntryNow(NSString *path) {
-    if (path.length == 0) return;
-    [SpliceKitBRAWHostClipLock() lock];
-    BOOL hasEntry = (SpliceKitBRAWHostClipMap()[path] != nil);
-    [SpliceKitBRAWHostClipLock() unlock];
-    if (!hasEntry) return;
-    SpliceKitBRAWTrace([NSString stringWithFormat:@"[host-decode] invalidating clip %@", path]);
-    SpliceKitBRAWHostReleaseEntry(path);
-}
-
-static void SpliceKitBRAWHostInvalidateEntry(NSString *path) {
-    if (path.length == 0) return;
-
-    dispatch_queue_t queue = SpliceKitBRAWWorkQueue();
-    NSString *pathCopy = [path copy];
-    if (dispatch_get_specific(&kSpliceKitBRAWWorkQueueSpecificKey)) {
-        SpliceKitBRAWHostInvalidateEntryNow(pathCopy);
-        return;
-    }
-
-    dispatch_sync(queue, ^{
-        SpliceKitBRAWHostInvalidateEntryNow(pathCopy);
-    });
-}
 
 BlackmagicRawResolutionScale SpliceKitBRAWScaleForHint(uint32_t scaleHint) {
     switch (scaleHint) {
@@ -285,39 +225,38 @@ SPLICEKIT_BRAW_EXTERN_C BOOL SpliceKitBRAW_GetScaledDimensions(CFStringRef pathR
     return ok;
 }
 
-// Probe the SDK at the given scale by decoding frame 0 once. Used by the
-// shim path when a clip's native resolution exceeds Metal's 16384 texture
-// cap and we need to know what a smaller scale actually produces. The probe
-// bypasses the blit path (destPixelBuffer=nullptr) so it only pays for the
-// CPU-bytes copy, not a Metal blit.
+// Probe SDK dimensions without copying the decoded pixels.
 BOOL SpliceKitBRAWProbeScaledDimsForPath(NSString *path,
                                                 BlackmagicRawResolutionScale scale,
                                                 uint32_t *outW, uint32_t *outH) {
-    std::string err;
-    SpliceKitBRAWHostClipEntry *entry = SpliceKitBRAWHostAcquireEntry(path, err);
-    if (!entry || !entry->clip) return NO;
-    SpliceKitBRAWHostDecodeContext ctx;
-    ctx.scale = scale;
-    ctx.format = blackmagicRawResourceFormatBGRAU8;
-    ctx.destPixelBuffer = nullptr;
-    if (!SpliceKitBRAWRunDecodeJob(entry, ctx, 0, -1)) return NO;
-    if (ctx.width == 0 || ctx.height == 0) return NO;
-    if (outW) *outW = ctx.width;
-    if (outH) *outH = ctx.height;
-    return YES;
+    __block BOOL ok = NO;
+    dispatch_block_t work = ^{
+        std::string error;
+        SpliceKitBRAWHostClipEntry *entry = SpliceKitBRAWHostAcquireEntry(path, error);
+        if (!entry) return;
+        auto context = std::make_shared<SpliceKitBRAWHostDecodeContext>();
+        context->scale = scale;
+        context->format = blackmagicRawResourceFormatBGRAU8;
+        context->dimensionsOnly = true;
+        if (!SpliceKitBRAWRunDecodeJob(entry, context, 0, -1)) return;
+        if (outW) *outW = context->width;
+        if (outH) *outH = context->height;
+        ok = YES;
+    };
+    if (dispatch_get_specific(&kSpliceKitBRAWWorkQueueSpecificKey)) work();
+    else dispatch_sync(SpliceKitBRAWWorkQueue(), work);
+    return ok;
 }
 
 SPLICEKIT_BRAW_EXTERN_C void SpliceKitBRAW_ReleaseClip(CFStringRef pathRef) {
     if (!pathRef) return;
-    // Serialize release through the same work queue that runs decode jobs so a
-    // VT-thread release can't tear down the callback/clip while the work queue
-    // is mid-Unbind (std::mutex::lock() in Unbind() throws system_error when
-    // the mutex has been freed underneath it — that's the SIGABRT we hit
-    // previously on a Metal-pipeline decode).
     NSString *path = (__bridge NSString *)pathRef;
-    dispatch_sync(SpliceKitBRAWWorkQueue(), ^{
-        SpliceKitBRAWHostReleaseEntry(path);
-    });
+    dispatch_block_t work = ^{
+        auto *entry = static_cast<SpliceKitBRAWHostClipEntry *>(SpliceKitBRAWHostClipMap()[path].pointerValue);
+        if (entry) SpliceKitBRAWHostRetireEntry(entry);
+    };
+    if (dispatch_get_specific(&kSpliceKitBRAWWorkQueueSpecificKey)) work();
+    else dispatch_async(SpliceKitBRAWWorkQueue(), work);
 }
 
 #endif

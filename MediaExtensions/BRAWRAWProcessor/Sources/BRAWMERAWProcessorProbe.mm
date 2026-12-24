@@ -4,6 +4,7 @@
 //
 
 #import "BRAWMERAWProcessorInternal.h"
+#include <memory>
 
 namespace {
 
@@ -142,8 +143,24 @@ static void BRAWMERAWApplyFrameAttributeSeed(IBlackmagicRawFrameProcessingAttrib
 
 class BRAWMERAWFrameProbeCallback final : public IBlackmagicRawCallback {
 public:
-    explicit BRAWMERAWFrameProbeCallback(BRAWMERAWProbeResult *probeResult)
-    : _probeResult(probeResult), _semaphore(dispatch_semaphore_create(0)) {}
+    explicit BRAWMERAWFrameProbeCallback(const BRAWMERAWProbeResult &seed)
+    : _semaphore(dispatch_semaphore_create(0))
+    {
+        _frameResult.iso = seed.iso;
+        _frameResult.kelvin = seed.kelvin;
+        _frameResult.tint = seed.tint;
+        _frameResult.exposure = seed.exposure;
+    }
+
+    void copyFrameResultTo(BRAWMERAWProbeResult &result) const
+    {
+        result.frameRead = _frameResult.frameRead;
+        result.iso = _frameResult.iso;
+        result.kelvin = _frameResult.kelvin;
+        result.tint = _frameResult.tint;
+        result.exposure = _frameResult.exposure;
+        result.error = _frameResult.error;
+    }
 
     dispatch_semaphore_t semaphore() const
     {
@@ -152,20 +169,20 @@ public:
 
     void ReadComplete(IBlackmagicRawJob *job, HRESULT result, IBlackmagicRawFrame *frame) override
     {
-        _probeResult->frameRead = (result == S_OK && frame);
+        _frameResult.frameRead = (result == S_OK && frame);
         if (result == S_OK && frame) {
             IBlackmagicRawFrameProcessingAttributes *attributes = nullptr;
             if (frame->CloneFrameProcessingAttributes(&attributes) == S_OK && attributes) {
-                BRAWMERAWApplyFrameAttributeSeed(attributes, blackmagicRawFrameProcessingAttributeISO, &_probeResult->iso);
-                BRAWMERAWApplyFrameAttributeSeed(attributes, blackmagicRawFrameProcessingAttributeWhiteBalanceKelvin, &_probeResult->kelvin);
-                BRAWMERAWApplyFrameAttributeSeed(attributes, blackmagicRawFrameProcessingAttributeWhiteBalanceTint, &_probeResult->tint);
-                BRAWMERAWApplyFrameAttributeSeed(attributes, blackmagicRawFrameProcessingAttributeExposure, &_probeResult->exposure);
+                BRAWMERAWApplyFrameAttributeSeed(attributes, blackmagicRawFrameProcessingAttributeISO, &_frameResult.iso);
+                BRAWMERAWApplyFrameAttributeSeed(attributes, blackmagicRawFrameProcessingAttributeWhiteBalanceKelvin, &_frameResult.kelvin);
+                BRAWMERAWApplyFrameAttributeSeed(attributes, blackmagicRawFrameProcessingAttributeWhiteBalanceTint, &_frameResult.tint);
+                BRAWMERAWApplyFrameAttributeSeed(attributes, blackmagicRawFrameProcessingAttributeExposure, &_frameResult.exposure);
                 attributes->Release();
-            } else if (_probeResult->error.empty()) {
-                _probeResult->error = "CloneFrameProcessingAttributes failed";
+            } else {
+                _frameResult.error = "CloneFrameProcessingAttributes failed";
             }
-        } else if (_probeResult->error.empty()) {
-            _probeResult->error = "CreateJobReadFrame failed";
+        } else {
+            _frameResult.error = "CreateJobReadFrame failed";
         }
 
         if (job) {
@@ -187,7 +204,7 @@ public:
     ULONG STDMETHODCALLTYPE Release(void) override { return 1; }
 
 private:
-    BRAWMERAWProbeResult *_probeResult;
+    BRAWMERAWProbeResult _frameResult;
     dispatch_semaphore_t _semaphore;
 };
 
@@ -218,8 +235,9 @@ BOOL BRAWMERAWProbeSDK(NSString *clipPath, BRAWMERAWProbeResult *probeResult)
     IBlackmagicRawClipProcessingAttributes *clipAttributes = nullptr;
     IBlackmagicRawJob *readJob = nullptr;
     BOOL success = NO;
+    bool submitted = false;
 
-    BRAWMERAWFrameProbeCallback callback(probeResult);
+    std::shared_ptr<BRAWMERAWFrameProbeCallback> callback;
 
     do {
         HRESULT status = factory->CreateCodec(&codec);
@@ -258,7 +276,8 @@ BOOL BRAWMERAWProbeSDK(NSString *clipPath, BRAWMERAWProbeResult *probeResult)
             }
         }
 
-        status = codec->SetCallback(&callback);
+        callback = std::make_shared<BRAWMERAWFrameProbeCallback>(*probeResult);
+        status = codec->SetCallback(callback.get());
         if (status != S_OK) {
             probeResult->error = [[SpliceKitBRAW::DescribeHRESULT(status) stringByAppendingString:@" SetCallback failed"] UTF8String];
             break;
@@ -276,33 +295,31 @@ BOOL BRAWMERAWProbeSDK(NSString *clipPath, BRAWMERAWProbeResult *probeResult)
             break;
         }
 
-        if (dispatch_semaphore_wait(callback.semaphore(), dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC))) != 0) {
+        readJob = nullptr;
+        submitted = true;
+        if (dispatch_semaphore_wait(callback->semaphore(), dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) != 0) {
             probeResult->error = "CreateJobReadFrame timed out";
             break;
         }
 
+        callback->copyFrameResultTo(*probeResult);
         success = probeResult->clipOpened;
     } while (false);
 
-cleanup:
-    if (clipAttributes) {
-        clipAttributes->Release();
-    }
-    if (readJob && !probeResult->frameRead) {
-        readJob->Release();
-    }
-    if (clip) {
-        clip->Release();
-    }
-    if (configuration) {
-        configuration->Release();
-    }
-    if (codec) {
-        codec->Release();
-    }
-    if (factory) {
+    if (clipAttributes) clipAttributes->Release();
+    if (readJob) readJob->Release();
+
+    dispatch_block_t releaseSDK = ^{
+        if (submitted) codec->FlushJobs();
+        if (codec) codec->SetCallback(nullptr);
+        if (clip) clip->Release();
+        if (configuration) configuration->Release();
+        if (codec) codec->Release();
         factory->Release();
-    }
+        (void)callback; // Keep the callback alive through SDK teardown.
+    };
+    if (submitted) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), releaseSDK);
+    else releaseSDK();
     return success;
 #endif
 }

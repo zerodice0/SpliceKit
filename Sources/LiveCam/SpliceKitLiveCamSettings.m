@@ -25,7 +25,7 @@ static NSString * const kLiveCamSaturationKey = @"SpliceKitLiveCam.Saturation";
 static NSString * const kLiveCamTemperatureKey = @"SpliceKitLiveCam.Temperature";
 static NSString * const kLiveCamSharpnessKey = @"SpliceKitLiveCam.Sharpness";
 static NSString * const kLiveCamGlowKey = @"SpliceKitLiveCam.Glow";
-NSString * const kLiveCamTimestampOverlayKey = @"SpliceKitLiveCam.TimestampOverlay";
+static NSString * const kLiveCamTimestampOverlayKey = @"SpliceKitLiveCam.TimestampOverlay";
 static NSString * const kLiveCamBackgroundModeKey = @"SpliceKitLiveCam.BackgroundMode";
 static NSString * const kLiveCamBackgroundColorKey = @"SpliceKitLiveCam.BackgroundColor";
 static NSString * const kLiveCamBackgroundEdgeSoftnessKey = @"SpliceKitLiveCam.BackgroundEdgeSoftness";
@@ -45,7 +45,55 @@ NSString *SpliceKitLiveCamTrimmedString(id value) {
         stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
+@interface SpliceKitLiveCamCaptureSettings ()
+- (instancetype)initWithPanel:(SpliceKitLiveCamPanel *)panel
+                     previous:(SpliceKitLiveCamCaptureSettings *)previous;
+@end
+
+@implementation SpliceKitLiveCamCaptureSettings
+
+- (instancetype)initWithPanel:(SpliceKitLiveCamPanel *)panel
+                     previous:(SpliceKitLiveCamCaptureSettings *)previous {
+    self = [super init];
+    if (!self) return nil;
+
+    _preset = [panel selectedPreset];
+    _adjustments = [panel.adjustments copy];
+    _backgroundMode = [panel selectedBackgroundMode];
+    if (_backgroundMode == SpliceKitLiveCamBackgroundModeGreenScreen) {
+        NSString *colorKey = [panel selectedBackgroundColorKey];
+        _transparentBackground = [colorKey isEqualToString:@"transparent"];
+        if (!_transparentBackground) _backgroundColor = SpliceKitLiveCamBackgroundCIColor(colorKey);
+    }
+    NSString *qualityKey = SpliceKitLiveCamString(panel.backgroundQualityPopup.selectedItem.representedObject);
+    _segmentationQuality = SpliceKitLiveCamSegmentationQualityBalanced;
+    if ([qualityKey isEqualToString:@"fast"]) _segmentationQuality = SpliceKitLiveCamSegmentationQualityFast;
+    else if ([qualityKey isEqualToString:@"accurate"]) _segmentationQuality = SpliceKitLiveCamSegmentationQualityAccurate;
+    _maskRevision = previous.maskRevision + (!previous || _backgroundMode != previous.backgroundMode ||
+                                              _segmentationQuality != previous.segmentationQuality);
+    _edgeSoftness = panel.backgroundEdgeSlider.doubleValue;
+    _refinement = panel.backgroundRefinementSlider.doubleValue;
+    _choke = panel.backgroundChokeSlider.doubleValue;
+    _spill = panel.backgroundSpillSlider.doubleValue;
+    _wrap = panel.backgroundWrapSlider.doubleValue;
+    _mirrored = panel.mirrorCheckbox.state == NSControlStateValueOn;
+    _muted = panel.muteCheckbox.state == NSControlStateValueOn;
+    _timestampOverlay = panel.timestampOverlayCheckbox.state == NSControlStateValueOn;
+    return self;
+}
+
+@end
+
 @implementation SpliceKitLiveCamPanel (Settings)
+
+- (void)publishCaptureSettings {
+    // Only main publishes; both capture queues take a retained snapshot under the lock.
+    SpliceKitLiveCamCaptureSettings *settings = [[SpliceKitLiveCamCaptureSettings alloc]
+        initWithPanel:self previous:self.captureSettings];
+    @synchronized (self) {
+        self.captureSettings = settings;
+    }
+}
 
 - (void)loadDefaults {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -204,10 +252,6 @@ NSString *SpliceKitLiveCamTrimmedString(id value) {
     NSString *savedBgQuality = [defaults stringForKey:kLiveCamBackgroundQualityKey] ?: @"balanced";
     NSInteger qIdx = [self.backgroundQualityPopup indexOfItemWithRepresentedObject:savedBgQuality];
     [self.backgroundQualityPopup selectItemAtIndex:(qIdx >= 0 ? qIdx : 1)];
-    SpliceKitLiveCamSegmentationQuality q = SpliceKitLiveCamSegmentationQualityBalanced;
-    if ([savedBgQuality isEqualToString:@"fast"]) q = SpliceKitLiveCamSegmentationQualityFast;
-    else if ([savedBgQuality isEqualToString:@"accurate"]) q = SpliceKitLiveCamSegmentationQualityAccurate;
-    self.segmentationEngine.quality = q;
 
     self.mirrorCheckbox.state = [defaults objectForKey:kLiveCamMirrorKey]
         ? ([defaults boolForKey:kLiveCamMirrorKey] ? NSControlStateValueOn : NSControlStateValueOff)

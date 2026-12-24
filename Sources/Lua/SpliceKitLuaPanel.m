@@ -227,32 +227,8 @@ NSFont *SpliceKitLuaPanel_monoFont(CGFloat size) {
     });
 }
 
-// Check if Lua code is a complete chunk (no unclosed blocks)
 - (BOOL)isComplete:(NSString *)code {
-    if (!SpliceKitLua_isInitialized()) return YES;
-    // Try to compile: if it fails with <eof> in the error, it's incomplete
-    NSDictionary *result = SpliceKitLua_execute(
-        [NSString stringWithFormat:@"return load(%@)", [self luaQuote:code]]);
-    // If load() returned nil + error containing <eof>, it's incomplete
-    NSString *output = result[@"output"];
-    NSString *error = result[@"error"];
-    if (error && [error containsString:@"<eof>"]) return NO;
-    if (output && [output containsString:@"<eof>"]) return NO;
-    return YES;
-}
-
-- (NSString *)luaQuote:(NSString *)s {
-    // Use long string literals to avoid escaping issues
-    // Find the right level of = signs
-    NSString *delim = @"[[";
-    NSString *endDelim = @"]]";
-    int level = 0;
-    while ([s containsString:endDelim]) {
-        level++;
-        delim = [NSString stringWithFormat:@"[%@[", [@"" stringByPaddingToLength:level withString:@"=" startingAtIndex:0]];
-        endDelim = [NSString stringWithFormat:@"]%@]", [@"" stringByPaddingToLength:level withString:@"=" startingAtIndex:0]];
-    }
-    return [NSString stringWithFormat:@"%@%@%@", delim, s, endDelim];
+    return SpliceKitLua_isComplete(code);
 }
 
 // ============================================================================
@@ -329,9 +305,17 @@ NSFont *SpliceKitLuaPanel_monoFont(CGFloat size) {
 
 - (void)resetClicked:(id)sender {
     (void)sender;
-    SpliceKitLua_reset();
-    [self appendOutput:@"--- VM reset ---\n"
-                 color:[NSColor colorWithRed:1.0 green:0.8 blue:0.3 alpha:1.0]];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *result = SpliceKitLua_resetResult();
+        SpliceKit_executeOnMainThreadAsync(^{
+            if (result[@"error"]) {
+                [self appendExecutionResult:result sourceLabel:@"reset"];
+            } else {
+                [self appendOutput:@"--- VM reset ---\n"
+                             color:[NSColor colorWithRed:1.0 green:0.8 blue:0.3 alpha:1.0]];
+            }
+        });
+    });
 }
 
 - (void)clearClicked:(id)sender {

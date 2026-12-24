@@ -50,6 +50,7 @@ static OSStatus InvalidateDecoder(CMBaseObjectRef object)
     if (!decoder) {
         return paramErr;
     }
+    std::lock_guard<std::mutex> lock(decoder->decodeMutex);
     decoder->CloseRuntime();
     return noErr;
 }
@@ -316,14 +317,20 @@ static Boolean CanAcceptFormatDescription(VTVideoDecoderRef decoderRef, CMVideoF
     // fall back on stale decoder state.
     CFStringRef resolved = ResolveClipPathForFormatDescription(formatDescription);
 
-    if (decoder && decoder->currentPath) {
-        Boolean sameClip = resolved ? CFEqual(resolved, decoder->currentPath) : false;
+    CFStringRef currentPath = nullptr;
+    if (decoder) {
+        std::lock_guard<std::mutex> lock(decoder->decodeMutex);
+        if (decoder->currentPath) currentPath = (CFStringRef)CFRetain(decoder->currentPath);
+    }
+    if (currentPath) {
+        Boolean sameClip = resolved ? CFEqual(resolved, currentPath) : false;
         Log(@"decoder", @"canAccept fcc=%s fd=%p dims=%dx%d resolved=%@ currentPath=%@ -> %s",
             fcc, formatDescription, dims.width, dims.height,
             resolved ? CopyNSString(resolved) : @"<nil>",
-            CopyNSString(decoder->currentPath),
+            CopyNSString(currentPath),
             sameClip ? "accept" : "reject");
         if (resolved) CFRelease(resolved);
+        CFRelease(currentPath);
         return sameClip;
     }
 

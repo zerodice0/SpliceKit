@@ -4,7 +4,7 @@
 //  ObjC return values to JSON.
 //
 
-#import "SpliceKitServerInternal.h"
+#import "SpliceKitRuntimeRPCInternal.h"
 
 #pragma mark - Object Handle System
 //
@@ -26,21 +26,31 @@ NSString *SpliceKit_handlePointerKey(id object) {
     return object ? [NSString stringWithFormat:@"%p", (__bridge void *)object] : nil;
 }
 
-// Must hold sHandleLock. The caller keeps the removed object alive across
-// unlock: releasing an FCP object can run arbitrary deallocation code.
-static id SpliceKit_removeHandleLocked(NSString *handle) {
+// Transfer the map's hold to an explicit +1 before removing it under the lock.
+static CFTypeRef SpliceKit_removeHandleLocked(NSString *handle) {
     id object = sHandleMap[handle];
-    if (!object) return nil;
+    if (!object) return NULL;
+    CFTypeRef retained = CFBridgingRetain(object);
     [sHandlePointerMap removeObjectForKey:[NSValue valueWithPointer:(__bridge void *)object]];
     [sHandleOrder removeObject:handle];
     [sHandleMap removeObjectForKey:handle];
-    return object;
+    return retained;
+}
+
+static void SpliceKit_releaseHandleStorageOnMain(CFTypeRef storage) {
+    if (!storage) return;
+    if ([NSThread isMainThread]) {
+        CFRelease(storage);
+    } else {
+        // Capture only the +1, not a separate ARC reference on the caller's thread.
+        SpliceKit_executeOnMainThreadAsync(^{ CFRelease(storage); });
+    }
 }
 
 NSString *SpliceKit_storeHandle(id object) {
     if (!object) return nil;
     NSValue *pointerKey = [NSValue valueWithPointer:(__bridge void *)object];
-    __attribute__((objc_precise_lifetime)) id evicted = nil;
+    CFTypeRef evicted = NULL;
 
     os_unfair_lock_lock(&sHandleLock);
     if (!sHandleMap) {
@@ -59,11 +69,12 @@ NSString *SpliceKit_storeHandle(id object) {
         [sHandleOrder addObject:handle];
     }
     os_unfair_lock_unlock(&sHandleLock);
+    SpliceKit_releaseHandleStorageOnMain(evicted);
     return handle;
 }
 
 id SpliceKit_resolveHandle(NSString *handleId) {
-    if (!handleId) return nil;
+    if (!SpliceKit_runtimeIsKindOfClass(handleId, [NSString class])) return nil;
     os_unfair_lock_lock(&sHandleLock);
     id object = sHandleMap[handleId];
     os_unfair_lock_unlock(&sHandleLock);
@@ -71,11 +82,13 @@ id SpliceKit_resolveHandle(NSString *handleId) {
 }
 
 BOOL SpliceKit_removeHandle(NSString *handleId) {
-    if (!handleId) return NO;
+    if (!SpliceKit_runtimeIsKindOfClass(handleId, [NSString class])) return NO;
     os_unfair_lock_lock(&sHandleLock);
-    __attribute__((objc_precise_lifetime)) id removed = SpliceKit_removeHandleLocked(handleId);
+    CFTypeRef removed = SpliceKit_removeHandleLocked(handleId);
     os_unfair_lock_unlock(&sHandleLock);
-    return removed != nil;
+    BOOL found = removed != NULL;
+    SpliceKit_releaseHandleStorageOnMain(removed);
+    return found;
 }
 
 void SpliceKit_releaseHandle(NSString *handleId) {
@@ -84,12 +97,14 @@ void SpliceKit_releaseHandle(NSString *handleId) {
 
 NSUInteger SpliceKit_clearHandles(void) {
     os_unfair_lock_lock(&sHandleLock);
-    NSDictionary *removed = sHandleMap;
+    NSUInteger count = sHandleMap.count;
+    CFTypeRef removed = CFBridgingRetain(sHandleMap);
     sHandleMap = nil;
     sHandlePointerMap = nil;
     sHandleOrder = nil;
     os_unfair_lock_unlock(&sHandleLock);
-    return removed.count;
+    SpliceKit_releaseHandleStorageOnMain(removed);
+    return count;
 }
 
 void SpliceKit_releaseAllHandles(void) {
@@ -104,21 +119,24 @@ NSUInteger SpliceKit_handleCount(void) {
 }
 
 NSDictionary *SpliceKit_listHandles(void) {
-    os_unfair_lock_lock(&sHandleLock);
-    NSDictionary *snapshot = [sHandleMap copy];
-    os_unfair_lock_unlock(&sHandleLock);
+    __block NSDictionary *result = @{@"error": @"Final Cut Pro did not list the handles"};
+    SpliceKit_executeOnMainThread(^{
+        os_unfair_lock_lock(&sHandleLock);
+        NSDictionary *snapshot = [sHandleMap copy];
+        os_unfair_lock_unlock(&sHandleLock);
 
-    NSMutableArray *entries = [NSMutableArray arrayWithCapacity:snapshot.count];
-    for (NSString *key in snapshot) {
-        id obj = snapshot[key];
-        NSString *description = [obj description] ?: @"";
-        [entries addObject:@{
-            @"handle": key,
-            @"class": NSStringFromClass([obj class]) ?: @"<unknown>",
-            @"description": description.length > 200 ? [description substringToIndex:200] : description
-        }];
-    }
-    return @{@"handles": entries, @"count": @(snapshot.count)};
+        NSMutableArray *entries = [NSMutableArray arrayWithCapacity:snapshot.count];
+        for (NSString *key in snapshot) {
+            id obj = snapshot[key];
+            [entries addObject:@{
+                @"handle": key,
+                @"class": SpliceKit_runtimeClassName(obj) ?: @"<unknown>",
+                @"description": SpliceKit_runtimeDescription(obj, 200) ?: @""
+            }];
+        }
+        result = @{@"handles": entries, @"count": @(snapshot.count)};
+    });
+    return result;
 }
 
 NSDictionary *SpliceKit_serializeCMTime(SpliceKit_CMTime t) {
@@ -132,11 +150,27 @@ static BOOL SpliceKit_matchesMethodFamily(const char *selectorName, const char *
         !(selectorName[length] >= 'a' && selectorName[length] <= 'z');
 }
 
-SpliceKitReturnOwnership SpliceKit_returnOwnership(id target, SEL selector) {
-    // Runtime type encodings do not expose ownership attributes; use the ARC naming convention.
+static const char *SpliceKit_methodFamilyName(SEL selector) {
     const char *name = sel_getName(selector);
     while (*name == '_') name++;
+    return name;
+}
 
+NSString *SpliceKit_runtimeLifetimeError(SEL selector, const char *returnType) {
+    const char *name = SpliceKit_methodFamilyName(selector);
+    if (*returnType == '@' && SpliceKit_matchesMethodFamily(name, "alloc")) {
+        return @"Refusing alloc without an initializer; call an initialized factory method instead";
+    }
+    if (strcmp(name, "dealloc") == 0 || strcmp(name, "release") == 0 || strcmp(name, "retain") == 0 ||
+        strcmp(name, "autorelease") == 0 || strcmp(name, ".cxx_destruct") == 0) {
+        return @"Refusing to change object ownership through RPC";
+    }
+    return nil;
+}
+
+SpliceKitReturnOwnership SpliceKit_returnOwnership(id target, SEL selector) {
+    // Runtime type encodings do not expose ownership attributes; use the ARC naming convention.
+    const char *name = SpliceKit_methodFamilyName(selector);
     if (SpliceKit_matchesMethodFamily(name, "init") && !object_isClass(target))
         return SpliceKitReturnFromInit;
     if (SpliceKit_matchesMethodFamily(name, "alloc") ||
@@ -147,62 +181,72 @@ SpliceKitReturnOwnership SpliceKit_returnOwnership(id target, SEL selector) {
     return SpliceKitReturnUnretained;
 }
 
-// Takes an NSInvocation that's already been invoked and serializes whatever it returned
-// into a JSON-safe dictionary. Handles objects, primitives, BOOL, CMTime structs, etc.
-// If returnHandle is YES, objects get stored in the handle system instead of stringified.
-id SpliceKit_serializeReturnValue(NSInvocation *invocation, BOOL returnHandle,
-                                         SpliceKitReturnOwnership ownership) {
-    const char *retType = [[invocation methodSignature] methodReturnType];
-    if (retType[0] == 'v') return @{@"result": @"void"};
+static NSDictionary *SpliceKit_serializeInvocation(NSInvocation *invocation, BOOL returnHandle,
+                                                  SpliceKitReturnOwnership ownership, BOOL legacy) {
+    NSMethodSignature *signature = invocation.methodSignature;
+    const char *retType = SpliceKit_runtimeType(signature.methodReturnType);
+    if (*retType == 'v') return @{@"result": @"void"};
 
-    if (retType[0] == '@') {
+    if (*retType == '@') {
         void *rawObject = NULL;
         [invocation getReturnValue:&rawObject];
         // Adopt the method's +1, independently of any reference held by the invocation.
-        id retObj = ownership == SpliceKitReturnUnretained
+        id object = ownership == SpliceKitReturnUnretained
             ? (__bridge id)rawObject : (__bridge_transfer id)rawObject;
-        if (!retObj) return @{@"result": [NSNull null]};
+        if (!object) return @{@"result": [NSNull null]};
+        NSString *className = SpliceKit_runtimeClassName(object);
         if (returnHandle) {
-            NSString *h = SpliceKit_storeHandle(retObj);
-            return @{@"handle": h, @"class": NSStringFromClass([retObj class]),
-                     @"description": [[retObj description] substringToIndex:
-                         MIN((NSUInteger)500, [[retObj description] length])]};
+            return @{@"handle": SpliceKit_storeHandle(object), @"class": className,
+                     @"description": SpliceKit_runtimeDescription(object, 500) ?: @""};
         }
-        return @{@"result": [[retObj description] substringToIndex:
-                     MIN((NSUInteger)2000, [[retObj description] length])],
-                 @"class": NSStringFromClass([retObj class])};
+        return @{@"result": SpliceKit_runtimeDescription(object, legacy ? NSUIntegerMax : 2000) ?: @"<nil description>",
+                 @"class": className};
     }
-    if (retType[0] == 'B' || retType[0] == 'c') {
-        BOOL val; [invocation getReturnValue:&val];
-        return @{@"result": @(val)};
+    if (*retType == 'B' || *retType == 'c') {
+        unsigned char value;
+        [invocation getReturnValue:&value];
+        return @{@"result": @((BOOL)(value != 0))};
     }
-    if (retType[0] == 'q' || retType[0] == 'l') {
-        long long val; [invocation getReturnValue:&val];
-        return @{@"result": @(val)};
+    switch (*retType) {
+#define RETURN_NUMBER(code, type) \
+        case code: { type value; [invocation getReturnValue:&value]; return @{@"result": @(value)}; }
+        RETURN_NUMBER('q', long long)
+        RETURN_NUMBER('l', int32_t)
+        RETURN_NUMBER('i', int)
+        RETURN_NUMBER('d', double)
+        RETURN_NUMBER('f', float)
+        case 'Q':
+            if (!legacy) {
+                unsigned long long value;
+                [invocation getReturnValue:&value];
+                return @{@"result": @(value)};
+            }
+            break;
+        case 'L':
+            if (!legacy) {
+                uint32_t value;
+                [invocation getReturnValue:&value];
+                return @{@"result": @(value)};
+            }
+            break;
+        default: break;
+#undef RETURN_NUMBER
     }
-    if (retType[0] == 'i') {
-        int val; [invocation getReturnValue:&val];
-        return @{@"result": @(val)};
+    if (signature.methodReturnLength == sizeof(SpliceKit_CMTime) &&
+        (SpliceKit_runtimeIsCMTime(retType) || strcmp(retType, "{?=qiIq}") == 0)) {
+        SpliceKit_CMTime value;
+        [invocation getReturnValue:&value];
+        return @{@"result": SpliceKit_serializeCMTime(value)};
     }
-    if (retType[0] == 'Q' || retType[0] == 'L') {
-        unsigned long long val; [invocation getReturnValue:&val];
-        return @{@"result": @(val)};
-    }
-    if (retType[0] == 'd') {
-        double val; [invocation getReturnValue:&val];
-        return @{@"result": @(val)};
-    }
-    if (retType[0] == 'f') {
-        float val; [invocation getReturnValue:&val];
-        return @{@"result": @(val)};
-    }
-    // CMTime struct
-    if (strstr(retType, "CMTime") || (retType[0] == '{' && strstr(retType, "qiIq"))) {
-        SpliceKit_CMTime val;
-        if ([[invocation methodSignature] methodReturnLength] == sizeof(SpliceKit_CMTime)) {
-            [invocation getReturnValue:&val];
-            return @{@"result": SpliceKit_serializeCMTime(val)};
-        }
-    }
-    return @{@"result": @"<unsupported return type>", @"returnType": @(retType)};
+    return @{@"result": legacy ? @"<unknown return type>" : @"<unsupported return type>",
+             @"returnType": @(signature.methodReturnType)};
+}
+
+id SpliceKit_serializeReturnValue(NSInvocation *invocation, BOOL returnHandle,
+                                SpliceKitReturnOwnership ownership) {
+    return SpliceKit_serializeInvocation(invocation, returnHandle, ownership, NO);
+}
+
+NSDictionary *SpliceKit_serializeLegacyReturnValue(NSInvocation *invocation, SpliceKitReturnOwnership ownership) {
+    return SpliceKit_serializeInvocation(invocation, NO, ownership, YES);
 }

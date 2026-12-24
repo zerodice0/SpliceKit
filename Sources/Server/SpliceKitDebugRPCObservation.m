@@ -4,440 +4,302 @@
 //
 
 #import "SpliceKitServerInternal.h"
+#import "SpliceKitDebugMethodHook.h"
+#import <math.h>
+#import <stdatomic.h>
 
-#pragma mark - Debug: Method Tracing
-//
-// Non-blocking alternative to breakpoints. Swizzles target methods to log every
-// call with arguments, return value, and optional call stack. Traces are stored
-// in a circular buffer and broadcast to MCP clients in real-time.
-//
-
-// Storage for active traces: key = "ClassName.selectorName", value = trace config
-static NSMutableDictionary<NSString *, NSDictionary *> *sActiveTraces = nil;
-
-// Circular buffer for trace logs (newest first)
-static NSMutableArray<NSDictionary *> *sTraceLog = nil;
-static const NSUInteger kMaxTraceLogEntries = 500;
-static dispatch_queue_t sTraceQueue = nil;
-
-static void SpliceKit_ensureTraceStorage(void) {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        sActiveTraces = [NSMutableDictionary dictionary];
-        sTraceLog = [NSMutableArray array];
-        sTraceQueue = dispatch_queue_create("com.splicekit.trace", DISPATCH_QUEUE_SERIAL);
-    });
+static dispatch_queue_t SpliceKit_debugEventQueue(void) {
+    static dispatch_once_t once;
+    static dispatch_queue_t queue;
+    dispatch_once(&once, ^{ queue = dispatch_queue_create("com.splicekit.debug.events", DISPATCH_QUEUE_SERIAL); });
+    return queue;
 }
 
-static void SpliceKit_addTraceEntry(NSDictionary *entry) {
-    dispatch_async(sTraceQueue, ^{
-        [sTraceLog insertObject:entry atIndex:0];
-        while (sTraceLog.count > kMaxTraceLogEntries) {
-            [sTraceLog removeLastObject];
+static _Thread_local BOOL sInsideObservation;
+
+static id SpliceKit_debugObservedValue(id value, NSUInteger limit) {
+    if (!value || value == NSNull.null) return @"nil";
+    for (Class cls = object_getClass(value); cls; cls = class_getSuperclass(cls)) {
+        if (cls == NSString.class) {
+            NSString *text = value;
+            if (text.length > limit) {
+                NSRange last = [text rangeOfComposedCharacterSequenceAtIndex:limit];
+                return [text substringToIndex:last.location];
+            }
+            return [text copy];
         }
-    });
-    // Broadcast to connected clients
-    SpliceKit_broadcastEvent(@{@"type": @"trace", @"data": entry});
+        if (cls == NSNumber.class) {
+            if (isfinite([value doubleValue])) return [value copy];
+            break;
+        }
+    }
+    return @(object_getClassName(value));
 }
 
-// debug.traceMethod - Swizzle any method to log args, return value, and call stack
-// {"method":"debug.traceMethod","params":{"action":"add","className":"FFAnchoredTimelineModule","selector":"actionRetimeHoldPreset:holdComponentTime:duration:newHoldComponentTime:error:","logStack":true}}
-// {"method":"debug.traceMethod","params":{"action":"remove","className":"FFAnchoredTimelineModule","selector":"actionRetimeHoldPreset:..."}}
-// {"method":"debug.traceMethod","params":{"action":"list"}}
-// {"method":"debug.traceMethod","params":{"action":"getLog","limit":50}}
-// {"method":"debug.traceMethod","params":{"action":"clearLog"}}
-NSDictionary *SpliceKit_handleDebugTraceMethod(NSDictionary *params) {
-    SpliceKit_ensureTraceStorage();
-
-    NSString *act = params[@"action"] ?: @"add";
-
-    if ([act isEqualToString:@"list"]) {
-        return @{@"traces": [sActiveTraces allKeys], @"count": @(sActiveTraces.count)};
-    }
-
-    if ([act isEqualToString:@"getLog"]) {
-        __block NSArray *entries;
-        NSUInteger limit = params[@"limit"] ? [params[@"limit"] unsignedIntegerValue] : 50;
-        dispatch_sync(sTraceQueue, ^{
-            NSUInteger n = MIN(limit, sTraceLog.count);
-            entries = [sTraceLog subarrayWithRange:NSMakeRange(0, n)];
+static void SpliceKit_publishDebugObservation(NSDictionary *event) {
+    static atomic_uint outstanding;
+    unsigned count = atomic_load_explicit(&outstanding, memory_order_relaxed);
+    do {
+        if (count >= 512) return;
+    } while (!atomic_compare_exchange_weak_explicit(&outstanding, &count, count + 1,
+                                                     memory_order_relaxed, memory_order_relaxed));
+    dispatch_async(SpliceKit_debugEventQueue(), ^{
+        SpliceKit_withoutDebugMethodObservation(^{
+            sInsideObservation = YES;
+            @try { SpliceKit_broadcastEvent(event); }
+            @catch (NSException *exception) { /* A bad event must not escape its worker. */ }
+            @finally {
+                sInsideObservation = NO;
+                atomic_fetch_sub_explicit(&outstanding, 1, memory_order_relaxed);
+            }
         });
-        return @{@"log": entries, @"count": @(entries.count), @"total": @(sTraceLog.count)};
-    }
+    });
+}
 
+#pragma mark - Method tracing
+
+static NSMutableDictionary<NSString *, SpliceKitDebugMethodHook *> *sActiveTraces;
+static NSMutableArray<NSDictionary *> *sTraceLog;
+static const NSUInteger kMaxTraceLogEntries = 500;
+
+NSDictionary *SpliceKit_handleDebugTraceMethod(NSDictionary *params) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sActiveTraces = [NSMutableDictionary new];
+        sTraceLog = [NSMutableArray new];
+    });
+    NSString *act = params[@"action"] ?: @"add";
+    if ([act isEqualToString:@"getLog"]) {
+        NSUInteger limit = params[@"limit"] ? [params[@"limit"] unsignedIntegerValue] : 50;
+        __block NSDictionary *result;
+        SpliceKit_withoutDebugMethodObservation(^{
+            @synchronized (sTraceLog) {
+                NSUInteger total = sTraceLog.count, count = MIN(limit, total);
+                result = @{@"log": [sTraceLog subarrayWithRange:NSMakeRange(0, count)],
+                           @"count": @(count), @"total": @(total)};
+            }
+        });
+        return result;
+    }
     if ([act isEqualToString:@"clearLog"]) {
-        dispatch_sync(sTraceQueue, ^{ [sTraceLog removeAllObjects]; });
+        SpliceKit_withoutDebugMethodObservation(^{
+            @synchronized (sTraceLog) { [sTraceLog removeAllObjects]; }
+        });
         return @{@"status": @"ok", @"message": @"Trace log cleared"};
     }
 
-    if ([act isEqualToString:@"removeAll"]) {
-        __block NSMutableArray *removed = [NSMutableArray array];
-        for (NSString *key in [sActiveTraces allKeys]) {
-            NSDictionary *info = sActiveTraces[key];
-            Class cls = NSClassFromString(info[@"className"]);
-            SEL sel = NSSelectorFromString(info[@"selector"]);
-            if (cls && sel) {
-                SpliceKit_unswizzleMethod(cls, sel);
-                [removed addObject:key];
+    @synchronized (sActiveTraces) {
+        if ([act isEqualToString:@"list"]) {
+            NSArray *keys = sActiveTraces.allKeys;
+            return @{@"traces": keys, @"count": @(keys.count)};
+        }
+        if ([act isEqualToString:@"removeAll"]) {
+            NSArray *keys = sActiveTraces.allKeys;
+            for (SpliceKitDebugMethodHook *hook in sActiveTraces.objectEnumerator) {
+                SpliceKit_removeDebugMethodHook(hook);
             }
-        }
-        [sActiveTraces removeAllObjects];
-        return @{@"status": @"ok", @"removed": removed, @"count": @(removed.count)};
-    }
-
-    NSString *className = params[@"className"];
-    NSString *selectorName = params[@"selector"];
-    if (!className || !selectorName) {
-        return @{@"error": @"className and selector parameters required"};
-    }
-
-    NSString *key = [NSString stringWithFormat:@"%@.%@", className, selectorName];
-
-    if ([act isEqualToString:@"remove"]) {
-        Class cls = NSClassFromString(className);
-        SEL sel = NSSelectorFromString(selectorName);
-        if (!cls || !sel) return @{@"error": @"Class or selector not found"};
-        BOOL ok = SpliceKit_unswizzleMethod(cls, sel);
-        [sActiveTraces removeObjectForKey:key];
-        return ok ? @{@"status": @"ok", @"removed": key}
-                  : @{@"error": [NSString stringWithFormat:@"No trace active for %@", key]};
-    }
-
-    // action == "add"
-    Class cls = NSClassFromString(className);
-    if (!cls) return @{@"error": [NSString stringWithFormat:@"Class not found: %@", className]};
-    SEL sel = NSSelectorFromString(selectorName);
-    BOOL isClassMethod = [params[@"classMethod"] boolValue];
-    Method method = isClassMethod ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
-    if (!method) return @{@"error": [NSString stringWithFormat:@"Method not found: -[%@ %@]", className, selectorName]};
-
-    BOOL logStack = params[@"logStack"] ? [params[@"logStack"] boolValue] : NO;
-    BOOL logArgs = params[@"logArgs"] ? [params[@"logArgs"] boolValue] : YES;
-
-    // Get method signature for argument info
-    const char *typeEncoding = method_getTypeEncoding(method);
-    NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:typeEncoding];
-    NSUInteger argCount = [sig numberOfArguments]; // includes self + _cmd
-
-    // Create a trampoline that logs and forwards to original
-    // We use a block-based IMP via imp_implementationWithBlock
-    IMP originalIMP = method_getImplementation(method);
-
-    // Store trace config
-    sActiveTraces[key] = @{
-        @"className": className,
-        @"selector": selectorName,
-        @"logStack": @(logStack),
-        @"logArgs": @(logArgs),
-        @"argCount": @(argCount),
-        @"typeEncoding": [NSString stringWithUTF8String:typeEncoding ?: ""],
-        @"timestamp": [NSDate date].description
-    };
-
-    // For methods with varying arg counts, we use a generic trampoline
-    // that captures the call, logs it, and forwards to original.
-    // We handle up to 8 object args (covers virtually all ObjC methods).
-    IMP trampoline = imp_implementationWithBlock(^(id _self, ...) {
-        NSMutableDictionary *entry = [NSMutableDictionary dictionary];
-        entry[@"class"] = className;
-        entry[@"selector"] = selectorName;
-        entry[@"timestamp"] = @([[NSDate date] timeIntervalSince1970]);
-        entry[@"selfClass"] = NSStringFromClass([_self class]);
-
-        if (logStack) {
-            NSArray *stack = [NSThread callStackSymbols];
-            // Trim to first 15 frames
-            if (stack.count > 15) stack = [stack subarrayWithRange:NSMakeRange(0, 15)];
-            entry[@"callStack"] = stack;
+            [sActiveTraces removeAllObjects];
+            return @{@"status": @"ok", @"removed": keys, @"count": @(keys.count)};
         }
 
-        // Log self description (truncated)
-        NSString *selfDesc = [_self description];
-        if (selfDesc.length > 200) selfDesc = [selfDesc substringToIndex:200];
-        entry[@"self"] = selfDesc ?: @"nil";
-
-        SpliceKit_log(@"[Trace] -[%@ %@] called on <%@: %p>",
-                      className, selectorName, NSStringFromClass([_self class]), _self);
-
-        SpliceKit_addTraceEntry(entry);
-
-        // Forward to original - use generic forwarding with the right number of args
-        // For the trampoline to work correctly with varargs, we use NSInvocation
-        NSMethodSignature *origSig = [_self methodSignatureForSelector:sel];
-        if (origSig) {
-            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:origSig];
-            [inv setTarget:_self];
-            [inv setSelector:sel];
-            // We can't easily forward varargs, so we call original directly
-            // This works for 0-arg methods (self + _cmd only)
+        NSString *className = SpliceKit_jsonString(params[@"className"]);
+        NSString *selectorName = SpliceKit_jsonString(params[@"selector"]);
+        if (!className.length || !selectorName.length) {
+            return @{@"error": @"className and selector parameters required"};
         }
-
-        // Direct call to original with proper casting based on arg count
-        if (argCount <= 2) {
-            ((void (*)(id, SEL))originalIMP)(_self, sel);
-        } else if (argCount == 3) {
-            // We can't access varargs reliably from a block, so log the trace
-            // and use the original IMP. For full arg capture, callers should
-            // use call_method with store_result instead.
-            ((void (*)(id, SEL, id))originalIMP)(_self, sel, nil);
-        }
-    });
-
-    // Only swizzle methods with 0-1 object args (self+_cmd+optional sender)
-    // For complex multi-arg methods, use a simpler approach
-    if (argCount <= 3) {
-        IMP orig = SpliceKit_swizzleMethod(cls, sel, trampoline);
-        if (!orig) {
+        BOOL classMethod = [params[@"classMethod"] boolValue];
+        NSString *key = SpliceKit_debugMethodKey(className, selectorName, classMethod);
+        if ([act isEqualToString:@"remove"]) {
+            SpliceKitDebugMethodHook *hook = sActiveTraces[key];
+            if (!hook) return @{@"error": [NSString stringWithFormat:@"No trace active for %@", key]};
+            SpliceKit_removeDebugMethodHook(hook);
             [sActiveTraces removeObjectForKey:key];
-            return @{@"error": @"Swizzle failed"};
+            return @{@"status": @"ok", @"removed": key};
         }
-    } else {
-        // For multi-arg methods, we can't use block-based IMP safely.
-        // Instead, install a pre/post notification using KVO-style observation.
-        // Store the fact that we're "tracing" it and use a polling approach
-        // or set a symbolic breakpoint hint.
-        sActiveTraces[key] = @{
-            @"className": className,
-            @"selector": selectorName,
-            @"logStack": @(logStack),
-            @"logArgs": @(logArgs),
-            @"argCount": @(argCount),
-            @"typeEncoding": [NSString stringWithUTF8String:typeEncoding ?: ""],
-            @"mode": @"notification_only",
-            @"note": @"Multi-arg methods are traced via NSNotification observation. Use call_method with store_result for full arg inspection.",
-            @"timestamp": [NSDate date].description
-        };
-
-        // Register for NSNotification-based observation of related events
-        SpliceKit_log(@"[Trace] Registered notification trace for -[%@ %@] (%lu args - use call_method for full inspection)",
-                      className, selectorName, (unsigned long)argCount);
+        if (![act isEqualToString:@"add"]) return @{@"error": @"Unknown trace action"};
+        if (sActiveTraces[key]) return @{@"error": @"Trace already active for method"};
+        Class cls = NSClassFromString(className);
+        if (!cls) return @{@"error": [NSString stringWithFormat:@"Class not found: %@", className]};
+        BOOL logStack = [params[@"logStack"] boolValue];
+        BOOL logArgs = !params[@"logArgs"] || [params[@"logArgs"] boolValue];
+        NSMutableDictionary *metadata = [NSMutableDictionary new];
+        NSString *error = nil;
+        SpliceKitDebugMethodHook *hook = SpliceKit_installDebugMethodHook(cls, NSSelectorFromString(selectorName),
+            classMethod, ^(id receiver, id argument) {
+                NSMutableDictionary *entry = [@{@"class": className, @"selector": selectorName,
+                    @"timestamp": @(NSDate.date.timeIntervalSince1970),
+                    @"selfClass": @(object_getClassName(receiver)), @"self": SpliceKit_debugObjectLabel(receiver)} mutableCopy];
+                if (logStack) {
+                    NSArray *stack = NSThread.callStackSymbols;
+                    entry[@"callStack"] = stack.count > 15 ? [stack subarrayWithRange:NSMakeRange(0, 15)] : stack;
+                }
+                if (logArgs && argument) entry[@"firstArg"] = SpliceKit_debugObservedValue(argument, 200);
+                @synchronized (sTraceLog) {
+                    [sTraceLog insertObject:entry atIndex:0];
+                    if (sTraceLog.count > kMaxTraceLogEntries) [sTraceLog removeLastObject];
+                }
+                SpliceKit_publishDebugObservation(@{@"type": @"trace", @"data": entry});
+            }, metadata, &error);
+        if (!hook) return @{@"error": error};
+        sActiveTraces[key] = hook;
+        return @{@"status": @"ok", @"tracing": key, @"argCount": metadata[@"argCount"], @"mode": @"swizzle"};
     }
-
-    return @{@"status": @"ok", @"tracing": key, @"argCount": @(argCount),
-             @"mode": (argCount <= 3) ? @"swizzle" : @"notification_only"};
 }
 
-#pragma mark - Debug: KVO Property Watching
-//
-// Replaces lldb watchpoints. Uses KVO to monitor property changes on any ObjC
-// object and broadcasts old/new values to MCP clients in real-time.
-//
-static NSMutableDictionary<NSString *, id> *sActiveWatches = nil;
+#pragma mark - Property and notification observation
 
-// KVO observer that broadcasts change events to connected clients
+// Registrations and their targets are owned by the main thread. Callbacks can run on any thread.
+static NSMutableDictionary<NSString *, id> *sActiveWatches;
+static NSMutableDictionary<NSString *, id> *sNotificationObservers;
+static char sWatchContext;
+
 @interface SpliceKitKVOObserver : NSObject
 @property (nonatomic, copy) NSString *watchKey;
 @property (nonatomic, copy) NSString *keyPath;
-@property (nonatomic, weak) id target;
+@property (nonatomic, strong) id target;
 @end
 
 @implementation SpliceKitKVOObserver
-
-- (void)observeValueForKeyPath:(NSString *)keyPath
-                      ofObject:(id)object
-                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
-                       context:(void *)context {
-    NSDictionary *event = @{
-        @"type": @"watch",
-        @"watchKey": self.watchKey ?: @"",
-        @"keyPath": keyPath ?: @"",
-        @"objectClass": NSStringFromClass([object class]),
-        @"oldValue": [change[NSKeyValueChangeOldKey] description] ?: @"nil",
-        @"newValue": [change[NSKeyValueChangeNewKey] description] ?: @"nil",
-        @"timestamp": @([[NSDate date] timeIntervalSince1970])
-    };
-    SpliceKit_log(@"[Watch] %@.%@ changed: %@ -> %@",
-                  NSStringFromClass([object class]), keyPath,
-                  change[NSKeyValueChangeOldKey], change[NSKeyValueChangeNewKey]);
-    SpliceKit_broadcastEvent(event);
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change context:(void *)context {
+    if (context != &sWatchContext || sInsideObservation) return;
+    sInsideObservation = YES;
+    @try {
+        NSDictionary *event = @{@"type": @"watch", @"watchKey": self.watchKey, @"keyPath": keyPath,
+            @"objectClass": @(object_getClassName(object)),
+            @"oldValue": SpliceKit_debugObservedValue(change[NSKeyValueChangeOldKey], 200),
+            @"newValue": SpliceKit_debugObservedValue(change[NSKeyValueChangeNewKey], 200),
+            @"timestamp": @(NSDate.date.timeIntervalSince1970)};
+        SpliceKit_publishDebugObservation(event);
+    } @catch (NSException *exception) { /* Skip only the event that could not be captured. */ }
+    @finally { sInsideObservation = NO; }
 }
-
-- (void)dealloc {
-    if (self.target) {
-        @try { [self.target removeObserver:self forKeyPath:self.keyPath]; }
-        @catch (NSException *e) { /* already removed */ }
-    }
-}
-
 @end
 
-// debug.watch - Observe property changes via KVO
-// {"method":"debug.watch","params":{"action":"add","handle":"obj_1","keyPath":"displayName"}}
-// {"method":"debug.watch","params":{"action":"add","className":"FFAnchoredTimelineModule","singleton":true,"keyPath":"sequence"}}
-// {"method":"debug.watch","params":{"action":"remove","watchKey":"obj_1.displayName"}}
-// {"method":"debug.watch","params":{"action":"list"}}
-NSDictionary *SpliceKit_handleDebugWatch(NSDictionary *params) {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        sActiveWatches = [NSMutableDictionary dictionary];
-    });
+static void SpliceKit_removeDebugWatch(NSString *key, SpliceKitKVOObserver *observer) {
+    [observer.target removeObserver:observer forKeyPath:observer.keyPath context:&sWatchContext];
+    [sActiveWatches removeObjectForKey:key];
+}
 
+static NSDictionary *SpliceKit_updateDebugWatches(NSDictionary *params) {
+    if (!sActiveWatches) sActiveWatches = [NSMutableDictionary new];
     NSString *act = params[@"action"] ?: @"add";
 
     if ([act isEqualToString:@"list"]) {
         NSMutableArray *watches = [NSMutableArray array];
         for (NSString *key in sActiveWatches) {
             SpliceKitKVOObserver *obs = sActiveWatches[key];
-            [watches addObject:@{
-                @"key": key,
-                @"keyPath": obs.keyPath ?: @"",
-                @"targetClass": obs.target ? NSStringFromClass([obs.target class]) : @"released"
-            }];
+            [watches addObject:@{@"key": key, @"keyPath": obs.keyPath,
+                                 @"targetClass": @(object_getClassName(obs.target))}];
         }
         return @{@"watches": watches, @"count": @(watches.count)};
     }
-
     if ([act isEqualToString:@"removeAll"]) {
-        NSUInteger count = sActiveWatches.count;
-        for (NSString *key in [sActiveWatches allKeys]) {
-            SpliceKitKVOObserver *obs = sActiveWatches[key];
-            if (obs.target) {
-                @try { [obs.target removeObserver:obs forKeyPath:obs.keyPath]; }
-                @catch (NSException *e) { }
-            }
-        }
-        [sActiveWatches removeAllObjects];
-        return @{@"status": @"ok", @"removed": @(count)};
+        NSArray *keys = sActiveWatches.allKeys;
+        for (NSString *key in keys) SpliceKit_removeDebugWatch(key, sActiveWatches[key]);
+        return @{@"status": @"ok", @"removed": @(keys.count)};
     }
-
-    NSString *keyPath = params[@"keyPath"];
-    if (!keyPath && ![act isEqualToString:@"remove"]) {
-        return @{@"error": @"keyPath parameter required"};
-    }
-
     if ([act isEqualToString:@"remove"]) {
-        NSString *watchKey = params[@"watchKey"];
-        if (!watchKey) return @{@"error": @"watchKey parameter required"};
+        NSString *watchKey = SpliceKit_jsonString(params[@"watchKey"]);
+        if (!watchKey.length) return @{@"error": @"watchKey parameter required"};
         SpliceKitKVOObserver *obs = sActiveWatches[watchKey];
         if (!obs) return @{@"error": [NSString stringWithFormat:@"No watch found for %@", watchKey]};
-        if (obs.target) {
-            @try { [obs.target removeObserver:obs forKeyPath:obs.keyPath]; }
-            @catch (NSException *e) { }
-        }
-        [sActiveWatches removeObjectForKey:watchKey];
+        SpliceKit_removeDebugWatch(watchKey, obs);
         return @{@"status": @"ok", @"removed": watchKey};
     }
+    if (![act isEqualToString:@"add"]) return @{@"error": @"Unknown watch action"};
 
-    // action == "add"
-    __block id target = nil;
-    NSString *handle = params[@"handle"];
-    if (handle) {
-        target = SpliceKit_resolveHandle(handle);
-        if (!target) return @{@"error": [NSString stringWithFormat:@"Handle not found: %@", handle]};
-    } else {
-        NSString *className = params[@"className"];
-        if (!className) return @{@"error": @"handle or className required"};
-        target = SpliceKit_resolveTarget(params);
-        if (!target) return @{@"error": [NSString stringWithFormat:@"Could not resolve target for %@", className]};
+    NSString *keyPath = SpliceKit_jsonString(params[@"keyPath"]);
+    if (!keyPath.length) return @{@"error": @"keyPath parameter required"};
+    NSString *handle = SpliceKit_jsonString(params[@"handle"]);
+    NSString *className = SpliceKit_jsonString(params[@"className"]);
+    if (!handle.length && !className.length) return @{@"error": @"handle or className required"};
+    id target = handle ? SpliceKit_resolveHandle(handle) : SpliceKit_resolveTarget(params);
+    if (!target) return @{@"error": [NSString stringWithFormat:@"Could not resolve target for %@", handle ?: className]};
+    Class cls = object_getClass(target);
+    if (!class_respondsToSelector(cls, @selector(addObserver:forKeyPath:options:context:)) ||
+        !class_respondsToSelector(cls, @selector(removeObserver:forKeyPath:context:))) {
+        return @{@"error": @"Target does not support key-value observing"};
     }
+    NSString *targetClass = @(object_getClassName(target));
+    NSString *watchKey = [NSString stringWithFormat:@"%@.%@", handle ?: targetClass, keyPath];
+    if (sActiveWatches[watchKey]) return @{@"error": [NSString stringWithFormat:@"Already watching %@", watchKey]};
 
-    NSString *watchKey = [NSString stringWithFormat:@"%@.%@",
-                          handle ?: NSStringFromClass([target class]), keyPath];
-
-    if (sActiveWatches[watchKey]) {
-        return @{@"error": [NSString stringWithFormat:@"Already watching %@", watchKey]};
-    }
-
-    SpliceKitKVOObserver *observer = [[SpliceKitKVOObserver alloc] init];
+    SpliceKitKVOObserver *observer = [SpliceKitKVOObserver new];
     observer.watchKey = watchKey;
     observer.keyPath = keyPath;
     observer.target = target;
-
-    @try {
-        [target addObserver:observer
-                 forKeyPath:keyPath
-                    options:(NSKeyValueObservingOptionNew | NSKeyValueObservingOptionOld)
-                    context:NULL];
-        sActiveWatches[watchKey] = observer;
-        return @{@"status": @"ok", @"watching": watchKey,
-                 @"targetClass": NSStringFromClass([target class])};
-    } @catch (NSException *e) {
-        return @{@"error": [NSString stringWithFormat:@"KVO registration failed: %@", e.reason]};
-    }
+    [target addObserver:observer forKeyPath:keyPath
+                options:NSKeyValueObservingOptionNew | NSKeyValueObservingOptionOld context:&sWatchContext];
+    sActiveWatches[watchKey] = observer;
+    return @{@"status": @"ok", @"watching": watchKey, @"targetClass": targetClass};
 }
 
-#pragma mark - Debug: Notification Observation
-//
-// Subscribe to FCP's internal NSNotification events. Events are broadcast to
-// MCP clients in real-time. Use "*" for all notifications (high volume).
-//
-static NSMutableDictionary<NSString *, id> *sNotificationObservers = nil;
+NSDictionary *SpliceKit_handleDebugWatch(NSDictionary *params) {
+    __block NSDictionary *result;
+    SpliceKit_executeOnMainThread(^{ result = SpliceKit_updateDebugWatches(params); });
+    return result ?: @{@"error": @"Could not update watches on the main thread"};
+}
 
-// debug.observeNotification - Subscribe to NSNotificationCenter events
-// {"method":"debug.observeNotification","params":{"action":"add","name":"FFEffectsChangedNotification"}}
-// {"method":"debug.observeNotification","params":{"action":"add","name":"*"}} // all notifications
-// {"method":"debug.observeNotification","params":{"action":"remove","name":"FFEffectsChangedNotification"}}
-// {"method":"debug.observeNotification","params":{"action":"list"}}
-NSDictionary *SpliceKit_handleDebugObserveNotification(NSDictionary *params) {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        sNotificationObservers = [NSMutableDictionary dictionary];
-    });
+static void SpliceKit_observeDebugNotification(NSNotification *note, BOOL logObject) {
+    if (sInsideObservation) return;
+    sInsideObservation = YES;
+    @try {
+        NSMutableDictionary *event = [@{@"type": @"notification", @"name": note.name ?: @"unknown",
+            @"timestamp": @(NSDate.date.timeIntervalSince1970)} mutableCopy];
+        id object = note.object;
+        if (object) {
+            event[@"objectClass"] = @(object_getClassName(object));
+            if (logObject) event[@"object"] = SpliceKit_debugObservedValue(object, 300);
+        }
+        NSDictionary *userInfo = note.userInfo;
+        if (userInfo) {
+            NSMutableDictionary *info = [NSMutableDictionary dictionaryWithCapacity:userInfo.count];
+            [userInfo enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *stop) {
+                NSString *name = SpliceKit_jsonString(key);
+                if (name) info[name] = SpliceKit_debugObservedValue(value, 200);
+            }];
+            event[@"userInfo"] = info;
+        }
+        SpliceKit_publishDebugObservation(event);
+    } @catch (NSException *exception) { /* Skip only the event that could not be captured. */ }
+    @finally { sInsideObservation = NO; }
+}
 
+static NSDictionary *SpliceKit_updateDebugNotifications(NSDictionary *params) {
+    if (!sNotificationObservers) sNotificationObservers = [NSMutableDictionary new];
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     NSString *act = params[@"action"] ?: @"add";
 
     if ([act isEqualToString:@"list"]) {
-        return @{@"observers": [sNotificationObservers allKeys],
-                 @"count": @(sNotificationObservers.count)};
+        return @{@"observers": sNotificationObservers.allKeys, @"count": @(sNotificationObservers.count)};
     }
-
     if ([act isEqualToString:@"removeAll"]) {
-        for (NSString *key in [sNotificationObservers allKeys]) {
-            [[NSNotificationCenter defaultCenter] removeObserver:sNotificationObservers[key]];
-        }
+        for (id observer in sNotificationObservers.objectEnumerator) [center removeObserver:observer];
         [sNotificationObservers removeAllObjects];
         return @{@"status": @"ok", @"message": @"All notification observers removed"};
     }
-
-    NSString *name = params[@"name"];
-    if (!name) return @{@"error": @"name parameter required"};
-
+    NSString *name = SpliceKit_jsonString(params[@"name"]);
+    if (!name.length) return @{@"error": @"name parameter required"};
+    id observer = sNotificationObservers[name];
     if ([act isEqualToString:@"remove"]) {
-        id observer = sNotificationObservers[name];
         if (!observer) return @{@"error": [NSString stringWithFormat:@"No observer for %@", name]};
-        [[NSNotificationCenter defaultCenter] removeObserver:observer];
+        [center removeObserver:observer];
         [sNotificationObservers removeObjectForKey:name];
         return @{@"status": @"ok", @"removed": name};
     }
+    if (![act isEqualToString:@"add"]) return @{@"error": @"Unknown notification observation action"};
+    if (observer) return @{@"status": @"ok", @"message": @"Already observing", @"name": name};
 
-    // action == "add"
-    if (sNotificationObservers[name]) {
-        return @{@"status": @"ok", @"message": @"Already observing", @"name": name};
-    }
-
-    NSString *notifName = [name isEqualToString:@"*"] ? nil : name;
+    NSString *notificationName = [name isEqualToString:@"*"] ? nil : name;
     BOOL logObject = [params[@"logObject"] boolValue];
-
-    id observer = [[NSNotificationCenter defaultCenter]
-        addObserverForName:notifName
-                    object:nil
-                     queue:nil
-                usingBlock:^(NSNotification *note) {
-        NSMutableDictionary *event = [NSMutableDictionary dictionary];
-        event[@"type"] = @"notification";
-        event[@"name"] = note.name ?: @"unknown";
-        event[@"timestamp"] = @([[NSDate date] timeIntervalSince1970]);
-        if (note.object) {
-            event[@"objectClass"] = NSStringFromClass([note.object class]);
-            if (logObject) {
-                NSString *desc = [note.object description];
-                if (desc.length > 300) desc = [desc substringToIndex:300];
-                event[@"object"] = desc;
-            }
-        }
-        if (note.userInfo) {
-            NSMutableDictionary *info = [NSMutableDictionary dictionary];
-            for (NSString *key in note.userInfo) {
-                NSString *val = [note.userInfo[key] description];
-                if (val.length > 200) val = [val substringToIndex:200];
-                info[key] = val;
-            }
-            event[@"userInfo"] = info;
-        }
-
-        SpliceKit_broadcastEvent(event);
-    }];
-
-    sNotificationObservers[name] = observer;
+    sNotificationObservers[name] = [center addObserverForName:notificationName object:nil queue:nil
+        usingBlock:^(NSNotification *note) { SpliceKit_observeDebugNotification(note, logObject); }];
     return @{@"status": @"ok", @"observing": name};
+}
+
+NSDictionary *SpliceKit_handleDebugObserveNotification(NSDictionary *params) {
+    __block NSDictionary *result;
+    SpliceKit_executeOnMainThread(^{ result = SpliceKit_updateDebugNotifications(params); });
+    return result ?: @{@"error": @"Could not update notification observers on the main thread"};
 }

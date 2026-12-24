@@ -275,19 +275,4 @@
     [self updateMixerState];
 }
 
-- (void)notifyEffectsChangedForFader:(SpliceKitFaderView *)fv {
-    NSString *effectStackHandle = [self currentUndoEffectStackHandleForFader:fv];
-    if (!effectStackHandle) return;
-
-    id effectStack = SpliceKit_resolveHandle(effectStackHandle);
-    if (!effectStack) return;
-
-    @try {
-        SEL notifySel = NSSelectorFromString(@"postEffectsChangedNotification");
-        if ([effectStack respondsToSelector:notifySel]) {
-            ((void (*)(id, SEL))objc_msgSend)(effectStack, notifySel);
-        }
-    } @catch (NSException *e) {}
-}
-
 @end

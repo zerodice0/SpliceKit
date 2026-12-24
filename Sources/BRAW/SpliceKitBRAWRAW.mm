@@ -172,7 +172,8 @@ static BOOL SpliceKitBRAWRAWHookMethod(Class cls, SEL sel, IMP replacement, IMP 
         SpliceKitBRAWRAWTrace([NSString stringWithFormat:@"%@ already installed", label]);
         return YES;
     }
-    *outOriginal = method_setImplementation(method, replacement);
+    *outOriginal = method_getImplementation(method);
+    method_setImplementation(method, replacement);
     SpliceKitBRAWRAWTrace([NSString stringWithFormat:@"installed %@ swizzle", label]);
     return *outOriginal != NULL;
 }

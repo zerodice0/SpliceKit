@@ -169,7 +169,6 @@ static SpliceKitBRAWToneCurveDefaults SpliceKitBRAWQueryToneCurveDefaults(IBlack
     NSString *cameraType = nil;
     if (clip->GetCameraType(&cameraTypeRef) == S_OK && cameraTypeRef) {
         cameraType = [(__bridge NSString *)cameraTypeRef copy];
-        CFRelease(cameraTypeRef);
     }
 
     HRESULT toneHR = toneCurve->GetToneCurve((__bridge CFStringRef)(cameraType ?: @""),

@@ -95,7 +95,7 @@ typedef NS_ENUM(NSInteger, SpliceKitCaptionGrouping) {
 
 // Serialization
 - (NSDictionary *)toDictionary;
-+ (instancetype)fromDictionary:(NSDictionary *)dict;
++ (instancetype)fromDictionary:(NSDictionary *)dict error:(NSString **)error;
 
 // Presets
 + (NSArray<SpliceKitCaptionStyle *> *)builtInPresets;
@@ -156,6 +156,7 @@ extern NSNotificationName const SpliceKitCaptionDidGenerateNotification;
 @interface SpliceKitCaptionPanel (Persistence)
 // State
 - (NSDictionary *)getState;
+- (void)ensurePersistedStateLoaded;
 - (void)restorePersistedStateForCurrentSequenceIfNeeded;
 @end
 
@@ -165,8 +166,8 @@ extern NSNotificationName const SpliceKitCaptionDidGenerateNotification;
 @end
 
 @interface SpliceKitCaptionPanel (Timeline)
-// Generation
-- (NSDictionary *)generateCaptions;
+// Starts an asynchronous generation on the main thread, returning an error if busy.
+- (NSString *)startCaptionGenerationWithMaxWords:(NSNumber *)maxWords;
 - (NSDictionary *)generateNativeCaptions:(NSString *)language format:(NSString *)format;
 @end
 

@@ -11,82 +11,6 @@ static double SpliceKitCaption_CMTimeToSeconds(SpliceKitCaption_CMTime t) {
 
 @implementation SpliceKitCaptionPanel (TranscriptionMedia)
 
-- (NSURL *)getMediaURLForClip:(id)clip {
-    // Chain 1: clip.media.originalMediaURL
-    @try {
-        if ([clip respondsToSelector:NSSelectorFromString(@"media")]) {
-            id media = ((id (*)(id, SEL))objc_msgSend)(clip, NSSelectorFromString(@"media"));
-            if (media) {
-                SEL omSel = NSSelectorFromString(@"originalMediaURL");
-                if ([media respondsToSelector:omSel]) {
-                    id url = ((id (*)(id, SEL))objc_msgSend)(media, omSel);
-                    if (url && [url isKindOfClass:[NSURL class]]) return url;
-                }
-                SEL omrSel = NSSelectorFromString(@"originalMediaRep");
-                if ([media respondsToSelector:omrSel]) {
-                    id rep = ((id (*)(id, SEL))objc_msgSend)(media, omrSel);
-                    if (rep) {
-                        SEL fuSel = NSSelectorFromString(@"fileURLs");
-                        if ([rep respondsToSelector:fuSel]) {
-                            id urls = ((id (*)(id, SEL))objc_msgSend)(rep, fuSel);
-                            if ([urls isKindOfClass:[NSArray class]] && [(NSArray *)urls count] > 0) {
-                                id url = [(NSArray *)urls firstObject];
-                                if ([url isKindOfClass:[NSURL class]]) return url;
-                            }
-                        }
-                        SEL urlSel = NSSelectorFromString(@"URL");
-                        if ([rep respondsToSelector:urlSel]) {
-                            id url = ((id (*)(id, SEL))objc_msgSend)(rep, urlSel);
-                            if ([url isKindOfClass:[NSURL class]]) return url;
-                        }
-                    }
-                }
-                SEL crSel = NSSelectorFromString(@"currentRep");
-                if ([media respondsToSelector:crSel]) {
-                    id rep = ((id (*)(id, SEL))objc_msgSend)(media, crSel);
-                    if (rep) {
-                        SEL fuSel = NSSelectorFromString(@"fileURLs");
-                        if ([rep respondsToSelector:fuSel]) {
-                            id urls = ((id (*)(id, SEL))objc_msgSend)(rep, fuSel);
-                            if ([urls isKindOfClass:[NSArray class]] && [(NSArray *)urls count] > 0) {
-                                id url = [(NSArray *)urls firstObject];
-                                if ([url isKindOfClass:[NSURL class]]) return url;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    } @catch (NSException *e) {}
-
-    // Chain 2: clip.assetMediaReference -> resolvedURL
-    @try {
-        SEL amrSel = NSSelectorFromString(@"assetMediaReference");
-        if ([clip respondsToSelector:amrSel]) {
-            id ref = ((id (*)(id, SEL))objc_msgSend)(clip, amrSel);
-            if (ref) {
-                SEL ruSel = NSSelectorFromString(@"resolvedURL");
-                if ([ref respondsToSelector:ruSel]) {
-                    id url = ((id (*)(id, SEL))objc_msgSend)(ref, ruSel);
-                    if ([url isKindOfClass:[NSURL class]]) return url;
-                }
-            }
-        }
-    } @catch (NSException *e) {}
-
-    // Chain 3: KVC paths
-    @try {
-        id url = [clip valueForKeyPath:@"media.fileURL"];
-        if ([url isKindOfClass:[NSURL class]]) return url;
-    } @catch (NSException *e) {}
-    @try {
-        id url = [clip valueForKeyPath:@"clipInPlace.asset.originalMediaURL"];
-        if ([url isKindOfClass:[NSURL class]]) return url;
-    } @catch (NSException *e) {}
-
-    return nil;
-}
-
 - (void)collectClipsFrom:(NSArray *)items
             primaryObject:(id)primaryObject
                atTimeline:(double *)timelinePos
@@ -316,12 +240,11 @@ static double SpliceKitCaption_CMTimeToSeconds(SpliceKitCaption_CMTime t) {
     }
     info[@"mediaOrigin"] = @(mediaOrigin);
 
-    NSURL *mediaURL = [self getMediaURLForClip:clip];
-    if (mediaURL) info[@"mediaURL"] = mediaURL;
     [clipInfos addObject:info];
 }
 
-- (NSArray *)collectClipInfosForSequence:(id)sequence primaryObject:(id)primaryObject errorMessage:(NSString **)errorMessageOut {
+- (NSArray<NSMutableDictionary *> *)collectClipInfosForSequence:(id)sequence
+    primaryObject:(id)primaryObject errorMessage:(NSString **)errorMessageOut {
     if (errorMessageOut) *errorMessageOut = nil;
     if (!sequence) {
         if (errorMessageOut) *errorMessageOut = @"No sequence in timeline.";
@@ -344,7 +267,7 @@ static double SpliceKitCaption_CMTimeToSeconds(SpliceKitCaption_CMTime t) {
     NSMutableArray *clipInfos = [NSMutableArray array];
     double timelinePos = 0;
     [self collectClipsFrom:(NSArray *)items primaryObject:primaryObject atTimeline:&timelinePos into:clipInfos];
-    return [clipInfos copy];
+    return clipInfos;
 }
 
 @end

@@ -52,14 +52,6 @@
     };
 }
 
-- (void)resetAudioDiagnosticsForRecording {
-    dispatch_sync(self.audioQueue, ^{
-        self.expectedNextAudioPTS = kCMTimeInvalid;
-        self.sourceAudioDiscontinuities = 0;
-        self.sourceAudioGapFrames = 0;
-    });
-}
-
 - (void)trackAudioFormatAndContinuityFromSampleBuffer:(CMSampleBufferRef)sampleBuffer {
     CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sampleBuffer);
     const AudioStreamBasicDescription *asbd =
@@ -280,17 +272,30 @@
 }
 
 - (void)appendAudioSampleBuffer:(CMSampleBufferRef)sampleBuffer {
-    if (!self.recordingActive || !self.audioWriterInput || !self.writerDidStart) return;
+    AVAssetWriterInput *input = self.audioWriterInput;
+    CMTime startTime = self.audioWriterStartTime;
+    if (!self.recordingActive || !input || !CMTIME_IS_NUMERIC(startTime) || self.writerFailure) return;
     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
-    if (CMTIME_IS_VALID(self.writerStartTime) && CMTIME_COMPARE_INLINE(pts, <, self.writerStartTime)) {
-        return;
-    }
-    if (!self.audioWriterInput.readyForMoreMediaData) {
-        self.droppedAudioFrames++;
-        return;
-    }
-    if (![self.audioWriterInput appendSampleBuffer:sampleBuffer]) {
-        self.droppedAudioFrames++;
+    if (!CMTIME_IS_NUMERIC(pts) || CMTIME_COMPARE_INLINE(pts, <, startTime)) return;
+
+    AVAssetWriter *writer = self.assetWriter;
+    @try {
+        if (writer.status != AVAssetWriterStatusWriting) {
+            [self reportRecordingFailure:writer.error.localizedDescription ?: @"The writer stopped accepting audio."];
+            return;
+        }
+        if (!input.readyForMoreMediaData) {
+            self.droppedAudioFrames++;
+            return;
+        }
+        if (![input appendSampleBuffer:sampleBuffer]) {
+            self.droppedAudioFrames++;
+            if (writer.status != AVAssetWriterStatusWriting) {
+                [self reportRecordingFailure:writer.error.localizedDescription ?: @"Could not append audio."];
+            }
+        }
+    } @catch (NSException *exception) {
+        [self reportRecordingFailure:writer.error.localizedDescription ?: exception.reason];
     }
 }
 

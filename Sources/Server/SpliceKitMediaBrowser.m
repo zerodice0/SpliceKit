@@ -288,14 +288,53 @@ static NSArray *SpliceKit_browserClipsInFirstLibrary(void) {
     return clips;
 }
 
-static id SpliceKit_resolveBrowserClip(NSDictionary *spec, NSArray * __strong *browserClips) {
-    id clip = spec[@"handle"] ? SpliceKit_resolveHandle(spec[@"handle"]) : nil;
-    NSNumber *index = spec[@"index"];
-    NSString *name = spec[@"name"];
-    if (clip || (!index && !name)) return clip;
+static BOOL SpliceKit_isOwnedBrowserClip(id clip, NSArray *libraries) {
+    // A timeline item can expose the same range methods as a browser clip.
+    if (![clip respondsToSelector:@selector(mediaRange)]) return NO;
+    id project = [clip respondsToSelector:@selector(project)]
+        ? ((id (*)(id, SEL))objc_msgSend)(clip, @selector(project)) : nil;
+    if ([project respondsToSelector:@selector(ownedClips)] && [project respondsToSelector:@selector(library)]) {
+        id library = ((id (*)(id, SEL))objc_msgSend)(project, @selector(library));
+        if (!library || !libraries.count || [libraries indexOfObjectIdenticalTo:library] == NSNotFound) return NO;
+
+        id owned = ((id (*)(id, SEL))objc_msgSend)(project, @selector(ownedClips));
+        if ([owned isKindOfClass:[NSSet class]]) return [(NSSet *)owned member:clip] == clip;
+        if ([owned isKindOfClass:[NSArray class]]) return [(NSArray *)owned indexOfObjectIdenticalTo:clip] != NSNotFound;
+    }
+
+    for (id library in libraries) {
+        if (![library respondsToSelector:@selector(events)]) continue;
+        for (id event in ((id (*)(id, SEL))objc_msgSend)(library, @selector(events))) {
+            if ([SpliceKit_browserClipsInEvent(event) indexOfObjectIdenticalTo:clip] != NSNotFound) return YES;
+        }
+    }
+    return NO;
+}
+
+static id SpliceKit_resolveBrowserClip(NSDictionary *spec, NSArray * __strong *browserClips,
+                                      NSArray * __strong *libraries, NSString **error) {
+    if (spec[@"handle"]) {
+        NSString *handle = SpliceKit_jsonString(spec[@"handle"]);
+        id clip = handle.length ? SpliceKit_resolveHandle(handle) : nil;
+        if (clip) {
+            if (!*libraries) *libraries = SpliceKit_activeLibraries() ?: @[];
+            if (SpliceKit_isOwnedBrowserClip(clip, *libraries)) return clip;
+        }
+        *error = @"handle must refer to a clip owned by an open library's event browser";
+        return nil;
+    }
+
+    NSNumber *index = SpliceKit_jsonNumber(spec[@"index"]);
+    NSString *name = SpliceKit_jsonString(spec[@"name"]);
+    if ((spec[@"index"] && (!index || index.doubleValue < 0 || index.doubleValue != floor(index.doubleValue))) ||
+        (spec[@"name"] && !name.length)) {
+        *error = @"index must be a non-negative integer and name must be a non-empty string";
+        return nil;
+    }
+    if (!index && !name) return nil;
 
     if (!*browserClips) *browserClips = SpliceKit_browserClipsInFirstLibrary();
-    if (index && index.integerValue >= 0 && index.unsignedIntegerValue < (*browserClips).count) {
+    if (index && index.doubleValue < (*browserClips).count) {
         return (*browserClips)[index.unsignedIntegerValue];
     }
     if (!name) return nil;
@@ -307,6 +346,10 @@ static id SpliceKit_resolveBrowserClip(NSDictionary *spec, NSArray * __strong *b
 
 // `start` and `end` are optional seconds from the beginning of the clip.
 static id SpliceKit_browserMediaRange(id clip, NSDictionary *spec, NSString **outError) {
+    if (![clip respondsToSelector:@selector(mediaRange)]) {
+        *outError = @"The browser item is not a media clip";
+        return nil;
+    }
     SpliceKit_CMTimeRange range = SpliceKit_clipRangeForItem(clip);
     if (range.duration.timescale <= 0 || range.duration.value <= 0) {
         *outError = @"Clip has no media range";
@@ -343,12 +386,13 @@ static NSDictionary *SpliceKit_handleBrowserPlaceClip(NSDictionary *params,
             // Resolve everything first: a bad entry must not leave a partial edit.
             NSMutableArray *ranges = [NSMutableArray arrayWithCapacity:specs.count];
             NSArray *browserClips = nil;
+            NSArray *libraries = nil;
             id firstClip = nil;
             for (NSUInteger i = 0; i < specs.count; i++) {
                 NSDictionary *spec = specs[i];
                 NSString *error = nil;
                 id clip = [spec isKindOfClass:[NSDictionary class]]
-                    ? SpliceKit_resolveBrowserClip(spec, &browserClips) : nil;
+                    ? SpliceKit_resolveBrowserClip(spec, &browserClips, &libraries, &error) : nil;
                 id range = clip ? SpliceKit_browserMediaRange(clip, spec, &error) : nil;
                 if (!range) {
                     error = error ?: @"Clip not found. Provide handle, index, or name.";

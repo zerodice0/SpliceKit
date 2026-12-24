@@ -171,6 +171,7 @@ void otio_attachConnectedClips(NSArray *videoTracks, NSArray *audioTracks, NSArr
 NSString *SpliceKit_ladderToString(NSArray<NSNumber *> *ladder);
 
 // SpliceKitLaunchSupport.m
+void SpliceKit_guardInstall(const char *featureName, dispatch_block_t block);
 void SpliceKit_scheduleSoundIsolationUnhideAttempt(NSUInteger attempt);
 
 #pragma GCC visibility pop

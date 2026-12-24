@@ -84,14 +84,21 @@
             message:@"Downloading media..."
            progress:0.05];
     NSURLSessionDownloadTask *task = [self.session downloadTaskWithURL:downloadURL];
-    dispatch_async(self.stateQueue, ^{
+    __block BOOL registered = NO;
+    dispatch_sync(self.stateQueue, ^{
+        if ([job isFinished]) return;
         job.downloadTask = task;
         self.taskToJob[@(task.taskIdentifier)] = job.jobID;
+        registered = YES;
     });
-    [task resume];
+    if (registered && !job.cancelled) [task resume];
+    else [task cancel];
 }
 
 - (NSDictionary *)startImportWithParams:(NSDictionary *)params waitForCompletion:(BOOL)wait {
+    if (wait && [NSThread isMainThread]) {
+        return [self validationError:@"Synchronous URL import is not available on the main thread."];
+    }
     NSString *rawURLString = SpliceKitURLImportTrimmedString(params[@"url"]);
     NSString *urlString = SpliceKitURLImportNormalizeURLString(params[@"url"]);
     if (urlString.length == 0) return [self validationError:@"url parameter required"];
@@ -117,7 +124,7 @@
     job.mode = [self resolvedModeFromParams:params];
     job.targetEvent = SpliceKitURLImportTrimmedString(params[@"target_event"]);
     job.titleOverride = SpliceKitURLImportTrimmedString(params[@"title"]);
-    job.highestQuality = [params[@"highest_quality"] boolValue];
+    job.highestQuality = [SpliceKit_jsonNumber(params[@"highest_quality"]) boolValue];
     job.clipName = [self defaultClipNameForURL:url titleOverride:job.titleOverride];
     job.progress = 0.01;
     job.message = @"Resolving URL...";
@@ -159,18 +166,21 @@
             return;
         }
 
-        if (resolvedTitle.length > 0 && job.titleOverride.length == 0) {
-            job.clipName = SpliceKitURLImportSanitizeFilename(resolvedTitle);
-        }
-
-        if (localPath.length > 0) {
-            job.downloadPath = localPath;
-            if (job.titleOverride.length == 0) {
-                NSString *downloadName = [[localPath lastPathComponent] stringByDeletingPathExtension];
-                if (downloadName.length > 0) {
-                    job.clipName = SpliceKitURLImportSanitizeFilename(downloadName);
+        dispatch_sync(self.stateQueue, ^{
+            if ([job isFinished]) return;
+            if (resolvedTitle.length > 0 && job.titleOverride.length == 0) {
+                job.clipName = SpliceKitURLImportSanitizeFilename(resolvedTitle);
+            }
+            if (localPath.length > 0) {
+                job.downloadPath = localPath;
+                if (job.titleOverride.length == 0) {
+                    NSString *downloadName = localPath.lastPathComponent.stringByDeletingPathExtension;
+                    if (downloadName.length > 0) job.clipName = SpliceKitURLImportSanitizeFilename(downloadName);
                 }
             }
+        });
+
+        if (localPath.length > 0) {
             [self updateJob:job
                       state:SpliceKitURLImportStateNormalizing
                     message:@"Download complete. Inspecting media..."
@@ -182,25 +192,13 @@
         [self beginDownloadForJob:job downloadURL:downloadURL];
     }];
 
-    if (!wait) {
-        return [job snapshot];
-    }
+    if (!wait) return [self statusForJobID:job.jobID];
 
-    NSTimeInterval timeout = 900.0;
-    NSNumber *timeoutNum = params[@"timeout_seconds"];
-    if ([timeoutNum respondsToSelector:@selector(doubleValue)] && [timeoutNum doubleValue] > 0) {
-        timeout = [timeoutNum doubleValue];
-    }
+    NSTimeInterval requested = [SpliceKit_jsonNumber(params[@"timeout_seconds"]) doubleValue];
+    NSTimeInterval timeout = requested > 0 ? MIN(requested, 3600.0) : 900.0;
 
-    long waitResult = dispatch_semaphore_wait(job.completionSemaphore,
+    dispatch_semaphore_wait(job.completionSemaphore,
         dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)));
-    if (waitResult != 0) {
-        [self finishJob:job
-                success:NO
-                  state:SpliceKitURLImportStateFailed
-                message:@"Timed out waiting for URL import to finish."
-                  error:@"Timed out waiting for URL import to finish."];
-    }
     return [self statusForJobID:job.jobID];
 }
 
@@ -215,29 +213,20 @@
 
 - (NSDictionary *)cancelJobID:(NSString *)jobID {
     __block NSDictionary *snapshot = nil;
+    __block NSURLSessionDownloadTask *download = nil;
+    __block AVAssetExportSession *export = nil;
     dispatch_sync(self.stateQueue, ^{
         SpliceKitURLImportJob *job = self.jobs[jobID];
         if (!job) {
             snapshot = @{@"success": @NO, @"error": @"Unknown job_id"};
             return;
         }
-
-        job.cancelled = YES;
-        @synchronized (job) {
-            if (job.resolverTask) {
-                [job.resolverTask terminate];
-                job.resolverTask = nil;
-            }
-            if (job.downloadTask) {
-                [job.downloadTask cancel];
-                job.downloadTask = nil;
-            }
-            if (job.exportSession) {
-                [job.exportSession cancelExport];
-                job.exportSession = nil;
-            }
-        }
         if (![job isFinished]) {
+            job.cancelled = YES;
+            download = job.downloadTask;
+            job.downloadTask = nil;
+            export = job.exportSession;
+            job.exportSession = nil;
             job.state = SpliceKitURLImportStateCancelled;
             job.message = @"Cancelled";
             job.updatedAt = [NSDate date];
@@ -245,6 +234,16 @@
         }
         snapshot = [job snapshot];
     });
+    if (download || export) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            @try {
+                [download cancel];
+                [export cancelExport];
+            } @catch (NSException *exception) {
+                SpliceKit_log(@"[URLImport] Cancel: %@", exception.reason);
+            }
+        });
+    }
     return snapshot;
 }
 

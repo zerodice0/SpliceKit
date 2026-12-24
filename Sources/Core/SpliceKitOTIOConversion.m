@@ -4,6 +4,8 @@
 //
 
 #import "SpliceKitInternal.h"
+#import <limits.h>
+#import <math.h>
 
 #pragma mark - OpenTimelineIO Native Conversion
 
@@ -32,6 +34,10 @@ NSString *otio_time(NSDictionary *rt) {
     double val = [rt[@"value"] doubleValue];
     double rate = [rt[@"rate"] doubleValue];
     if (rate <= 0 || val == 0) return @"0s";
+    // The numerator is scaled by up to 1001 before it is written.
+    if (!isfinite(val) || !isfinite(rate) || fabs(val) > LLONG_MAX / 1024 || rate > LLONG_MAX / 1024) {
+        [NSException raise:NSInvalidArgumentException format:@"OTIO rational time out of range"];
+    }
 
     // Map known SMPTE rates to canonical numerator multiplier and denominator.
     // OTIO stores frame counts at the clip rate. FCPXML needs rational seconds
@@ -71,45 +77,69 @@ NSString *otio_time(NSDictionary *rt) {
         long long g = otio_gcd(num, den);
         num /= g; den /= g;
     }
-    if (num == 0) return @"0s";
+    if (num == 0 || den == 0) return @"0s";
     if (den == 1) return [NSString stringWithFormat:@"%llds", num];
     return [NSString stringWithFormat:@"%lld/%llds", num, den];
 }
 
 /// Get the media reference from an OTIO Clip dict.
 NSDictionary *otio_mediaRef(NSDictionary *clip) {
-    NSDictionary *refs = clip[@"media_references"];
-    NSString *key = clip[@"active_media_reference_key"] ?: @"DEFAULT_MEDIA";
-    NSDictionary *ref = refs[key];
-    if (!ref) ref = clip[@"media_reference"];
-    return ref;
+    NSDictionary *refs = otio_dict(clip[@"media_references"]);
+    id key = clip[@"active_media_reference_key"];
+    if (![key isKindOfClass:[NSString class]]) key = @"DEFAULT_MEDIA";
+    return otio_dict(refs[key]) ?: otio_dict(clip[@"media_reference"]);
 }
 
 /// Check if a media reference is a usable external file.
 BOOL otio_isExternal(NSDictionary *ref) {
-    NSString *schema = ref[@"OTIO_SCHEMA"] ?: @"";
-    return [schema hasPrefix:@"ExternalReference."] && ref[@"target_url"] != nil;
+    id schema = ref[@"OTIO_SCHEMA"];
+    return [schema isKindOfClass:[NSString class]] && [schema hasPrefix:@"ExternalReference."] &&
+        [ref[@"target_url"] isKindOfClass:[NSString class]];
 }
 
-/// Parse a .otio JSON file and convert to FCPXML 1.14 string.
-/// Handles multi-track, transitions, titles, markers, source trimming, connected clips.
-NSString *SpliceKit_otioToFCPXML(NSString *otioPath) {
-    NSData *data = [NSData dataWithContentsOfFile:otioPath];
-    if (!data) { SpliceKit_log(@"[OTIO] Could not read: %@", otioPath); return nil; }
+// Optional OTIO fields are serialized as null; the converter expects absent keys.
+static void otio_removeNulls(id value) {
+    if ([value isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *dict = value;
+        NSMutableArray *nullKeys = nil;
+        for (id key in dict) {
+            id child = dict[key];
+            if (child == (id)kCFNull) {
+                if (!nullKeys) nullKeys = [NSMutableArray array];
+                [nullKeys addObject:key];
+            } else {
+                otio_removeNulls(child);
+            }
+        }
+        if (nullKeys) [dict removeObjectsForKeys:nullKeys];
+    } else if ([value isKindOfClass:[NSArray class]]) {
+        NSMutableArray *array = value;
+        NSUInteger count = array.count;
+        NSUInteger retained = 0;
+        for (NSUInteger i = 0; i < count; i++) {
+            id child = array[i];
+            if (child == (id)kCFNull) continue;
+            otio_removeNulls(child);
+            if (retained != i) array[retained] = child;
+            ++retained;
+        }
+        if (retained != count) [array removeObjectsInRange:NSMakeRange(retained, count - retained)];
+    }
+}
 
-    NSError *jsonErr = nil;
-    NSDictionary *root = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonErr];
-    if (!root || jsonErr) { SpliceKit_log(@"[OTIO] JSON error: %@", jsonErr); return nil; }
-    if (![root[@"OTIO_SCHEMA"] hasPrefix:@"Timeline."]) { SpliceKit_log(@"[OTIO] Not a Timeline"); return nil; }
-
+static NSString *otio_convertTimeline(NSDictionary *root, NSString *otioPath) {
     NSString *projectName = root[@"name"] ?: @"";
     if (![projectName isKindOfClass:[NSString class]] || projectName.length == 0) {
         projectName = otioPath.lastPathComponent.stringByDeletingPathExtension ?: @"Imported";
     }
-    NSArray *tracks = root[@"tracks"][@"children"] ?: @[];
+    NSDictionary *stack = otio_dict(root[@"tracks"]);
+    if (!stack) return nil;
+    id children = stack[@"children"];
+    if (children && ![children isKindOfClass:[NSArray class]]) return nil;
+    NSArray *tracks = children ?: @[];
 
     // Resolution from metadata (Premiere stores it in PremierePro_OTIO)
-    NSDictionary *stackMeta = root[@"tracks"][@"metadata"] ?: @{};
+    NSDictionary *stackMeta = otio_dict(stack[@"metadata"]);
     NSDictionary *pMeta = stackMeta[@"PremierePro_OTIO"] ?: @{};
     int width = [pMeta[@"VideoResolution"][@"width"] intValue] ?: 1920;
     int height = [pMeta[@"VideoResolution"][@"height"] intValue] ?: 1080;
@@ -140,6 +170,7 @@ NSString *SpliceKit_otioToFCPXML(NSString *otioPath) {
         {30.0, 30.1, "30", "100/3000s"}, {49.9, 50.1, "50", "100/5000s"},
         {59.9, 60.0, "5994", "1001/60000s"}, {60.0, 60.1, "60", "100/6000s"},
     };
+    if (!isfinite(fps) || fps > INT_MAX / 100) return nil;
     fmtName = [NSString stringWithFormat:@"FFVideoFormat%dp%d", height, (int)round(fps)];
     frameDur = [NSString stringWithFormat:@"100/%ds", (int)round(fps * 100)];
     for (int i = 0; i < 8; i++) {
@@ -254,4 +285,27 @@ NSString *SpliceKit_otioToFCPXML(NSString *otioPath) {
         otioPath.lastPathComponent, (unsigned long)xml.length,
         (unsigned long)spineItems.count, (unsigned long)assets.count);
     return xml;
+}
+
+NSString *SpliceKit_otioToFCPXML(NSString *otioPath) {
+    @try {
+        NSData *data = [NSData dataWithContentsOfFile:otioPath];
+        if (!data) { SpliceKit_log(@"[OTIO] Could not read: %@", otioPath); return nil; }
+
+        NSError *error = nil;
+        id parsed = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:&error];
+        if (!parsed) { SpliceKit_log(@"[OTIO] JSON error: %@", error); return nil; }
+
+        NSDictionary *root = otio_dict(parsed);
+        id schema = root[@"OTIO_SCHEMA"];
+        if (![schema isKindOfClass:[NSString class]] || ![schema hasPrefix:@"Timeline."]) {
+            SpliceKit_log(@"[OTIO] Not a Timeline");
+            return nil;
+        }
+        otio_removeNulls(root);
+        return otio_convertTimeline(root, otioPath);
+    } @catch (NSException *exception) {
+        SpliceKit_log(@"[OTIO] Conversion failed: %@", exception.reason);
+        return nil;
+    }
 }

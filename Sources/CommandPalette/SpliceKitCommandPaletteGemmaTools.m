@@ -403,7 +403,6 @@ static NSDictionary *SpliceKit_gemmaToolBridgeMap(void) {
 
 // Map Gemma tool arguments to bridge params (some need key remapping)
 static NSDictionary *SpliceKit_gemmaMapArgs(NSString *toolName, NSDictionary *args) {
-    if (!args) return @{};
     NSMutableDictionary *mapped = [args mutableCopy];
 
     // Remap keys where the tool schema uses different names than the bridge
@@ -412,14 +411,6 @@ static NSDictionary *SpliceKit_gemmaMapArgs(NSString *toolName, NSDictionary *ar
             mapped[@"menuPath"] = mapped[@"menu_path"];
             [mapped removeObjectForKey:@"menu_path"];
         }
-    } else if ([toolName isEqualToString:@"set_inspector_property"]) {
-        // Bridge expects: property -> property, value -> value (same names)
-    } else if ([toolName isEqualToString:@"get_inspector_properties"]) {
-        // Bridge expects: section -> section (same)
-    } else if ([toolName isEqualToString:@"toggle_panel"]) {
-        // Bridge expects: panel -> panel (same)
-    } else if ([toolName isEqualToString:@"seek_to_time"]) {
-        // Bridge expects: seconds -> seconds (same)
     } else if ([toolName isEqualToString:@"delete_transcript_silences"]) {
         if (mapped[@"min_duration"]) {
             mapped[@"minDuration"] = mapped[@"min_duration"];
@@ -434,8 +425,6 @@ static NSDictionary *SpliceKit_gemmaMapArgs(NSString *toolName, NSDictionary *ar
             mapped[@"endSeconds"] = mapped[@"end_seconds"];
             [mapped removeObjectForKey:@"end_seconds"];
         }
-    } else if ([toolName isEqualToString:@"add_markers_at_times"]) {
-        // Bridge expects same keys
     } else if ([toolName isEqualToString:@"generate_fcpxml"]) {
         if (mapped[@"project_name"]) {
             mapped[@"projectName"] = mapped[@"project_name"];
@@ -445,28 +434,19 @@ static NSDictionary *SpliceKit_gemmaMapArgs(NSString *toolName, NSDictionary *ar
             mapped[@"frameRate"] = mapped[@"frame_rate"];
             [mapped removeObjectForKey:@"frame_rate"];
         }
-    } else if ([toolName isEqualToString:@"batch_timeline_actions"]) {
-        // Parse actions JSON string to array if needed
-        if ([mapped[@"actions"] isKindOfClass:[NSString class]]) {
-            NSData *d = [(NSString *)mapped[@"actions"] dataUsingEncoding:NSUTF8StringEncoding];
-            NSArray *arr = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
-            if (arr) mapped[@"actions"] = arr;
+    } else if ([toolName isEqualToString:@"batch_timeline_actions"] || [toolName isEqualToString:@"blade_at_times"]) {
+        NSString *key = [toolName isEqualToString:@"batch_timeline_actions"] ? @"actions" : @"times";
+        id array = mapped[key];
+        if ([array isKindOfClass:[NSString class]]) {
+            NSData *data = [array dataUsingEncoding:NSUTF8StringEncoding];
+            array = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
         }
-    } else if ([toolName isEqualToString:@"blade_at_times"]) {
-        // Parse times JSON string to array if needed
-        if ([mapped[@"times"] isKindOfClass:[NSString class]]) {
-            NSData *d = [(NSString *)mapped[@"times"] dataUsingEncoding:NSUTF8StringEncoding];
-            NSArray *arr = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
-            if (arr) mapped[@"times"] = arr;
-        }
-    } else if ([toolName isEqualToString:@"select_clip_in_lane"]) {
-        // Bridge expects: lane -> lane (same)
-    } else if ([toolName isEqualToString:@"assign_role"]) {
-        // Bridge expects: type -> type, role -> role (same)
-    } else if ([toolName isEqualToString:@"share_project"]) {
-        // Bridge expects: destination -> destination (same)
-    } else if ([toolName isEqualToString:@"apply_effect"]) {
-        mapped[@"name"] = FCPPaletteEffectName(mapped[@"name"]);
+        if (![array isKindOfClass:[NSArray class]]) return nil;
+        mapped[key] = array;
+    } else if ([toolName isEqualToString:@"apply_effect"] && mapped[@"name"]) {
+        NSString *name = FCPPaletteEffectName(mapped[@"name"]);
+        if (!name.length) return nil;
+        mapped[@"name"] = name;
     } else if ([toolName isEqualToString:@"apply_transition"]) {
         if (mapped[@"freeze_extend"]) {
             mapped[@"freezeExtend"] = mapped[@"freeze_extend"];
@@ -477,6 +457,8 @@ static NSDictionary *SpliceKit_gemmaMapArgs(NSString *toolName, NSDictionary *ar
 }
 
 - (NSDictionary *)gemmaExecuteTool:(NSString *)toolName arguments:(NSDictionary *)args {
+    if (!SpliceKit_jsonString(toolName).length) return @{@"error": @"Tool name is required"};
+    if (![args isKindOfClass:[NSDictionary class]]) return @{@"error": @"Tool arguments must be a JSON object"};
     NSDictionary *bridgeMap = SpliceKit_gemmaToolBridgeMap();
     NSString *bridgeMethod = bridgeMap[toolName];
     if (!bridgeMethod) {
@@ -484,6 +466,7 @@ static NSDictionary *SpliceKit_gemmaMapArgs(NSString *toolName, NSDictionary *ar
     }
 
     NSDictionary *mappedArgs = SpliceKit_gemmaMapArgs(toolName, args);
+    if (!mappedArgs) return @{@"error": [NSString stringWithFormat:@"Invalid arguments for %@", toolName]};
     NSDictionary *request = @{@"method": bridgeMethod, @"params": mappedArgs};
     NSDictionary *result = SpliceKit_handleRequest(request);
     return result ?: @{@"error": @"No response from bridge"};

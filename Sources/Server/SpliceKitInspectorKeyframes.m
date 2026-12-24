@@ -3,7 +3,7 @@
 //  Finds keyframe targets and clears effect parameter keyframes.
 //
 
-#import "SpliceKitServerInternal.h"
+#import "SpliceKitInspectorInternal.h"
 
 static id SpliceKit_getClipAudioEffectStack(id clip);
 
@@ -200,51 +200,32 @@ NSArray<id> *SpliceKit_keyframeTargetsForClip(id clip) {
     return targets;
 }
 
-static void SpliceKit_collectKeyframedChannelsFromNode(id obj,
-                                                       NSMutableArray *channels,
-                                                       NSMutableSet<NSString *> *seen,
-                                                       NSInteger depth) {
-    if (!obj || depth > 10) return;
+static BOOL SpliceKit_visitInspectorChannels(id obj, id wanted, NSMutableArray *keyframed,
+                                             NSMutableSet<NSString *> *seen, NSInteger depth) {
+    if (!obj || depth > 10) return NO;
+    if (obj == wanted) return YES;
 
-    if ([obj isKindOfClass:[NSArray class]]) {
-        for (id child in (NSArray *)obj) {
-            SpliceKit_collectKeyframedChannelsFromNode(child, channels, seen, depth + 1);
-        }
-        return;
-    }
-    if ([obj isKindOfClass:[NSSet class]]) {
-        for (id child in [(NSSet *)obj allObjects]) {
-            SpliceKit_collectKeyframedChannelsFromNode(child, channels, seen, depth + 1);
-        }
-        return;
-    }
-
-    NSString *nodeKey = [NSString stringWithFormat:@"%p", (__bridge void *)obj];
-    if ([seen containsObject:nodeKey]) return;
+    NSString *nodeKey = SpliceKit_handlePointerKey(obj);
+    if ([seen containsObject:nodeKey]) return NO;
     [seen addObject:nodeKey];
 
-    @try {
-        SEL countSel = NSSelectorFromString(@"keyframeCount");
-        if ([obj respondsToSelector:countSel]) {
-            NSInteger keyframeCount = ((NSInteger (*)(id, SEL))objc_msgSend)(obj, countSel);
-            if (keyframeCount > 0) [channels addObject:obj];
+    if ([obj isKindOfClass:[NSArray class]] || [obj isKindOfClass:[NSSet class]]) {
+        for (id child in obj) {
+            if (SpliceKit_visitInspectorChannels(child, wanted, keyframed, seen, depth)) return YES;
         }
-    } @catch (NSException *e) {}
+        return NO;
+    }
 
-    NSArray<NSString *> *arraySelectors = @[@"channels", @"children", @"visibleEffects"];
-    for (NSString *selName in arraySelectors) {
-        @try {
-            SEL sel = NSSelectorFromString(selName);
-            if (![obj respondsToSelector:sel]) continue;
-            id value = ((id (*)(id, SEL))objc_msgSend)(obj, sel);
-            if (![value isKindOfClass:[NSArray class]]) continue;
-            for (id child in (NSArray *)value) {
-                SpliceKit_collectKeyframedChannelsFromNode(child, channels, seen, depth + 1);
-            }
-        } @catch (NSException *e) {}
+    SEL countSel = @selector(keyframeCount);
+    if (keyframed && [obj respondsToSelector:countSel] &&
+        ((NSInteger (*)(id, SEL))objc_msgSend)(obj, countSel) > 0) {
+        [keyframed addObject:obj];
     }
 
     NSArray<NSString *> *childSelectors = @[
+        @"channels",
+        @"children",
+        @"visibleEffects",
         @"rootChannel",
         @"effectChannels",
         @"propertyChannels",
@@ -276,62 +257,40 @@ static void SpliceKit_collectKeyframedChannelsFromNode(id obj,
             if (![obj respondsToSelector:sel]) continue;
             id child = ((id (*)(id, SEL))objc_msgSend)(obj, sel);
             if (!child) continue;
-            if ([child isKindOfClass:[NSArray class]]) {
-                for (id item in (NSArray *)child) {
-                    SpliceKit_collectKeyframedChannelsFromNode(item, channels, seen, depth + 1);
-                }
-            } else {
-                SpliceKit_collectKeyframedChannelsFromNode(child, channels, seen, depth + 1);
-            }
-        } @catch (NSException *e) {}
+            if (SpliceKit_visitInspectorChannels(child, wanted, keyframed, seen, depth + 1)) return YES;
+        } @catch (NSException *e) {
+            if (keyframed) @throw;
+        }
     }
+    return NO;
+}
+
+BOOL SpliceKit_inspectorContainsChannel(id root, id channel) {
+    if (![channel respondsToSelector:@selector(setCurveDoubleValue:atTime:options:)]) return NO;
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (id target in SpliceKit_keyframeTargetsForClip(root)) {
+        if (SpliceKit_visitInspectorChannels(target, channel, nil, seen, 0)) return YES;
+    }
+    return NO;
 }
 
 NSDictionary *SpliceKit_removeAllKeyframesFromEffectStack(id effectStack, NSString *actionName) {
-    if (!effectStack) {
-        return @{@"channelsCleared": @0, @"keyframesRemoved": @0};
-    }
-
-    NSMutableArray *channels = [NSMutableArray array];
-    NSMutableSet<NSString *> *seen = [NSMutableSet set];
-    SpliceKit_collectKeyframedChannelsFromNode(effectStack, channels, seen, 0);
-
-    if (channels.count == 0) {
-        return @{@"channelsCleared": @0, @"keyframesRemoved": @0};
-    }
-
-    @try {
-        SEL beginSel = NSSelectorFromString(@"actionBegin:animationHint:deferUpdates:");
-        if ([effectStack respondsToSelector:beginSel]) {
-            ((void (*)(id, SEL, id, id, BOOL))objc_msgSend)(
-                effectStack, beginSel, actionName ?: @"Remove All Keyframes", nil, YES);
-        }
-    } @catch (NSException *e) {}
-
-    NSUInteger channelsCleared = 0;
-    NSUInteger keyframesRemoved = 0;
-    for (id channel in channels) {
-        @try {
-            SEL countSel = NSSelectorFromString(@"keyframeCount");
-            NSInteger count = [channel respondsToSelector:countSel]
-                ? ((NSInteger (*)(id, SEL))objc_msgSend)(channel, countSel) : 0;
-            if (count <= 0) continue;
-            if (SpliceKit_removeChannelKeyframes(channel)) {
+    __block NSUInteger channelsCleared = 0;
+    __block NSUInteger keyframesRemoved = 0;
+    NSString *error = SpliceKit_performTimelineEdit(actionName ?: @"Remove All Keyframes",
+        ^NSString *(id timeline, id sequence, id root) {
+            NSMutableArray *channels = [NSMutableArray array];
+            SpliceKit_visitInspectorChannels(effectStack, nil, channels, [NSMutableSet set], 0);
+            for (id channel in channels) {
+                NSInteger count = ((NSInteger (*)(id, SEL))objc_msgSend)(channel, @selector(keyframeCount));
+                if (count <= 0) continue;
+                if (!SpliceKit_removeChannelKeyframes(channel)) return @"Failed to remove channel keyframes";
                 channelsCleared++;
                 keyframesRemoved += (NSUInteger)count;
             }
-        } @catch (NSException *e) {}
-    }
-
-    @try {
-        SEL endSel = NSSelectorFromString(@"actionEnd:save:error:");
-        if ([effectStack respondsToSelector:endSel]) {
-            ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
-                effectStack, endSel, actionName ?: @"Remove All Keyframes", YES, nil);
-        }
-    } @catch (NSException *e) {}
-
-    return @{
+            return nil;
+        });
+    return error ? @{@"error": error} : @{
         @"channelsCleared": @(channelsCleared),
         @"keyframesRemoved": @(keyframesRemoved),
     };

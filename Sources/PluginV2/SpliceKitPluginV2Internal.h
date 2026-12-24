@@ -7,6 +7,7 @@
 #define SpliceKitPluginV2Internal_h
 
 #import "SpliceKitPluginV2.h"
+#import "SpliceKitPluginV2Connection.h"
 #import "SpliceKitPluginRegistry.h"
 #import "SpliceKitPlugins.h"
 #import "SpliceKit.h"
@@ -66,6 +67,7 @@ extern NSDictionary *SpliceKit_handleRequest(NSDictionary *request);
 @property(nonatomic, copy) NSString *subscriptionId;
 @property(nonatomic, strong) NSMutableSet<SpliceKitPluginOwnerV2 *> *owners;
 @property(nonatomic, strong) NSHashTable<SpliceKitRequestContextV2 *> *contexts;
+@property(nonatomic, copy) void (^disconnectHook)(SpliceKitConnectionV2 *);
 @end
 
 @interface SpliceKitRequestContextV2 : NSObject
@@ -89,6 +91,9 @@ BOOL Fail(NSError **error, SpliceKitPluginErrorV2 code, NSString *message);
 void Clear(NSError **error);
 BOOL String(id value);
 BOOL OwnerValid(SpliceKitPluginOwnerV2 *owner, BOOL duringInit);
+BOOL SpliceKitV2MutateLegacyRegistration(NSString *method, NSString *imagePath,
+    BOOL (^mutation)(NSObject *, NSObject *, BOOL, NSString *));
+NSDictionary *SpliceKit_retireLegacyImageMethods(NSString *imagePath);
 
 // SpliceKitPluginV2Transport.m
 extern NSMutableSet *sConnections;

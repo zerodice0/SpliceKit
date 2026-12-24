@@ -20,8 +20,6 @@ static NSArray<NSDictionary *> *SectionColorPresets(void) {
     ];
 }
 
-static const CGFloat kEdgeHitZone = 3.0;  // pixels from edge to trigger resize cursor
-
 @implementation SpliceKitSectionsBarView
 
 + (instancetype)shared {
@@ -182,102 +180,50 @@ static const CGFloat kEdgeHitZone = 3.0;  // pixels from edge to trigger resize 
     _isDragging = YES;
     if (mode == SBDragModeMove) {
         [[NSCursor closedHandCursor] set];
-
-        // Store ghost info for rendering during drag
         _dragGhostSection = sec;
         _dragAnchorOffset = MAX(0.0, MIN(loc.x - x1, x2 - x1));
         _dragGhostX = loc.x;
-
-        // Compute the ghost width in pixels (stays constant during drag)
-        double draggedDuration = sec.endTime - sec.startTime;
-        double tpp = [self timePerPixelSeconds];
-        if (tpp <= 0) tpp = 0.05;
-        CGFloat ghostWidthPx = MAX(10.0, (CGFloat)(draggedDuration / tpp));
-
-        // Remove from the live array but DON'T re-tile yet.
-        // The remaining sections stay at their original positions during
-        // the drag so the layout doesn't jump. Re-tiling happens on drop.
-        [_sections removeObject:sec];
         _dragInsertIndex = NSNotFound;
-        [self setNeedsDisplay:YES];
-
-        // Track mouse in a local loop
-        NSUInteger insertIdx = 0;
-        while (YES) {
-            NSEvent *nextEvent = [self.window nextEventMatchingMask:
-                NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp];
-            if (!nextEvent) break;
-
-            NSPoint eLoc = [self localPointForEvent:nextEvent];
-            _dragGhostX = eLoc.x;
-
-            // Find insertion index
-            insertIdx = _sections.count;
-            for (NSUInteger i = 0; i < _sections.count; i++) {
-                CGFloat sx1 = [self xForTime:_sections[i].startTime];
-                CGFloat sx2 = [self xForTime:_sections[i].endTime];
-                CGFloat midX = (sx1 + sx2) / 2.0;
-                if (eLoc.x < midX) {
-                    insertIdx = i;
-                    break;
-                }
-            }
-
-            _dragInsertIndex = insertIdx;
-            [self setNeedsDisplay:YES];
-
-            if (nextEvent.type == NSEventTypeLeftMouseUp) break;
-        }
-
-        // Re-insert at the chosen position
-        [_sections insertObject:sec atIndex:insertIdx];
-
-        // Re-tile everything contiguously
-        {
-            double c = 0;
-            for (SpliceKitSection *s in _sections) {
-                double dur = s.endTime - s.startTime;
-                s.startTime = c;
-                s.endTime = c + dur;
-                c += dur;
-            }
-        }
-
-        // Clear ghost
-        _dragGhostSection = nil;
-
-        _isDragging = NO;
-        _dragSection = nil;
-        _dragMode = SBDragModeNone;
-        _dragInsertIndex = NSNotFound;
-        _dragAnchorOffset = 0;
-        [self closeGaps];
-        [self setNeedsDisplay:YES];
-        [self saveSections];
-        [[NSCursor arrowCursor] set];
-        SpliceKit_log(@"[Sections] Moved '%@' to index %lu", sec.label, (unsigned long)insertIdx);
-        return; // skip the generic tracking loop below
     }
+}
 
-    // For edge resize: run the standard tracking loop
-    while (_isDragging) {
-        NSEvent *nextEvent = [self.window nextEventMatchingMask:
-            NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp];
-        if (!nextEvent) break;
-
-        if (nextEvent.type == NSEventTypeLeftMouseUp) {
-            [self mouseUp:nextEvent];
-            break;
-        }
-        [self mouseDragged:nextEvent];
+- (NSUInteger)insertionIndexForX:(CGFloat)x {
+    for (NSUInteger i = 0; i < _sections.count; i++) {
+        SpliceKitSection *section = _sections[i];
+        if (section == _dragSection) continue;
+        CGFloat left = [self xForTime:section.startTime], right = [self xForTime:section.endTime];
+        if (x < (left + right) / 2.0) return i;
     }
+    return _sections.count;
+}
+
+- (void)clearSectionDrag {
+    _isDragging = NO;
+    _dragSection = nil;
+    _dragGhostSection = nil;
+    _dragMode = SBDragModeNone;
+    _dragInsertIndex = NSNotFound;
+    _dragAnchorOffset = 0;
+    [self setNeedsDisplay:YES];
 }
 
 - (void)mouseDragged:(NSEvent *)event {
     if (!_isDragging || !_dragSection) return;
+    if ([_sections indexOfObjectIdenticalTo:_dragSection] == NSNotFound) {
+        [self clearSectionDrag];
+        return;
+    }
 
     NSPoint loc = [self localPointForEvent:event];
+    if (_dragMode == SBDragModeMove) {
+        _dragGhostX = loc.x;
+        _dragInsertIndex = [self insertionIndexForX:loc.x];
+        [self setNeedsDisplay:YES];
+        return;
+    }
+
     double newTime = [self timeForX:loc.x];
+    if (!isfinite(newTime)) return;
     if (newTime < 0) newTime = 0;
 
     double minDur = 0.1;
@@ -287,7 +233,8 @@ static const CGFloat kEdgeHitZone = 3.0;  // pixels from edge to trigger resize 
     [_sections sortUsingComparator:^NSComparisonResult(SpliceKitSection *a, SpliceKitSection *b) {
         return a.startTime < b.startTime ? NSOrderedAscending : NSOrderedDescending;
     }];
-    NSUInteger dragIdx = [_sections indexOfObject:_dragSection];
+    NSUInteger dragIdx = [_sections indexOfObjectIdenticalTo:_dragSection];
+    if (dragIdx == NSNotFound) return;
     SpliceKitSection *leftNeighbor = (dragIdx > 0) ? _sections[dragIdx - 1] : nil;
     SpliceKitSection *rightNeighbor = (dragIdx + 1 < _sections.count) ? _sections[dragIdx + 1] : nil;
 
@@ -349,27 +296,34 @@ static const CGFloat kEdgeHitZone = 3.0;  // pixels from edge to trigger resize 
         }
 
     }
-    // Move is handled entirely in mouseDown:'s tracking loop — not here.
-
     [self closeGaps];
     [self setNeedsDisplay:YES];
 }
 
 - (void)mouseUp:(NSEvent *)event {
-    if (_isDragging && _dragSection) {
-        // Re-sort and close gaps after any drag
-        [self closeGaps];
-        [self saveSections];
-        NSString *action = (_dragMode == SBDragModeMove) ? @"Moved" : @"Resized";
-        SpliceKit_log(@"[Sections] %@ '%@' to %.1f-%.1f",
-                      action, _dragSection.label, _dragSection.startTime, _dragSection.endTime);
-    }
-    _isDragging = NO;
-    _dragSection = nil;
-    _dragMode = SBDragModeNone;
-    _dragAnchorOffset = 0;
-
     NSPoint loc = [self localPointForEvent:event];
+    if (_isDragging && _dragSection) {
+        NSUInteger oldIndex = [_sections indexOfObjectIdenticalTo:_dragSection];
+        if (oldIndex != NSNotFound && _dragMode == SBDragModeMove && _dragInsertIndex != NSNotFound) {
+            NSUInteger index = [self insertionIndexForX:loc.x];
+            if (index > oldIndex) index--;
+            [_sections removeObjectAtIndex:oldIndex];
+            [_sections insertObject:_dragSection atIndex:MIN(index, _sections.count)];
+
+            double cursor = 0;
+            for (SpliceKitSection *section in _sections) {
+                double duration = section.endTime - section.startTime;
+                section.startTime = cursor;
+                cursor += duration;
+                section.endTime = cursor;
+            }
+            [self saveSections];
+        } else if (oldIndex != NSNotFound && _dragMode != SBDragModeMove) {
+            [self closeGaps];
+            [self saveSections];
+        }
+    }
+    [self clearSectionDrag];
     [self updateCursorForPoint:loc];
 }
 
@@ -398,14 +352,16 @@ static const CGFloat kEdgeHitZone = 3.0;  // pixels from edge to trigger resize 
 
 #pragma mark - Scroll/Zoom Observation
 - (void)startObserving {
-    [[NSNotificationCenter defaultCenter] addObserver:self
-        selector:@selector(clipViewBoundsChanged:)
-        name:NSViewBoundsDidChangeNotification
-        object:_clipView];
-    [[NSNotificationCenter defaultCenter] addObserver:self
-        selector:@selector(clipViewBoundsChanged:)
-        name:NSViewFrameDidChangeNotification
-        object:_clipView];
+    if (_clipView) {
+        [[NSNotificationCenter defaultCenter] addObserver:self
+            selector:@selector(clipViewBoundsChanged:)
+            name:NSViewBoundsDidChangeNotification
+            object:_clipView];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+            selector:@selector(clipViewBoundsChanged:)
+            name:NSViewFrameDidChangeNotification
+            object:_clipView];
+    }
     // Also observe the timeline view frame changes (zoom)
     [[NSNotificationCenter defaultCenter] addObserver:self
         selector:@selector(clipViewBoundsChanged:)
@@ -414,8 +370,22 @@ static const CGFloat kEdgeHitZone = 3.0;  // pixels from edge to trigger resize 
     _clipView.postsBoundsChangedNotifications = YES;
 }
 
+- (void)stopObserving {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    self.timelineView = nil;
+    self.clipView = nil;
+    _clickedSection = nil;
+    [self clearSectionDrag];
+}
+
 - (void)clipViewBoundsChanged:(NSNotification *)note {
-    [self rebuildLayers];
+    if ([NSThread isMainThread]) {
+        [self rebuildLayers];
+    } else {
+        SpliceKit_executeOnMainThreadAsync(^{
+            if (note.object == self.clipView || note.object == self.timelineView) [self rebuildLayers];
+        });
+    }
 }
 
 - (void)dealloc {

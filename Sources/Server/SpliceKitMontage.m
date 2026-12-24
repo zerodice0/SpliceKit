@@ -4,6 +4,7 @@
 //
 
 #import "SpliceKitMontageInternal.h"
+#import "SpliceKitFlexMusicInternal.h"
 
 // ---------- 6. montage.analyzeClips ----------
 NSDictionary *SpliceKit_handleMontageAnalyze(NSDictionary *params) {
@@ -186,8 +187,8 @@ NSDictionary *SpliceKit_handleMontagePlan(NSDictionary *params) {
     NSArray *beats = params[@"beats"];
     NSArray *bars = params[@"bars"];
     NSArray *clips = params[@"clips"];
-    NSString *style = params[@"style"] ?: @"bar";
-    NSNumber *totalDurationNum = params[@"totalDuration"];
+    NSString *style = SpliceKit_jsonString(params[@"style"] ?: @"bar");
+    if (!style) return @{@"error": @"style must be a string"};
 
     if (!clips || ![clips isKindOfClass:[NSArray class]] || clips.count == 0) {
         return @{@"error": @"clips array parameter required (with handle, duration, score)"};
@@ -209,11 +210,18 @@ NSDictionary *SpliceKit_handleMontagePlan(NSDictionary *params) {
         return @{@"error": @"Not enough timing data (beats/bars) to plan edit. Need at least 2 cut points."};
     }
 
-    double totalDuration = totalDurationNum ? [totalDurationNum doubleValue] :
-        [[cutPoints lastObject] doubleValue];
-
-    // Sort cut points
+    for (id point in cutPoints) {
+        NSNumber *seconds = SpliceKit_jsonNumber(point);
+        if (!seconds || seconds.doubleValue < 0) {
+            return @{@"error": @"Cut points must be finite, nonnegative seconds"};
+        }
+    }
     NSArray *sortedCuts = [cutPoints sortedArrayUsingSelector:@selector(compare:)];
+    double lastCut = [sortedCuts.lastObject doubleValue];
+    NSNumber *requested = SpliceKit_jsonNumber(params[@"totalDuration"] ?: @0);
+    double totalDuration = requested && requested.doubleValue == 0.0 ? lastCut : requested.doubleValue;
+    NSString *durationError = SpliceKit_flexMusicDurationError(totalDuration) ?: SpliceKit_flexMusicDurationError(lastCut);
+    if (durationError) return @{@"error": durationError};
 
     // Sort clips by score descending for assignment
     NSArray *sortedClips = [clips sortedArrayUsingComparator:

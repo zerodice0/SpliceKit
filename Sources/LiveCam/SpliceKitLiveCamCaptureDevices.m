@@ -105,10 +105,13 @@ static NSString *SpliceKitLiveCamResolutionTitleForKey(NSString *key) {
 - (void)deviceAvailabilityChanged:(NSNotification *)note {
     SpliceKit_log(@"[LiveCamCapture] Device availability changed: %@", note.name);
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self reloadDevices];
-        if (self.isVisible && !self.finalizingRecording) {
-            [self reconfigurePreviewSession];
+        if (!self.isVisible) return;
+        if (self.recordingActive || self.finalizingRecording) {
+            self.previewReconfigurePending = YES;
+            return;
         }
+        [self reloadDevices];
+        [self reconfigurePreviewSessionKeepingStatus:NO];
     });
 }
 
@@ -158,7 +161,7 @@ static NSString *SpliceKitLiveCamResolutionTitleForKey(NSString *key) {
             [self updateStatus:@"Microphone access is off, so LiveCam will preview video only until microphone permission is granted."];
         }
 
-        [self reconfigurePreviewSession];
+        [self reconfigurePreviewSessionKeepingStatus:NO];
     });
 }
 

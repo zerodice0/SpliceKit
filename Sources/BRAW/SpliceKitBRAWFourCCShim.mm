@@ -1,9 +1,13 @@
 //
 //  SpliceKitBRAWFourCCShim.mm
-//  Creates shim clones for BRAW clips that AVFoundation cannot read directly.
+//  Creates shims for BRAW clips that AVFoundation cannot read directly.
 //
 
 #import "SpliceKitBRAWInternal.h"
+#include <cerrno>
+#include <copyfile.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #if SPLICEKIT_HAS_BRAW_SDK
 
@@ -12,15 +16,24 @@
 // AVFoundation's MOV parser only exposes a video track if it recognizes the
 // sample-description fourcc as a known video codec. braw/brxq/brst slip through;
 // brvn and other newer variants get silently dropped. To work around this we
-// APFS-clone the .braw file, patch just the 4-byte fourcc in the video stsd
-// from the unknown code to 'brxq', and hand AVAsset the clone. Decode still
-// runs against the original file via our host SDK path (the clone→original map
-// ensures the VT decoder resolves to the real path).
+// patch a clone (or a cached copy) and hand it to AVAsset. Decode still runs
+// against the original file via our host SDK path.
 static NSMutableDictionary<NSString *, NSString *> *SpliceKitBRAWShimCloneToOriginal() {
     static NSMutableDictionary *map;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ map = [NSMutableDictionary dictionary]; });
     return map;
+}
+
+struct SpliceKitBRAWTemporaryShim {
+    NSString *path { nil };
+    ~SpliceKitBRAWTemporaryShim() {
+        if (path) unlink(path.fileSystemRepresentation);
+    }
+};
+
+static bool SpliceKitBRAWWriteShimBytes(FILE *file, uint64_t offset, const void *bytes, size_t size) {
+    return fseeko(file, (off_t)offset, SEEK_SET) == 0 && fwrite(bytes, 1, size, file) == size;
 }
 
 static NSString *SpliceKitBRAWShimDirectory() {
@@ -100,58 +113,18 @@ extern "C" BOOL SpliceKitBRAW_ReadClipMetadata(
     float *outFrameRate,
     uint64_t *outFrameCount);
 
-// Ensure the shim file exists for `originalPath`. Returns the shim path, or
-// nil if shimming isn't needed (fourcc already friendly) or failed.
-// When a shim is created, records clone→original mapping in the shim registry.
-NSString *SpliceKitBRAWEnsureFourCCShim(NSString *originalPath) {
-    if (originalPath.length == 0) return nil;
-    if (![[NSFileManager defaultManager] fileExistsAtPath:originalPath]) return nil;
-
-    uint32_t fourcc = 0;
-    uint64_t fourccOffset = SpliceKitBRAWFindFileFourCCOffset(originalPath, &fourcc);
-    if (fourccOffset == 0 || fourcc == 0) {
-        return nil; // couldn't parse — let AVAsset try the real file
+static NSString *SpliceKitBRAWRegisterShim(NSString *shimPath, NSString *originalPath) {
+    NSMutableDictionary *map = SpliceKitBRAWShimCloneToOriginal();
+    @synchronized (map) {
+        map[shimPath] = originalPath;
     }
-    BOOL friendlyFourCC = SpliceKitBRAWIsAVFriendlyFourCC(fourcc);
-    uint32_t entrySize = SpliceKitBRAWReadStsdEntrySize(originalPath, fourccOffset);
-    // Friendly fourcc + clean 110-byte entry = AVFoundation is happy. Anything
-    // larger means Blackmagic tacked on an extension atom (e.g. 'bfdn' from
-    // Cinema Camera 6K BRAWs) that AVFoundation's MOV parser rejects, so we
-    // shim those too and rewrite the entry to the 110-byte template.
-    if (friendlyFourCC && entrySize > 0 && entrySize <= 110) {
-        return nil;
-    }
-    if (friendlyFourCC) {
-        SpliceKitBRAWTrace([NSString stringWithFormat:@"[fourcc-shim] forcing shim for friendly fourcc 0x%08x with %u-byte stsd entry (%@)",
-                            fourcc, entrySize, originalPath]);
-    }
+    return shimPath;
+}
 
-    // Cache shim by (path, fourcc). Filename is deterministic from inode+mtime
-    // so stale shims don't accumulate.
-    NSError *err = nil;
-    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:originalPath error:&err];
-    if (!attrs) return nil;
-    NSNumber *size = attrs[NSFileSize];
-    NSDate *mtime = attrs[NSFileModificationDate];
-    // Include a shim-schema version so bumping the patch logic (e.g. adding a
-    // de-stereo pass) invalidates cached shims on existing installs instead
-    // of silently continuing to serve pre-fix files.
-    NSString *ident = [NSString stringWithFormat:@"%@-%.0f-%llu-v5",
-                       [[originalPath lastPathComponent] stringByDeletingPathExtension],
-                       mtime.timeIntervalSince1970, size.unsignedLongLongValue];
-    NSString *shimPath = [[SpliceKitBRAWShimDirectory() stringByAppendingPathComponent:ident] stringByAppendingPathExtension:@"braw"];
-
-    if (![[NSFileManager defaultManager] fileExistsAtPath:shimPath]) {
-        // APFS clone (COW): near-zero cost on same volume; falls back to copy
-        // otherwise. Use clonefile() directly so we can pass proper flags.
-        int rc = clonefile(originalPath.UTF8String, shimPath.UTF8String, 0);
-        if (rc != 0) {
-            NSError *copyErr = nil;
-            if (![[NSFileManager defaultManager] copyItemAtPath:originalPath toPath:shimPath error:&copyErr]) {
-                SpliceKitBRAWTrace([NSString stringWithFormat:@"[fourcc-shim] clonefile+copy failed for %@: %@", originalPath, copyErr.localizedDescription]);
-                return nil;
-            }
-        }
+static NSString *SpliceKitBRAWPatchShim(NSString *originalPath, NSString *shimPath,
+    SpliceKitBRAWTemporaryShim &temporary, const struct stat &info,
+    uint32_t fourcc, uint64_t fourccOffset, NSUInteger pathHash) {
+    @autoreleasepool {
         // Patch the stsd video entry to look like brxq's: fourcc → 'brxq',
         // entry size → 110 (truncating extension atoms so AVFoundation doesn't
         // choke on bfdn/vsrc/unknown atoms), and the fixed-layout fields at
@@ -161,11 +134,14 @@ NSString *SpliceKitBRAWEnsureFourCCShim(NSString *originalPath) {
         // This matches Clip.braw's entry exactly for the header, diverging
         // only in media-specific fields that AVFoundation appears not to care
         // about.
-        FILE *shim = fopen(shimPath.UTF8String, "r+b");
+        int fd = open(temporary.path.fileSystemRepresentation, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return nil;
+        FILE *shim = fdopen(fd, "r+b");
         if (!shim) {
-            SpliceKitBRAWTrace([NSString stringWithFormat:@"[fourcc-shim] cannot reopen shim for patching: %@", shimPath]);
+            close(fd);
             return nil;
         }
+        std::unique_ptr<FILE, decltype(&fclose)> handle(shim, fclose);
         // Base 110-byte Clip.braw stsd entry template (fourcc='brxq',
         // known-good header + bver/ctrn extension atoms). For stereoscopic
         // BRAWs we also append a 12-byte custom 'seye' extension atom carrying
@@ -242,12 +218,11 @@ NSString *SpliceKitBRAWEnsureFourCCShim(NSString *originalPath) {
             SpliceKitBRAWRecordPathScale(originalPath, blackmagicRawResolutionScaleFull, sdkWidth, sdkHeight);
         }
 
-        NSUInteger hash = originalPath.hash;
         uint8_t identTag[8] = {
-            (uint8_t)(hash >> 56), (uint8_t)(hash >> 48),
-            (uint8_t)(hash >> 40), (uint8_t)(hash >> 32),
-            (uint8_t)(hash >> 24), (uint8_t)(hash >> 16),
-            (uint8_t)(hash >> 8),  (uint8_t)(hash),
+            (uint8_t)(pathHash >> 56), (uint8_t)(pathHash >> 48),
+            (uint8_t)(pathHash >> 40), (uint8_t)(pathHash >> 32),
+            (uint8_t)(pathHash >> 24), (uint8_t)(pathHash >> 16),
+            (uint8_t)(pathHash >> 8),  (uint8_t)pathHash,
         };
         uint8_t skipFCC[4] = { 's', 'k', 'i', 'p' };
 
@@ -261,51 +236,35 @@ NSString *SpliceKitBRAWEnsureFourCCShim(NSString *originalPath) {
         for (size_t eyeIdx = 0; eyeIdx < videoFourCCFileOffsets.size(); ++eyeIdx) {
             uint64_t thisFourccOff = videoFourCCFileOffsets[eyeIdx];
             uint64_t entryStart = thisFourccOff - 4;
-            if (fseeko(shim, (off_t)entryStart, SEEK_SET) != 0 ||
-                fwrite(kClipBRXQStsdEntry, 1, sizeof(kClipBRXQStsdEntry), shim) != sizeof(kClipBRXQStsdEntry)) {
-                fclose(shim);
-                return nil;
-            }
+            if (!SpliceKitBRAWWriteShimBytes(shim, entryStart, kClipBRXQStsdEntry, sizeof(kClipBRXQStsdEntry))) return nil;
             // In stereo mode: bump entry size 110→122 and append seye atom.
             if (stereoMode) {
                 uint8_t sizeBE[4] = { 0x00, 0x00, 0x00, 0x7a }; // 122
-                if (fseeko(shim, (off_t)entryStart, SEEK_SET) == 0) {
-                    fwrite(sizeBE, 1, 4, shim);
-                }
+                if (!SpliceKitBRAWWriteShimBytes(shim, entryStart, sizeBE, sizeof(sizeBE))) return nil;
                 uint8_t seye[12] = {
                     0x00, 0x00, 0x00, 0x0c,  // atom size = 12
                     's',  'e',  'y',  'e',   // fourcc
                     (uint8_t)eyeIdx,         // eye index (0=left, 1=right)
                     0x00, 0x00, 0x00,        // padding
                 };
-                if (fseeko(shim, (off_t)(entryStart + 110), SEEK_SET) == 0) {
-                    fwrite(seye, 1, sizeof(seye), shim);
-                }
+                if (!SpliceKitBRAWWriteShimBytes(shim, entryStart + 110, seye, sizeof(seye))) return nil;
             }
             // Dims — SDK preferred, else container fallback.
             if (haveSDKDims && sdkWidth > 0 && sdkWidth <= 0xFFFF &&
                 sdkHeight > 0 && sdkHeight <= 0xFFFF) {
-                uint8_t wBE[2] = { (uint8_t)(sdkWidth >> 8),  (uint8_t)(sdkWidth & 0xff) };
-                uint8_t hBE[2] = { (uint8_t)(sdkHeight >> 8), (uint8_t)(sdkHeight & 0xff) };
-                if (fseeko(shim, (off_t)(entryStart + 32), SEEK_SET) == 0) {
-                    fwrite(wBE, 1, 2, shim);
-                    fwrite(hBE, 1, 2, shim);
-                }
+                uint8_t dimensions[4] = {
+                    (uint8_t)(sdkWidth >> 8), (uint8_t)sdkWidth, (uint8_t)(sdkHeight >> 8), (uint8_t)sdkHeight,
+                };
+                if (!SpliceKitBRAWWriteShimBytes(shim, entryStart + 32, dimensions, sizeof(dimensions))) return nil;
             } else if (actualW[0] || actualW[1] || actualH[0] || actualH[1]) {
-                if (fseeko(shim, (off_t)(entryStart + 32), SEEK_SET) == 0) {
-                    fwrite(actualW, 1, 2, shim);
-                    fwrite(actualH, 1, 2, shim);
-                }
+                uint8_t dimensions[4] = { actualW[0], actualW[1], actualH[0], actualH[1] };
+                if (!SpliceKitBRAWWriteShimBytes(shim, entryStart + 32, dimensions, sizeof(dimensions))) return nil;
             }
             // Per-entry identity: path hash + eye index in last byte. Ensures
             // each eye's FD has distinct bytes even if AVFoundation coalesces
             // on header content only.
-            if (fseeko(shim, (off_t)(entryStart + 50), SEEK_SET) == 0) {
-                uint8_t perEye[8];
-                memcpy(perEye, identTag, 8);
-                perEye[7] = (uint8_t)eyeIdx;
-                fwrite(perEye, 1, sizeof(perEye), shim);
-            }
+            identTag[7] = (uint8_t)eyeIdx;
+            if (!SpliceKitBRAWWriteShimBytes(shim, entryStart + 50, identTag, sizeof(identTag))) return nil;
         }
 
         // Update tkhd display dims once (for the first video trak) when we
@@ -324,10 +283,8 @@ NSString *SpliceKitBRAWEnsureFourCCShim(NSString *originalPath) {
                     (uint8_t)(hFixed >> 24), (uint8_t)(hFixed >> 16),
                     (uint8_t)(hFixed >> 8),  (uint8_t)(hFixed & 0xff),
                 };
-                if (fseeko(shim, (off_t)tkhdOff, SEEK_SET) == 0) {
-                    fwrite(wF, 1, 4, shim);
-                    fwrite(hF, 1, 4, shim);
-                }
+                if (!SpliceKitBRAWWriteShimBytes(shim, tkhdOff, wF, sizeof(wF)) ||
+                    !SpliceKitBRAWWriteShimBytes(shim, tkhdOff + sizeof(wF), hF, sizeof(hF))) return nil;
             }
             SpliceKitBRAWTrace([NSString stringWithFormat:@"[fourcc-shim] using SDK dims %ux%u for %@",
                                 sdkWidth, sdkHeight, originalPath]);
@@ -338,8 +295,7 @@ NSString *SpliceKitBRAWEnsureFourCCShim(NSString *originalPath) {
         std::vector<uint64_t> metaOffsets;
         SpliceKitBRAWFindMetaTrakFileOffsets(originalPath, metaOffsets);
         for (uint64_t metaOff : metaOffsets) {
-            if (fseeko(shim, (off_t)metaOff, SEEK_SET) != 0) continue;
-            if (fwrite(skipFCC, 1, 4, shim) != 4) continue;
+            if (!SpliceKitBRAWWriteShimBytes(shim, metaOff, skipFCC, sizeof(skipFCC))) return nil;
         }
         if (!metaOffsets.empty()) {
             SpliceKitBRAWTrace([NSString stringWithFormat:@"[fourcc-shim] stripped %lu meta trak(s) for %@",
@@ -354,14 +310,12 @@ NSString *SpliceKitBRAWEnsureFourCCShim(NSString *originalPath) {
             std::vector<uint64_t> extraVideoOffsets;
             SpliceKitBRAWFindExtraVideoTrakFileOffsets(originalPath, extraVideoOffsets);
             for (uint64_t off : extraVideoOffsets) {
-                if (fseeko(shim, (off_t)off, SEEK_SET) != 0) continue;
-                if (fwrite(skipFCC, 1, 4, shim) != 4) continue;
+                if (!SpliceKitBRAWWriteShimBytes(shim, off, skipFCC, sizeof(skipFCC))) return nil;
             }
             std::vector<uint64_t> stereoAtomOffsets;
             SpliceKitBRAWFindStereoAtomFileOffsets(originalPath, stereoAtomOffsets);
             for (uint64_t off : stereoAtomOffsets) {
-                if (fseeko(shim, (off_t)off, SEEK_SET) != 0) continue;
-                if (fwrite(skipFCC, 1, 4, shim) != 4) continue;
+                if (!SpliceKitBRAWWriteShimBytes(shim, off, skipFCC, sizeof(skipFCC))) return nil;
             }
             if (!extraVideoOffsets.empty() || !stereoAtomOffsets.empty()) {
                 SpliceKitBRAWTrace([NSString stringWithFormat:@"[fourcc-shim] de-stereoed: stripped %lu extra video trak(s) + %lu stereo atom(s) for %@",
@@ -373,17 +327,130 @@ NSString *SpliceKitBRAWEnsureFourCCShim(NSString *originalPath) {
             SpliceKitBRAWTrace([NSString stringWithFormat:@"[fourcc-shim] stereo mode: 2 video traks patched (seye atoms 0/1) for %@",
                                 originalPath]);
         }
-        fclose(shim);
+        if (fclose(handle.release()) != 0) return nil;
+        struct stat current;
+        if (stat(originalPath.fileSystemRepresentation, &current) != 0 ||
+            current.st_dev != info.st_dev || current.st_ino != info.st_ino || current.st_size != info.st_size ||
+            current.st_mtimespec.tv_sec != info.st_mtimespec.tv_sec ||
+            current.st_mtimespec.tv_nsec != info.st_mtimespec.tv_nsec) return nil;
+        if (renamex_np(temporary.path.fileSystemRepresentation, shimPath.fileSystemRepresentation, RENAME_EXCL) == 0) {
+            temporary.path = nil;
+        } else if (errno != EEXIST) {
+            return nil;
+        }
         char oldFCC[5] = { (char)((fourcc>>24)&0xff), (char)((fourcc>>16)&0xff), (char)((fourcc>>8)&0xff), (char)(fourcc&0xff), 0 };
         SpliceKitBRAWTrace([NSString stringWithFormat:@"[fourcc-shim] created %@ (patched '%s'→'brxq', %s, header @%llu) for %@",
                             shimPath, oldFCC, stereoMode ? "stereo entry=122" : "entry=110", fourccOffset, originalPath]);
     }
 
-    NSMutableDictionary *map = SpliceKitBRAWShimCloneToOriginal();
-    @synchronized (map) {
-        map[shimPath] = originalPath;
+    return SpliceKitBRAWRegisterShim(shimPath, originalPath);
+}
+
+static NSString *SpliceKitBRAWCopyShim(NSString *originalPath, NSString *shimPath,
+    struct stat info, uint32_t fourcc, uint64_t fourccOffset, NSUInteger pathHash) {
+    static NSMutableSet<NSString *> *inFlight;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ inFlight = [NSMutableSet set]; });
+    @synchronized (inFlight) {
+        if ([inFlight containsObject:originalPath]) return nil;
+        [inFlight addObject:originalPath];
     }
-    return shimPath;
+
+    __block NSString *readyPath = nil;
+    dispatch_block_t copyAndPatch = ^{
+        @try {
+            NSFileManager *files = [NSFileManager defaultManager];
+            if ([files fileExistsAtPath:shimPath]) {
+                readyPath = SpliceKitBRAWRegisterShim(shimPath, originalPath);
+                return;
+            }
+
+            NSString *directory = shimPath.stringByDeletingLastPathComponent;
+            NSError *error = nil;
+            if (![files createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:&error]) {
+                SpliceKitBRAWTrace([NSString stringWithFormat:@"[fourcc-shim] cannot create %@: %@", directory, error.localizedDescription]);
+                return;
+            }
+            NSNumber *bytesFree = [files attributesOfFileSystemForPath:directory error:nil][NSFileSystemFreeSize];
+            if (!bytesFree || bytesFree.unsignedLongLongValue < (uint64_t)info.st_size) {
+                SpliceKitBRAWTrace([NSString stringWithFormat:@"[fourcc-shim] not enough cache space to copy %@", originalPath]);
+                return;
+            }
+
+            SpliceKitBRAWTemporaryShim temporary;
+            temporary.path = [directory stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+            // Copy file data, following a source symlink without creating one in the cache.
+            int source = open(originalPath.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+            if (source < 0) return;
+            int destination = open(temporary.path.fileSystemRepresentation,
+                O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR);
+            BOOL copied = destination >= 0 && fcopyfile(source, destination, nullptr, COPYFILE_DATA) == 0;
+            int copyError = errno;
+            if (destination >= 0 && close(destination) != 0 && copied) {
+                copied = NO;
+                copyError = errno;
+            }
+            close(source);
+            if (!copied) {
+                SpliceKitBRAWTrace([NSString stringWithFormat:@"[fourcc-shim] cannot copy %@: %s", originalPath, strerror(copyError)]);
+                return;
+            }
+            readyPath = SpliceKitBRAWPatchShim(originalPath, shimPath, temporary, info, fourcc, fourccOffset, pathHash);
+        } @catch (NSException *e) {
+            SpliceKitBRAWTrace([NSString stringWithFormat:@"[fourcc-shim] copy failed for %@: %@", originalPath, e.reason]);
+        } @finally {
+            @synchronized (inFlight) { [inFlight removeObject:originalPath]; }
+        }
+    };
+
+    if ([NSThread isMainThread]) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), copyAndPatch);
+        return nil;
+    }
+    copyAndPatch();
+    return readyPath;
+}
+
+NSString *SpliceKitBRAWEnsureFourCCShim(NSString *originalPath) {
+    if (originalPath.length == 0) return nil;
+    struct stat info;
+    if (stat(originalPath.fileSystemRepresentation, &info) != 0 || !S_ISREG(info.st_mode)) return nil;
+
+    uint32_t fourcc = 0;
+    uint64_t fourccOffset = SpliceKitBRAWFindFileFourCCOffset(originalPath, &fourcc);
+    if (fourccOffset == 0 || fourcc == 0) return nil;
+    uint32_t entrySize = SpliceKitBRAWReadStsdEntrySize(originalPath, fourccOffset);
+    // AVFoundation may drop friendly fourccs too, when the stsd includes extra atoms.
+    if (SpliceKitBRAWIsAVFriendlyFourCC(fourcc) && entrySize > 0 && entrySize <= 110) return nil;
+
+    NSUInteger pathHash = originalPath.hash;
+    NSString *filename = [NSString stringWithFormat:@"%lx-%llu-%llu-%lld-%ld-%lld-v6.braw",
+        (unsigned long)pathHash, (unsigned long long)info.st_dev, (unsigned long long)info.st_ino,
+        (long long)info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec, (long long)info.st_size];
+    NSFileManager *files = [NSFileManager defaultManager];
+    NSString *homeDirectory = SpliceKitBRAWShimDirectory();
+    NSString *homeShim = [homeDirectory stringByAppendingPathComponent:filename];
+    if ([files fileExistsAtPath:homeShim]) return SpliceKitBRAWRegisterShim(homeShim, originalPath);
+
+    NSString *cloneDirectory = homeDirectory;
+    struct stat directoryInfo;
+    if (stat(homeDirectory.fileSystemRepresentation, &directoryInfo) != 0 || directoryInfo.st_dev != info.st_dev) {
+        cloneDirectory = [originalPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@".SpliceKitBRAWShims"];
+        if (![files createDirectoryAtPath:cloneDirectory withIntermediateDirectories:YES attributes:nil error:nil]) {
+            cloneDirectory = nil;
+        }
+    }
+    if (cloneDirectory) {
+        NSString *cloneShim = [cloneDirectory stringByAppendingPathComponent:filename];
+        if ([files fileExistsAtPath:cloneShim]) return SpliceKitBRAWRegisterShim(cloneShim, originalPath);
+        SpliceKitBRAWTemporaryShim temporary;
+        temporary.path = [cloneDirectory stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        if (clonefile(originalPath.fileSystemRepresentation, temporary.path.fileSystemRepresentation, 0) == 0 &&
+            fchmodat(AT_FDCWD, temporary.path.fileSystemRepresentation, S_IRUSR | S_IWUSR, AT_SYMLINK_NOFOLLOW) == 0) {
+            return SpliceKitBRAWPatchShim(originalPath, cloneShim, temporary, info, fourcc, fourccOffset, pathHash);
+        }
+    }
+    return SpliceKitBRAWCopyShim(originalPath, homeShim, info, fourcc, fourccOffset, pathHash);
 }
 
 // Given a (possibly shim) path, return the original BRAW path the caller cares

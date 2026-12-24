@@ -25,24 +25,25 @@
 }
 
 - (void)renameSection:(NSMenuItem *)sender {
-    if (!_clickedSection) return;
-    // Use a simple alert with text field for rename
-    dispatch_async(dispatch_get_main_queue(), ^{
+    SpliceKitSection *section = _clickedSection;
+    if (!section) return;
+    SpliceKit_executeOnMainThreadAsync(^{
+        if ([self->_sections indexOfObjectIdenticalTo:section] == NSNotFound) return;
         NSAlert *alert = [[NSAlert alloc] init];
         alert.messageText = @"Rename Section";
         alert.informativeText = @"Enter a new name for this section:";
         [alert addButtonWithTitle:@"OK"];
         [alert addButtonWithTitle:@"Cancel"];
         NSTextField *input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 200, 24)];
-        input.stringValue = self->_clickedSection.label;
+        input.stringValue = section.label;
         alert.accessoryView = input;
         [alert layout];
         [alert.window makeFirstResponder:input];
         [input selectText:nil];
         if ([alert runModal] == NSAlertFirstButtonReturn) {
             NSString *newName = input.stringValue;
-            if (newName.length > 0) {
-                self->_clickedSection.label = newName;
+            if (newName.length > 0 && [self->_sections indexOfObjectIdenticalTo:section] != NSNotFound) {
+                section.label = newName;
                 [self rebuildLayers];
                 [self saveSections];
                 SpliceKit_log(@"[Sections] Renamed to '%@'", newName);
@@ -76,7 +77,7 @@
         snapEnd = snapStart + 10.0;
     }
 
-    dispatch_async(dispatch_get_main_queue(), ^{
+    SpliceKit_executeOnMainThreadAsync(^{
         NSAlert *alert = [[NSAlert alloc] init];
         alert.messageText = @"Add Section";
         alert.informativeText = [NSString stringWithFormat:

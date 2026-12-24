@@ -17,5 +17,7 @@ BOOL SpliceKit_unswizzleMethod(Class cls, SEL selector) { Unexpected(__func__); 
 void SpliceKit_broadcastEvent(NSDictionary *event) { SpliceKitV2Broadcast(event); }
 NSDictionary *SpliceKit_handleRequest(NSDictionary *request) { Unexpected(__func__); return nil; }
 void SpliceKit_sentryCaptureException(NSException *exception, NSString *context, NSDictionary *data) { Unexpected(__func__); }
-NSDictionary *SpliceKitLua_execute(NSString *code) { Unexpected(__func__); return nil; }
-NSDictionary *SpliceKitLua_executeFile(NSString *path) { Unexpected(__func__); return nil; }
+NSDictionary *SpliceKitLua_executePluginFile(NSString *path, NSString *pluginID, NSString *libDirectory) {
+    Unexpected(__func__); return nil;
+}
+void SpliceKitLua_runAutoScripts(void) { Unexpected(__func__); }

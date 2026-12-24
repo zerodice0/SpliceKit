@@ -21,39 +21,60 @@ NSDictionary *SpliceKit_handleCommandHide(NSDictionary *params) {
 }
 
 NSDictionary *SpliceKit_handleCommandSearch(NSDictionary *params) {
-    NSString *query = params[@"query"] ?: @"";
-    NSArray<SpliceKitCommand *> *results = [[SpliceKitCommandPalette sharedPalette] searchCommands:query];
-    NSMutableArray *items = [NSMutableArray array];
-    NSUInteger limit = [params[@"limit"] unsignedIntegerValue] ?: 20;
-    for (NSUInteger i = 0; i < MIN(results.count, limit); i++) {
-        SpliceKitCommand *cmd = results[i];
-        [items addObject:@{
-            @"name": cmd.name ?: @"",
-            @"action": cmd.action ?: @"",
-            @"type": cmd.type ?: @"",
-            @"category": cmd.categoryName ?: @"",
-            @"detail": cmd.detail ?: @"",
-            @"shortcut": cmd.shortcut ?: @"",
-            @"score": @(cmd.score),
-        }];
-    }
-    return @{@"commands": items, @"total": @(results.count)};
+    NSString *query = SpliceKit_jsonString(params[@"query"] ?: @"");
+    if (!query) return @{@"error": @"query must be a string"};
+    NSNumber *limitValue = SpliceKit_jsonNumber(params[@"limit"] ?: @20);
+    if (!limitValue || limitValue.doubleValue < 0) return @{@"error": @"limit must be a nonnegative number"};
+    NSUInteger limit = limitValue.unsignedIntegerValue ?: 20;
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{
+        NSArray<SpliceKitCommand *> *matches = [[SpliceKitCommandPalette sharedPalette] searchCommands:query];
+        NSUInteger count = MIN(matches.count, limit);
+        NSMutableArray *items = [NSMutableArray arrayWithCapacity:count];
+        for (NSUInteger i = 0; i < count; i++) {
+            SpliceKitCommand *cmd = matches[i];
+            [items addObject:@{
+                @"name": cmd.name ?: @"",
+                @"action": cmd.action ?: @"",
+                @"type": cmd.type ?: @"",
+                @"category": cmd.categoryName ?: @"",
+                @"detail": cmd.detail ?: @"",
+                @"shortcut": cmd.shortcut ?: @"",
+                @"score": @(cmd.score),
+            }];
+        }
+        result = @{@"commands": items, @"total": @(matches.count)};
+    });
+    return result ?: @{@"error": @"Could not search commands"};
 }
 
 NSDictionary *SpliceKit_handleCommandExecute(NSDictionary *params) {
-    NSString *action = params[@"action"];
-    NSString *type = params[@"type"] ?: @"timeline";
+    NSString *action = SpliceKit_jsonString(params[@"action"]);
+    NSString *type = SpliceKit_jsonString(params[@"type"] ?: @"timeline");
     if (!action) return @{@"error": @"action parameter required"};
-    return [[SpliceKitCommandPalette sharedPalette] executeCommand:action type:type];
+    if (!type) return @{@"error": @"type must be a string"};
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{
+        result = [[SpliceKitCommandPalette sharedPalette] executeCommand:action type:type];
+    });
+    return result ?: @{@"error": @"Could not execute command"};
 }
 
 NSDictionary *SpliceKit_handleCommandAI(NSDictionary *params) {
-    NSString *query = params[@"query"];
+    NSString *query = SpliceKit_jsonString(params[@"query"]);
     if (!query) return @{@"error": @"query parameter required"};
+    if ([NSThread isMainThread]) return @{@"error": @"Command AI cannot wait on the main thread"};
 
     // Allow overriding the engine via params: "engine": "standard" | "agentic" | "gemma"
-    NSString *engineOverride = params[@"engine"];
-    SpliceKitAIEngine engine = [SpliceKitCommandPalette sharedPalette].aiEngine;
+    NSString *engineOverride = SpliceKit_jsonString(params[@"engine"]);
+    if (params[@"engine"] && !engineOverride) return @{@"error": @"engine must be a string"};
+    __block SpliceKitCommandPalette *palette = nil;
+    __block SpliceKitAIEngine engine;
+    SpliceKit_executeOnMainThread(^{
+        palette = [SpliceKitCommandPalette sharedPalette];
+        engine = palette.aiEngine;
+    });
+    if (!palette) return @{@"error": @"Command palette unavailable"};
     if ([engineOverride isEqualToString:@"standard"]) {
         engine = SpliceKitAIEngineAppleIntelligence;
     } else if ([engineOverride isEqualToString:@"agentic"]) {
@@ -74,7 +95,7 @@ NSDictionary *SpliceKit_handleCommandAI(NSDictionary *params) {
     __block NSDictionary *result = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
-    [[SpliceKitCommandPalette sharedPalette] executeNaturalLanguage:query
+    [palette executeNaturalLanguage:query
         completion:^(NSArray<NSDictionary *> *actions, NSString *error) {
             if (error) {
                 result = @{@"error": error};
@@ -84,56 +105,56 @@ NSDictionary *SpliceKit_handleCommandAI(NSDictionary *params) {
             dispatch_semaphore_signal(sem);
         }];
 
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC));
-    return result ?: @{@"error": @"AI request timed out"};
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC)) != 0) {
+        return @{@"error": @"AI request timed out"};
+    }
+    return result;
 }
 
 NSDictionary *SpliceKit_handleCommandAIGemma(NSDictionary *params) {
-    NSString *query = params[@"query"];
+    NSString *query = SpliceKit_jsonString(params[@"query"]);
     if (!query) return @{@"error": @"query parameter required"};
-
-    NSString *model = params[@"model"];
-    if (model) {
-        [SpliceKitCommandPalette sharedPalette].gemmaModel = model;
-    }
+    NSString *model = SpliceKit_jsonString(params[@"model"]);
+    if (params[@"model"] && !model.length) return @{@"error": @"model must be a nonempty string"};
+    if ([NSThread isMainThread]) return @{@"error": @"Gemma AI cannot wait on the main thread"};
 
     __block NSDictionary *result = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-
-    [[SpliceKitCommandPalette sharedPalette] executeNaturalLanguageGemma:query
-        completion:^(NSString *summary, NSString *error) {
-            if (error) {
-                result = @{@"error": error};
-            } else {
-                result = @{@"summary": summary ?: @"Done."};
-            }
+    SpliceKit_executeOnMainThread(^{
+        SpliceKitCommandPalette *palette = [SpliceKitCommandPalette sharedPalette];
+        if (model) palette.gemmaModel = model;
+        [palette executeNaturalLanguageGemma:query completion:^(NSString *summary, NSString *error) {
+            result = error ? @{@"error": error} : @{@"summary": summary ?: @"Done."};
             dispatch_semaphore_signal(sem);
         }];
+    });
 
-    // 5 minute timeout — multi-turn loops take longer than single-shot AI
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_SEC));
-    return result ?: @{@"error": @"Gemma AI request timed out"};
+    // Multi-turn loops take longer than single-shot AI.
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 300LL * NSEC_PER_SEC)) != 0) {
+        return @{@"error": @"Gemma AI request timed out"};
+    }
+    return result;
 }
 
 NSDictionary *SpliceKit_handleCommandAIAppleAgentic(NSDictionary *params) {
-    NSString *query = params[@"query"];
+    NSString *query = SpliceKit_jsonString(params[@"query"]);
     if (!query) return @{@"error": @"query parameter required"};
+    if ([NSThread isMainThread]) return @{@"error": @"Apple Intelligence+ cannot wait on the main thread"};
 
     __block NSDictionary *result = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    SpliceKit_executeOnMainThread(^{
+        [[SpliceKitCommandPalette sharedPalette] executeNaturalLanguageAppleAgentic:query
+            completion:^(NSString *summary, NSString *error) {
+                result = error ? @{@"error": error} : @{@"summary": summary ?: @"Done."};
+                dispatch_semaphore_signal(sem);
+            }];
+    });
 
-    [[SpliceKitCommandPalette sharedPalette] executeNaturalLanguageAppleAgentic:query
-        completion:^(NSString *summary, NSString *error) {
-            if (error) {
-                result = @{@"error": error};
-            } else {
-                result = @{@"summary": summary ?: @"Done."};
-            }
-            dispatch_semaphore_signal(sem);
-        }];
-
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_SEC));
-    return result ?: @{@"error": @"Apple Intelligence+ request timed out"};
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 300LL * NSEC_PER_SEC)) != 0) {
+        return @{@"error": @"Apple Intelligence+ request timed out"};
+    }
+    return result;
 }
 
 #pragma mark - Menu Execute Handler

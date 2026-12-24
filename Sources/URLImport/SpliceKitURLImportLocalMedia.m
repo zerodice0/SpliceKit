@@ -1,402 +1,500 @@
 //
 //  SpliceKitURLImportLocalMedia.m
-//  Produces cached, compatible shadow files for local media that Final Cut Pro cannot import directly.
+//  Produces cached, compatible shadow files for local import.
 //
 
 #import "SpliceKitURLImportInternal.h"
+#import <libkern/OSByteOrder.h>
+#import <stdio.h>
+#import <sys/mount.h>
 
-static NSDictionary *SpliceKitURLImportRewriteVP9TimestampsSynchronously(NSString *sourcePath,
-                                                                         NSString *clipName,
-                                                                         NSDictionary *mediaInfo,
-                                                                         NSString **outError) {
-    NSString *ffmpeg = SpliceKitURLImportFFmpegPath();
-    if (ffmpeg.length == 0) {
-        if (outError) {
-            *outError = @"SpliceKit could not find ffmpeg to normalize this media during import.";
-        }
-        return nil;
-    }
+static NSString * const kTranscodeRequiresImport = @"This file must be imported before it can be transcoded.";
 
-    NSString *normalizationMode = SpliceKitURLImportTrimmedString(mediaInfo[@"normalizationMode"]);
-    BOOL needsTimestampRewrite = SpliceKitURLImportNormalizationModeNeedsTimestampRewrite(normalizationMode);
-    if (!SpliceKitURLImportNormalizationModeUsesStreamCopy(normalizationMode)) {
-        if (outError) {
-            *outError = @"SpliceKit could not stream-copy normalize this source.";
-        }
-        return nil;
-    }
+@interface SpliceKitURLImportShadow : NSObject
+@property (nonatomic, copy) NSString *version;
+@property (nonatomic, strong) NSURL *url;
+@property (nonatomic, copy) NSString *error;
+@property (nonatomic) NSTimeInterval failedAt;
+@end
+@implementation SpliceKitURLImportShadow
+@end
 
-    int canonicalTimescale = [mediaInfo[@"canonicalFrameTimescale"] intValue];
-    int canonicalFrameTicks = [mediaInfo[@"canonicalFrameTicks"] intValue];
-    if (needsTimestampRewrite && (canonicalTimescale <= 0 || canonicalFrameTicks <= 0)) {
-        if (outError) {
-            *outError = @"SpliceKit could not derive a canonical CFR time base for this VP9 source.";
-        }
-        return nil;
-    }
+@interface SpliceKitURLImportShadowWork : NSObject
+@property (nonatomic, strong) dispatch_group_t done;
+@property (atomic, strong) SpliceKitURLImportShadow *result;
+@property (atomic) NSTimeInterval activity;
+@end
+@implementation SpliceKitURLImportShadowWork
+@end
 
-    BOOL audioCanStreamCopy = ![mediaInfo[@"audioCanStreamCopy"] isKindOfClass:[NSNumber class]] ||
-        [mediaInfo[@"audioCanStreamCopy"] boolValue];
-    NSString *videoCodec = SpliceKitURLImportTrimmedString(mediaInfo[@"videoCodec"]).lowercaseString;
-    BOOL videoIsHEVC = [videoCodec isEqualToString:@"hevc"] ||
-                       [videoCodec isEqualToString:@"h265"] ||
-                       [videoCodec isEqualToString:@"hev1"] ||
-                       [videoCodec isEqualToString:@"hvc1"];
+static NSCache<NSString *, SpliceKitURLImportShadow *> *sShadows;
+static NSMutableDictionary<NSString *, SpliceKitURLImportShadowWork *> *sPreparing;
+static NSOperationQueue *sShadowWorkers;
+static SpliceKitURLImportShadowWork *sWorkerActivity;
 
-    NSString *safeName = SpliceKitURLImportSanitizeFilename(clipName.length > 0
-        ? clipName
-        : [[sourcePath lastPathComponent] stringByDeletingPathExtension]);
-    NSString *outputExtension = SpliceKitURLImportOutputExtensionForNormalizationMode(normalizationMode);
-    NSString *outputName = [NSString stringWithFormat:@"%@.%@", safeName, outputExtension];
-    NSString *outputPath = SpliceKitURLImportUniquePathForFilename(outputName,
-                                                                   SpliceKitURLImportSharedNormalizedDirectory());
-    [[NSFileManager defaultManager] removeItemAtPath:outputPath error:nil];
-
-    NSTask *task = [[NSTask alloc] init];
-    task.executableURL = [NSURL fileURLWithPath:ffmpeg];
-    // Explicit per-stream mapping keeps subtitle/attachment streams out of the
-    // MP4 mux. MKV files regularly ship with subrip subtitles and font
-    // attachments that the ISO BMFF muxer can't handle.
-    NSMutableArray *arguments = [NSMutableArray arrayWithArray:@[
-        @"-hide_banner",
-        @"-y",
-        @"-i", sourcePath,
-        @"-map", @"0:v:0",
-        @"-map", @"0:a:0?",
-        @"-c:v", @"copy",
-    ]];
-    if (videoIsHEVC) {
-        // Force the `hvc1` sample-entry tag — AVFoundation / Final Cut refuse
-        // to decode HEVC muxed with ffmpeg's default `hev1` tag.
-        [arguments addObjectsFromArray:@[@"-tag:v", @"hvc1"]];
-    }
-    if (audioCanStreamCopy) {
-        [arguments addObjectsFromArray:@[@"-c:a", @"copy"]];
-    } else {
-        [arguments addObjectsFromArray:@[
-            @"-c:a", @"aac",
-            @"-b:a", @"192k",
-            @"-ac", @"2",
-        ]];
-    }
-    if (needsTimestampRewrite) {
-        // B-frame-safe CFR timestamp rewrite (see the matching comment in
-        // normalizeJob:). DTS = N * frameTicks; PTS preserves the source
-        // PTS-DTS offset snapped to whole frame-durations so h264/hevc/av1
-        // display order survives. For VP9/VP8 the offset term collapses to 0.
-        NSString *settsArg = [NSString stringWithFormat:
-            @"setts=time_base=1/%d:dts=N*%d:pts=N*%d+round((PTS-DTS)*TB*%d/%d)*%d:duration=%d",
-            canonicalTimescale,
-            canonicalFrameTicks,
-            canonicalFrameTicks,
-            canonicalTimescale,
-            canonicalFrameTicks,
-            canonicalFrameTicks,
-            canonicalFrameTicks];
-        [arguments addObjectsFromArray:@[@"-bsf:v", settsArg]];
-    }
-    [arguments addObjectsFromArray:@[@"-movflags", @"+faststart", outputPath]];
-    task.arguments = arguments;
-
-    SpliceKit_log(@"[VP9Import] ffmpeg remux args: %@", [arguments componentsJoinedByString:@" "]);
-
-    NSPipe *pipe = [NSPipe pipe];
-    task.standardOutput = pipe;
-    task.standardError = pipe;
-
-    NSError *launchError = nil;
-    if (![task launchAndReturnError:&launchError]) {
-        if (outError) {
-            *outError = launchError.localizedDescription ?: @"Could not launch ffmpeg for VP9 timestamp normalization.";
-        }
-        return nil;
-    }
-
-    NSData *logData = [[pipe fileHandleForReading] readDataToEndOfFile];
-    [task waitUntilExit];
-    NSString *ffmpegLog = SpliceKitURLImportTrimmedString(SpliceKitURLImportStringFromData(logData));
-    if (task.terminationStatus != 0) {
-        if (outError) {
-            *outError = ffmpegLog.length > 0 ? ffmpegLog : @"ffmpeg failed while rewriting VP9 timestamps.";
-        }
-        return nil;
-    }
-
-    NSDictionary *rewrittenInfo = [[SpliceKitURLImportService sharedService] inspectMediaAtPath:outputPath];
-    if (rewrittenInfo[@"error"]) {
-        if (outError) *outError = rewrittenInfo[@"error"];
-        return nil;
-    }
-
-    return @{
-        @"path": outputPath,
-        @"mediaInfo": rewrittenInfo,
-    };
+static NSTimeInterval SpliceKitURLImportUptime(void) {
+    return NSProcessInfo.processInfo.systemUptime;
 }
 
-// Deterministic shadow path: same source file → same .mp4 filename. The hash
-// folds in size + mtime, so any change to the source invalidates the shadow
-// automatically. Restarts don't produce duplicates (Fix.mp4, Fix-1.mp4,
-// Fix-2.mp4, …) because the shadow path is a pure function of the source;
-// before remuxing we just check whether the destination already exists.
-//
-// Using the filesystem as the cache has a nice side-effect: a single FCP
-// session that triggers the hook 5× per Media Import row (thumbnail →
-// metadata → preview → validate → import) pays the ~200ms ffmpeg cost once
-// and then reuses the on-disk shadow instantly.
-static NSString *SpliceKitURLImportShadowFilenameForSource(NSString *sourcePath, NSString *extension) {
-    if (sourcePath.length == 0) return nil;
-    NSError *attrError = nil;
-    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:sourcePath
-                                                                            error:&attrError];
-    NSDate *mtime = attrs.fileModificationDate;
-    unsigned long long size = attrs.fileSize;
-    long long mtimeInt = mtime ? (long long)llround(mtime.timeIntervalSince1970) : 0;
-
-    NSString *base = SpliceKitURLImportSanitizeFilename(
-        [[sourcePath lastPathComponent] stringByDeletingPathExtension]);
-    if (base.length == 0) base = @"shadow";
-
-    NSString *key = [NSString stringWithFormat:@"%@|%llu|%lld", sourcePath, size, mtimeInt];
-    const char *cStr = key.UTF8String;
-    NSUInteger hash = 5381;
-    for (NSUInteger i = 0; cStr && cStr[i]; i++) {
-        hash = ((hash << 5) + hash) ^ (unsigned char)cStr[i];
-    }
-    return [NSString stringWithFormat:@"%@.%08lx.%@", base, (unsigned long)(hash & 0xffffffff),
-            extension.length > 0 ? extension : @"mp4"];
+static void SpliceKitURLImportMarkProgress(SpliceKitURLImportShadowWork *work) {
+    NSTimeInterval now = SpliceKitURLImportUptime();
+    work.activity = now;
+    sWorkerActivity.activity = now;
 }
 
-// Extensions we potentially remux. Matroska-family files are always inspected
-// (and usually rewritten to a shadow MP4); MP4-family files are inspected only
-// to catch the specific case of HEVC muxed with the `hev1` sample-entry tag,
-// which AVFoundation / Final Cut refuse to decode (they require `hvc1`).
-// Everything else short-circuits immediately — without the gate, a hook like
-// FFFileImporter.scanURLForFiles: on a folder with thousands of Motion
-// templates / JDownloader class files / thumbnails would spawn a tree-wide
-// storm of ffprobe calls and stall FCP's Processing Files dialog.
-static BOOL SpliceKitURLImportPathHasRemuxableExtension(NSString *path) {
-    NSString *ext = [[path pathExtension] lowercaseString];
-    if (ext.length == 0) return NO;
-    return [ext isEqualToString:@"mkv"] ||
-           [ext isEqualToString:@"webm"] ||
-           [ext isEqualToString:@"mka"] ||
-           [ext isEqualToString:@"mk3d"] ||
-           [ext isEqualToString:@"mp4"] ||
-           [ext isEqualToString:@"m4v"] ||
-           [ext isEqualToString:@"mov"];
+static void SpliceKitURLImportEnsureShadowState(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sShadows = [[NSCache alloc] init];
+        sShadows.countLimit = 2048;
+        sPreparing = [NSMutableDictionary dictionary];
+        sWorkerActivity = [[SpliceKitURLImportShadowWork alloc] init];
+        sShadowWorkers = [[NSOperationQueue alloc] init];
+        sShadowWorkers.name = @"com.splicekit.local-media";
+        sShadowWorkers.maxConcurrentOperationCount = 4;
+        sShadowWorkers.qualityOfService = NSQualityOfServiceUserInitiated;
+    });
 }
 
-// Fast-path for MP4 sources whose only problem is the `hev1` sample-entry tag.
-// A full ffmpeg stream-copy would rewrite all the video data (20+ GB on a
-// Dolby Vision iTunes rip) just to change 4 bytes. Instead:
-//   1. APFS clonefile() — near-instant COW snapshot, no disk duplication.
-//   2. mmap the clone, scan the first 64 MB for "hev1" in a plausible box
-//      header, verify it's a sample-entry (size in [32, 10MB], not metadata).
-//   3. Overwrite those 4 bytes with "hvc1" and msync.
-// Total extra disk usage: ~KB (the one modified block). Typical runtime: a
-// few ms for the scan, bounded by the moov box size on disk.
-//
-// Only applies when the source MP4 already has HEVC parameter sets in its
-// sample-description extradata (the common case — ffprobe reports
-// extradata_size > 0). If the parameter sets were inline-only, the decoder
-// would still fail after the tag flip; we leave that edge case to the ffmpeg
-// fallback.
-static BOOL SpliceKitURLImportRetagMP4HEVCInPlace(NSString *sourcePath,
-                                                   NSString *shadowPath,
-                                                   NSString **outError) {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    [fm removeItemAtPath:shadowPath error:nil];
-    [fm createDirectoryAtPath:[shadowPath stringByDeletingLastPathComponent]
-        withIntermediateDirectories:YES attributes:nil error:nil];
-
-    const char *src = sourcePath.fileSystemRepresentation;
-    const char *dst = shadowPath.fileSystemRepresentation;
-    if (clonefile(src, dst, 0) != 0) {
-        if (outError) {
-            *outError = [NSString stringWithFormat:
-                @"clonefile(%@ -> %@) failed: %s (likely cross-volume — shadow dir must live on the same APFS volume as the source)",
-                sourcePath.lastPathComponent, shadowPath.lastPathComponent, strerror(errno)];
-        }
-        return NO;
+static NSString *SpliceKitURLImportLocalSourcePath(NSURL *url) {
+    if (![url isKindOfClass:[NSURL class]] || !url.isFileURL || url.hasDirectoryPath) return nil;
+    NSString *ext = url.pathExtension.lowercaseString;
+    if (![@[@"mkv", @"webm", @"mk3d", @"mka", @"mp4", @"mov", @"m4v"] containsObject:ext]) {
+        return nil;
     }
+    static NSString *shadowPrefix;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ shadowPrefix = [SpliceKitURLImportNormalizedDirectoryPath() stringByAppendingString:@"/"]; });
+    NSString *path = url.path;
+    return path.length && ![path hasPrefix:shadowPrefix] ? path : nil;
+}
 
-    int fd = open(dst, O_RDWR);
-    if (fd < 0) {
-        if (outError) {
-            *outError = [NSString stringWithFormat:@"open clone for writing failed: %s", strerror(errno)];
-        }
-        return NO;
-    }
-
+static NSString *SpliceKitURLImportSourceVersion(NSString *path) {
     struct stat st;
-    if (fstat(fd, &st) != 0) {
-        close(fd);
-        if (outError) *outError = [NSString stringWithFormat:@"fstat failed: %s", strerror(errno)];
-        return NO;
+    if (stat(path.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) return nil;
+    return [NSString stringWithFormat:@"%lld:%lld:%ld", (long long)st.st_size,
+            (long long)st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec];
+}
+
+static NSString *SpliceKitURLImportShadowName(NSString *path, NSString *version) {
+    NSString *key = [NSString stringWithFormat:@"shadow-v2|%@|%@", path, version];
+    uint64_t hash = 5381;
+    for (const unsigned char *p = (const unsigned char *)key.UTF8String; *p; p++) {
+        hash = (hash * 33) ^ *p;
     }
+    return [NSString stringWithFormat:@"%@.%016llx.mp4",
+        SpliceKitURLImportSanitizeFilename(path.lastPathComponent.stringByDeletingPathExtension),
+        (unsigned long long)hash];
+}
 
-    // Scan bounds — moov box is normally at the start for faststart MP4s and
-    // at the end otherwise. 64 MB from the start covers faststart movs, plus
-    // we also scan 64 MB from the end for non-faststart cases.
-    size_t fileSize = (size_t)st.st_size;
-    size_t scanLen = fileSize < (64 * 1024 * 1024) ? fileSize : (64 * 1024 * 1024);
+static BOOL SpliceKitURLImportIsShadowFile(NSString *path) {
+    struct stat st;
+    return stat(path.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+}
 
-    BOOL found = NO;
-    off_t regions[2][2] = {
-        { 0, (off_t)scanLen },
-        { (off_t)(fileSize > scanLen ? fileSize - scanLen : 0), (off_t)scanLen },
-    };
-    int regionCount = (fileSize > scanLen) ? 2 : 1;
+static NSURL *SpliceKitURLImportExistingShadow(NSString *path, NSString *version) {
+    if (!version) return nil;
+    NSString *shadow = [SpliceKitURLImportNormalizedDirectoryPath()
+        stringByAppendingPathComponent:SpliceKitURLImportShadowName(path, version)];
+    return SpliceKitURLImportIsShadowFile(shadow) ? [NSURL fileURLWithPath:shadow] : nil;
+}
 
-    for (int r = 0; r < regionCount && !found; r++) {
-        off_t offset = regions[r][0];
-        size_t length = (size_t)regions[r][1];
-        // mmap requires page-aligned offsets.
-        long pageSize = sysconf(_SC_PAGESIZE);
-        off_t alignedOffset = offset - (offset % pageSize);
-        size_t alignBias = (size_t)(offset - alignedOffset);
-        size_t mapLen = length + alignBias;
-        if (alignedOffset + (off_t)mapLen > (off_t)fileSize) {
-            mapLen = (size_t)(fileSize - alignedOffset);
-        }
-
-        unsigned char *map = mmap(NULL, mapLen, PROT_READ | PROT_WRITE,
-                                  MAP_SHARED, fd, alignedOffset);
-        if (map == MAP_FAILED) continue;
-
-        for (size_t i = alignBias; i + 8 <= mapLen; i++) {
-            if (map[i] != 'h' || map[i + 1] != 'e' ||
-                map[i + 2] != 'v' || map[i + 3] != '1') {
-                continue;
-            }
-            // A sample entry box header is: [4 bytes size][4 bytes type].
-            // The size field sits at bytes i-4 through i-1. Require it to be
-            // in a plausible range for a sample entry so we don't rewrite
-            // random metadata that happens to contain the ascii "hev1".
-            if (i < 4) continue;
-            uint32_t size = ((uint32_t)map[i - 4] << 24) |
-                            ((uint32_t)map[i - 3] << 16) |
-                            ((uint32_t)map[i - 2] <<  8) |
-                            ((uint32_t)map[i - 1]);
-            if (size < 32 || size > (10 * 1024 * 1024)) continue;
-
-            // "hev1" -> "hvc1": index 1 changes e->v, index 2 changes v->c,
-            // indices 0 (h) and 3 (1) stay. Don't write to index 3 without
-            // changing it — in the cloned file that would allocate a fresh
-            // block for a no-op write.
-            map[i + 1] = 'v';
-            map[i + 2] = 'c';
-            msync(map + i, 4, MS_SYNC);
-            SpliceKit_log(@"[VP9Import] retag: rewrote hev1 -> hvc1 at file offset %lld",
-                          (long long)(alignedOffset + (off_t)i));
-            found = YES;
-            break;
-        }
-
-        munmap(map, mapLen);
-    }
-
-    close(fd);
-
-    if (!found) {
-        [fm removeItemAtPath:shadowPath error:nil];
-        if (outError) {
-            *outError = @"Did not find a hev1 sample-entry in the source MP4 within the first or last 64 MB.";
-        }
-        return NO;
+static BOOL SpliceKitURLImportReadAt(int fd, off_t offset, void *buffer, size_t length) {
+    unsigned char *bytes = buffer;
+    while (length > 0) {
+        ssize_t n = pread(fd, bytes, length, offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return NO;
+        bytes += n;
+        offset += n;
+        length -= n;
     }
     return YES;
 }
 
-NSURL *SpliceKitURLImportMaybeRewriteLocalFileURL(NSURL *fileURL,
-                                                         NSString **outError) {
-    if (![fileURL isKindOfClass:[NSURL class]] || !fileURL.isFileURL) return fileURL;
+typedef struct {
+    BOOL sawSampleEntry;
+    BOOL needsPreparation;
+    BOOL writeTag;
+    BOOL retagged;
+} SpliceKitURLImportMP4Scan;
 
-    NSString *sourcePath = fileURL.path.stringByStandardizingPath;
-    if (SpliceKitURLImportPathIsWithinDirectory(sourcePath,
-                                                SpliceKitURLImportSharedNormalizedDirectory())) {
-        return fileURL;
-    }
-    if (!SpliceKitURLImportPathHasRemuxableExtension(sourcePath)) {
-        return fileURL;
-    }
-
-    // Filesystem-level cache: same source (path+size+mtime) → same shadow path.
-    // If the shadow exists already (from a previous hook call in this session
-    // or even a previous FCP launch), reuse it instead of re-running ffmpeg.
-    NSString *shadowDir = SpliceKitURLImportSharedNormalizedDirectory();
-    NSString *shadowName = SpliceKitURLImportShadowFilenameForSource(sourcePath, @"mp4");
-    NSString *shadowPath = shadowName.length > 0
-        ? [shadowDir stringByAppendingPathComponent:shadowName]
-        : nil;
-
-    if (shadowPath.length > 0 &&
-        [[NSFileManager defaultManager] fileExistsAtPath:shadowPath]) {
-        SpliceKit_log(@"[VP9Import] shadow HIT: %@ -> %@",
-                      sourcePath.lastPathComponent, shadowName);
-        return [NSURL fileURLWithPath:shadowPath];
-    }
-
-    SpliceKit_log(@"[VP9Import] shadow MISS, remuxing: %@ -> %@",
-                  sourcePath.lastPathComponent, shadowName ?: @"<nil>");
-
-    NSDictionary *mediaInfo = [[SpliceKitURLImportService sharedService] inspectMediaAtPath:sourcePath];
-    NSString *normalizationMode = SpliceKitURLImportTrimmedString(mediaInfo[@"normalizationMode"]);
-    if (!SpliceKitURLImportNormalizationModeUsesStreamCopy(normalizationMode)) return fileURL;
-
-    // Fast path: MP4 source whose only issue is the `hev1` sample-entry tag
-    // (AVFoundation / Final Cut need `hvc1`). Clone + byte-edit instead of
-    // running a full 20+ GB stream-copy remux that a user on a full disk
-    // can't fit. We detect this case by source extension + codec — inspecting
-    // already set mode=`remux_copy` for it, so we just intercept before the
-    // ffmpeg path runs.
-    NSString *videoCodec = SpliceKitURLImportTrimmedString(mediaInfo[@"videoCodec"]).lowercaseString;
-    NSString *sourceExt = [[sourcePath pathExtension] lowercaseString];
-    BOOL sourceIsMP4 = [sourceExt isEqualToString:@"mp4"] ||
-                       [sourceExt isEqualToString:@"m4v"] ||
-                       [sourceExt isEqualToString:@"mov"];
-    BOOL sourceIsHEV1 = [videoCodec isEqualToString:@"hev1"];
-    if (sourceIsMP4 && sourceIsHEV1 && shadowPath.length > 0) {
-        NSString *retagError = nil;
-        if (SpliceKitURLImportRetagMP4HEVCInPlace(sourcePath, shadowPath, &retagError)) {
-            SpliceKit_log(@"[VP9Import] retag fast-path: %@ -> %@",
-                          sourcePath.lastPathComponent, shadowName);
-            return [NSURL fileURLWithPath:shadowPath];
+static BOOL SpliceKitURLImportScanBoxes(int fd, off_t start, off_t end, unsigned depth,
+                                        unsigned *budget, SpliceKitURLImportMP4Scan *scan) {
+    // Follow only the sample description path; media data is never scanned.
+    static const uint32_t boxes[] = {'moov', 'trak', 'mdia', 'minf', 'stbl', 'stsd'};
+    while (end - start >= 8) {
+        if (*budget == 0) return NO;
+        --*budget;
+        unsigned char header[8];
+        if (!SpliceKitURLImportReadAt(fd, start, header, sizeof(header))) return NO;
+        uint64_t size = OSReadBigInt32(header, 0);
+        uint32_t type = OSReadBigInt32(header, 4);
+        off_t headerSize = sizeof(header);
+        if (size == 1) {
+            unsigned char extended[8];
+            if (end - start < 16 || !SpliceKitURLImportReadAt(fd, start + 8, extended, sizeof(extended))) return NO;
+            size = OSReadBigInt64(extended, 0);
+            headerSize += sizeof(extended);
+        } else if (size == 0) {
+            size = (uint64_t)(end - start);
         }
-        SpliceKit_log(@"[VP9Import] retag fast-path failed (%@), falling back to ffmpeg", retagError);
-    }
-
-    NSString *clipName = [[sourcePath lastPathComponent] stringByDeletingPathExtension];
-    NSDictionary *rewriteResult = SpliceKitURLImportRewriteVP9TimestampsSynchronously(sourcePath,
-                                                                                      clipName,
-                                                                                      mediaInfo,
-                                                                                      outError);
-    NSString *rewrittenPath = SpliceKitURLImportTrimmedString(rewriteResult[@"path"]);
-    if (rewrittenPath.length == 0) return fileURL;
-
-    // The synchronous remuxer picks a unique filename via
-    // `SpliceKitURLImportUniquePathForFilename`, so its output may not match
-    // our deterministic shadowPath. Rename into place so future calls hit the
-    // shadow HIT branch above. Fall back to the remuxer's path if the rename
-    // fails (e.g. cross-device move) so the import still works.
-    if (shadowPath.length > 0 && ![rewrittenPath isEqualToString:shadowPath]) {
-        NSFileManager *fm = [NSFileManager defaultManager];
-        [fm removeItemAtPath:shadowPath error:nil];
-        NSError *moveError = nil;
-        if ([fm moveItemAtPath:rewrittenPath toPath:shadowPath error:&moveError]) {
-            rewrittenPath = shadowPath;
-        } else {
-            SpliceKit_log(@"[VP9Import] could not rename %@ -> %@: %@",
-                          rewrittenPath.lastPathComponent,
-                          shadowPath.lastPathComponent,
-                          moveError.localizedDescription ?: @"unknown");
+        if (size < (uint64_t)headerSize || size > (uint64_t)(end - start)) return NO;
+        off_t next = start + (off_t)size;
+        if (depth < sizeof(boxes) / sizeof(boxes[0]) && type == boxes[depth]) {
+            off_t payload = start + headerSize;
+            if (type == 'stsd') payload += 8; // Full box flags and entry count.
+            if (payload > next || !SpliceKitURLImportScanBoxes(fd, payload, next, depth + 1, budget, scan)) return NO;
+        } else if (depth == sizeof(boxes) / sizeof(boxes[0])) {
+            scan->sawSampleEntry = YES;
+            if (type == 'hev1' || type == 'vp09' || type == 'vp08') {
+                scan->needsPreparation = YES;
+                if (!scan->writeTag) return YES;
+            }
+            if (type == 'hev1' && scan->writeTag) {
+                ssize_t wrote;
+                do { wrote = pwrite(fd, "hvc1", 4, start + 4); } while (wrote < 0 && errno == EINTR);
+                if (wrote != 4) return NO;
+                scan->retagged = YES;
+            }
         }
+        if (!scan->writeTag && scan->needsPreparation) return YES;
+        start = next;
     }
-
-    return [NSURL fileURLWithPath:rewrittenPath];
+    return YES;
 }
 
-NSURL *SpliceKitURLImport_CopyShadowURL(NSURL *fileURL, NSString **outError) {
-    return SpliceKitURLImportMaybeRewriteLocalFileURL(fileURL, outError);
+static BOOL SpliceKitURLImportIsMP4Family(NSString *path) {
+    NSString *ext = path.pathExtension.lowercaseString;
+    return [ext isEqualToString:@"mp4"] || [ext isEqualToString:@"m4v"] || [ext isEqualToString:@"mov"];
 }
+
+static BOOL SpliceKitURLImportMP4NeedsPreparation(NSString *path) {
+    if ([NSThread isMainThread]) {
+        struct statfs volume;
+        if (statfs(path.fileSystemRepresentation, &volume) != 0 || !(volume.f_flags & MNT_LOCAL)) return YES;
+    }
+    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return YES;
+    struct stat st;
+    unsigned budget = 128;
+    SpliceKitURLImportMP4Scan scan = {0};
+    BOOL parsed = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        SpliceKitURLImportScanBoxes(fd, 0, st.st_size, 0, &budget, &scan);
+    close(fd);
+    return !parsed || !scan.sawSampleEntry || scan.needsPreparation;
+}
+
+static BOOL SpliceKitURLImportRetagMP4HEVCInPlace(NSString *sourcePath, NSString *temporaryPath) {
+    const char *destination = temporaryPath.fileSystemRepresentation;
+    if (clonefile(sourcePath.fileSystemRepresentation, destination, 0) != 0) return NO;
+    int fd = open(destination, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return NO;
+    struct stat st;
+    unsigned budget = 10000;
+    SpliceKitURLImportMP4Scan scan = {.writeTag = YES};
+    BOOL ok = fstat(fd, &st) == 0 &&
+        SpliceKitURLImportScanBoxes(fd, 0, st.st_size, 0, &budget, &scan) &&
+        scan.retagged && fsync(fd) == 0;
+    close(fd);
+    return ok;
+}
+
+static NSURL *SpliceKitURLImportBuildShadow(NSString *path, NSString *version, BOOL refresh,
+                                           SpliceKitURLImportShadowWork *work, NSString **outError) {
+    NSURL *existing = SpliceKitURLImportExistingShadow(path, version);
+    if (existing) return existing;
+    BOOL mp4 = SpliceKitURLImportIsMP4Family(path);
+    if (!refresh && mp4 && !SpliceKitURLImportMP4NeedsPreparation(path)) return nil;
+
+    SpliceKitURLImportService *service = [SpliceKitURLImportService sharedService];
+    NSDictionary *info = [service inspectLocalMediaAtPath:path];
+    if (info[@"error"] && mp4) {
+        info = [service inspectMediaAtPath:path];
+    }
+    if (info[@"error"]) {
+        *outError = info[@"error"];
+        return nil;
+    }
+    NSString *mode = info[@"normalizationMode"];
+    BOOL remux = SpliceKitURLImportNormalizationModeUsesStreamCopy(mode);
+    BOOL transcode = [mode isEqualToString:@"transcode"];
+    if (transcode && !refresh) {
+        *outError = kTranscodeRequiresImport;
+        return nil;
+    }
+    if (!remux && !transcode) {
+        if (mp4 && ![info[@"hasVideo"] boolValue] && SpliceKitURLImportMP4NeedsPreparation(path)) {
+            *outError = @"Could not read the source video to prepare it for Final Cut.";
+        }
+        return nil;
+    }
+
+    NSString *directory = SpliceKitURLImportSharedNormalizedDirectory();
+    NSString *shadow = [directory stringByAppendingPathComponent:SpliceKitURLImportShadowName(path, version)];
+    NSString *temporary = [directory stringByAppendingPathComponent:[NSString stringWithFormat:
+        @".shadow-%@.mp4", [NSUUID UUID].UUIDString]];
+    @try {
+        BOOL retagged = [info[@"videoCodec"] isEqual:@"hev1"] &&
+            [info[@"videoHasExtradata"] boolValue] && SpliceKitURLImportRetagMP4HEVCInPlace(path, temporary);
+        if (!retagged) {
+            NSString *ffmpeg = SpliceKitURLImportFFmpegPath();
+            if (!ffmpeg.length) {
+                *outError = @"SpliceKit could not find ffmpeg to normalize this media.";
+                return nil;
+            }
+            NSArray *args = remux ? SpliceKitURLImportRemuxArguments(path, temporary, info) : @[
+                @"-nostdin", @"-hide_banner", @"-nostats", @"-progress", @"pipe:1", @"-y", @"-i", path,
+                @"-map", @"0:v:0?", @"-map", @"0:a:0?", @"-c:v", @"libx264", @"-pix_fmt", @"yuv420p",
+                @"-c:a", @"aac", @"-movflags", @"+faststart", temporary,
+            ];
+            if (!args) {
+                *outError = @"Could not determine a canonical frame rate for this file.";
+                return nil;
+            }
+            if (!SpliceKitURLImportRunTool(ffmpeg, args, 600, YES, nil, ^(NSData *data) {
+                SpliceKitURLImportMarkProgress(work);
+            }, outError)) return nil;
+            SpliceKitURLImportMarkProgress(work);
+            NSDictionary *prepared = [service inspectLocalMediaAtPath:temporary];
+            if (prepared[@"error"]) prepared = [service inspectMediaAtPath:temporary];
+            BOOL hasRequiredStream = [info[@"hasVideo"] boolValue] ? [prepared[@"hasVideo"] boolValue] :
+                [prepared[@"hasAudio"] boolValue];
+            if (prepared[@"error"] || !hasRequiredStream) {
+                *outError = prepared[@"error"] ?: @"Normalized media is missing a readable stream.";
+                return nil;
+            }
+        }
+        if (!SpliceKitURLImportIsShadowFile(temporary)) {
+            *outError = @"Media normalization returned no playable file.";
+            return nil;
+        }
+        if (![version isEqualToString:SpliceKitURLImportSourceVersion(path)]) {
+            *outError = @"The source changed during media normalization.";
+            return nil;
+        }
+        if (renamex_np(temporary.fileSystemRepresentation, shadow.fileSystemRepresentation, RENAME_EXCL) != 0 &&
+            !(errno == EEXIST && SpliceKitURLImportIsShadowFile(shadow))) {
+            *outError = @"Could not publish the normalized media file.";
+            return nil;
+        }
+        return [NSURL fileURLWithPath:shadow];
+    } @finally {
+        unlink(temporary.fileSystemRepresentation);
+    }
+}
+
+static BOOL SpliceKitURLImportValidShadow(SpliceKitURLImportShadow *cached, NSString *version) {
+    return !cached.error && [cached.version isEqualToString:version] &&
+        (!cached.url || SpliceKitURLImportIsShadowFile(cached.url.path));
+}
+
+static SpliceKitURLImportShadowWork *SpliceKitURLImportPreparePath(NSString *path, BOOL refresh) {
+    SpliceKitURLImportEnsureShadowState();
+    SpliceKitURLImportShadowWork *work;
+    SpliceKitURLImportShadow *cached;
+    @synchronized (sPreparing) {
+        work = sPreparing[path];
+        if (work) return work;
+        cached = [sShadows objectForKey:path];
+        if (!refresh && cached.error && SpliceKitURLImportUptime() - cached.failedAt < 5) return nil;
+        work = [[SpliceKitURLImportShadowWork alloc] init];
+        work.done = dispatch_group_create();
+        dispatch_group_enter(work.done);
+        sPreparing[path] = work;
+    }
+    [sShadowWorkers addOperationWithBlock:^{
+        SpliceKitURLImportMarkProgress(work);
+        SpliceKitURLImportShadow *result = [[SpliceKitURLImportShadow alloc] init];
+        @try {
+            result.version = SpliceKitURLImportSourceVersion(path);
+            if (result.version) {
+                if (SpliceKitURLImportValidShadow(cached, result.version)) {
+                    result = cached;
+                } else {
+                    NSString *error = nil;
+                    result.url = SpliceKitURLImportBuildShadow(path, result.version, refresh, work, &error);
+                    result.error = error;
+                    if (error && ![error isEqualToString:kTranscodeRequiresImport]) {
+                        SpliceKit_log(@"[VP9Import] %@: %@", path, error);
+                    }
+                }
+            } else {
+                result.error = @"The source file could not be opened.";
+            }
+        } @catch (NSException *exception) {
+            result.error = exception.reason ?: @"Media preparation failed.";
+            SpliceKit_log(@"[VP9Import] %@: %@", path, result.error);
+        } @finally {
+            if (result.error) result.failedAt = SpliceKitURLImportUptime();
+            SpliceKitURLImportMarkProgress(work);
+            @synchronized (sPreparing) {
+                [sShadows setObject:result forKey:path];
+                work.result = result;
+                [sPreparing removeObjectForKey:path];
+            }
+            dispatch_group_leave(work.done);
+        }
+    }];
+    return work;
+}
+
+static NSString * const kSpliceKitPreparedURLs = @"SpliceKitPreparedImportURLs";
+
+BOOL SpliceKitURLImportIsResuming(void) {
+    return NSThread.currentThread.threadDictionary[kSpliceKitPreparedURLs] != nil;
+}
+
+NSDictionary<NSURL *, NSURL *> *SpliceKitURLImportFreshRewrites(NSDictionary<NSURL *, NSURL *> *map) {
+    NSMutableDictionary *fresh = nil;
+    for (NSURL *source in map) {
+        NSURL *shadow = map[source];
+        NSString *version = SpliceKitURLImportSourceVersion(source.path);
+        if (version && [shadow.lastPathComponent isEqualToString:SpliceKitURLImportShadowName(source.path, version)] &&
+            SpliceKitURLImportIsShadowFile(shadow.path)) continue;
+        if (!fresh) fresh = [map mutableCopy];
+        [fresh removeObjectForKey:source];
+    }
+    return fresh ?: map;
+}
+
+void SpliceKitURLImportWithPreparedURLs(NSDictionary<NSURL *, NSURL *> *ready, dispatch_block_t work) {
+    NSMutableDictionary *thread = NSThread.currentThread.threadDictionary;
+    id previous = thread[kSpliceKitPreparedURLs];
+    thread[kSpliceKitPreparedURLs] = ready ?: @{};
+    @try { work(); }
+    @finally { thread[kSpliceKitPreparedURLs] = previous; }
+}
+
+NSURL *SpliceKitURLImport_CachedLocalURL(NSURL *url, BOOL warmCache) {
+    NSString *path = SpliceKitURLImportLocalSourcePath(url);
+    if (!path) return url;
+    NSDictionary *ready = NSThread.currentThread.threadDictionary[kSpliceKitPreparedURLs];
+    NSURL *prepared = ready[url];
+    if (prepared) return prepared;
+    SpliceKitURLImportEnsureShadowState();
+    SpliceKitURLImportShadow *cached = [sShadows objectForKey:path];
+    NSString *version = cached ? SpliceKitURLImportSourceVersion(path) : nil;
+    if (SpliceKitURLImportValidShadow(cached, version)) return cached.url ?: url;
+
+    if (!SpliceKitURLImportIsMP4Family(path) || ((warmCache || ready) && SpliceKitURLImportMP4NeedsPreparation(path))) {
+        NSURL *shadow = SpliceKitURLImportExistingShadow(path, version ?: SpliceKitURLImportSourceVersion(path));
+        if (shadow) return shadow;
+        if (warmCache && !ready) SpliceKitURLImportPreparePath(path, NO);
+    }
+    return url;
+}
+
+static BOOL SpliceKitURLImportIsDirectory(NSURL *url) {
+    if (![url isKindOfClass:[NSURL class]] || !url.isFileURL) return NO;
+    if (url.hasDirectoryPath) return YES;
+    struct stat st;
+    return stat(url.fileSystemRepresentation, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+BOOL SpliceKitURLImportPlanLocalURLs(NSArray *urls, NSDictionary<NSURL *, NSURL *> **outReady) {
+    BOOL pending = NO;
+    NSMutableDictionary *ready = nil;
+    for (NSURL *url in urls) {
+        if (SpliceKitURLImportIsDirectory(url)) {
+            pending = YES;
+            continue;
+        }
+        NSString *path = SpliceKitURLImportLocalSourcePath(url);
+        if (!path) continue;
+        SpliceKitURLImportEnsureShadowState();
+        NSString *version = SpliceKitURLImportSourceVersion(path);
+        SpliceKitURLImportShadow *cached = [sShadows objectForKey:path];
+        NSURL *shadow = nil;
+        if (SpliceKitURLImportValidShadow(cached, version)) {
+            shadow = cached.url;
+        } else if (!SpliceKitURLImportIsMP4Family(path) || SpliceKitURLImportMP4NeedsPreparation(path)) {
+            shadow = SpliceKitURLImportExistingShadow(path, version);
+            if (!shadow) pending = YES;
+        }
+        if (shadow) {
+            if (!ready) ready = [NSMutableDictionary dictionary];
+            ready[url] = shadow;
+        }
+    }
+    if (outReady) *outReady = ready;
+    return pending;
+}
+
+NSDictionary<NSURL *, NSURL *> *SpliceKitURLImportPrepareLocalURLs(NSArray *urls, NSString **outError) {
+    if ([NSThread isMainThread]) {
+        if (outError) *outError = @"Local media preparation must run off the main thread.";
+        return @{};
+    }
+    NSMutableOrderedSet<NSURL *> *files = [NSMutableOrderedSet orderedSet];
+    __block NSString *firstError = nil;
+    __block NSUInteger failures = 0;
+    for (NSURL *url in urls) {
+        if (!SpliceKitURLImportIsDirectory(url)) {
+            if (SpliceKitURLImportLocalSourcePath(url)) [files addObject:url];
+            continue;
+        }
+        NSDirectoryEnumerator<NSURL *> *enumerator = [[NSFileManager defaultManager] enumeratorAtURL:url
+            includingPropertiesForKeys:@[NSURLIsRegularFileKey]
+            options:NSDirectoryEnumerationSkipsHiddenFiles | NSDirectoryEnumerationSkipsPackageDescendants
+            errorHandler:^BOOL(NSURL *entry, NSError *error) {
+                if (!firstError) firstError = error.localizedDescription;
+                failures++;
+                return YES;
+            }];
+        for (NSURL *entry in enumerator) {
+            if (!SpliceKitURLImportLocalSourcePath(entry)) continue;
+            NSNumber *regular = nil;
+            if ([entry getResourceValue:&regular forKey:NSURLIsRegularFileKey error:NULL] && regular.boolValue) {
+                [files addObject:entry];
+            }
+        }
+    }
+    NSMutableDictionary<NSURL *, SpliceKitURLImportShadowWork *> *jobs = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSURL *, NSURL *> *rewrites = [NSMutableDictionary dictionary];
+    for (NSURL *url in files) {
+        NSDictionary *ready = nil;
+        if (SpliceKitURLImportPlanLocalURLs(@[url], &ready)) {
+            jobs[url] = SpliceKitURLImportPreparePath(url.path, YES);
+        } else if (ready[url]) {
+            rewrites[url] = ready[url];
+        }
+    }
+
+    NSTimeInterval began = SpliceKitURLImportUptime();
+    for (NSURL *url in files) {
+        SpliceKitURLImportShadowWork *work = jobs[url];
+        if (!work) continue;
+        NSString *error = nil;
+        SpliceKitURLImportShadow *result;
+        do {
+            while (dispatch_group_wait(work.done, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) != 0) {
+                NSTimeInterval activity = work.activity ?: MAX(began, sWorkerActivity.activity);
+                if (SpliceKitURLImportUptime() - activity > 660) {
+                    error = @"Media preparation stopped making progress.";
+                    break;
+                }
+            }
+            result = work.result;
+            // An explicit import may have joined an already running preview.
+        } while (!error && [result.error isEqualToString:kTranscodeRequiresImport] &&
+                 (work = SpliceKitURLImportPreparePath(url.path, YES)));
+        if (result.url) rewrites[url] = result.url;
+        else if ((error = error ?: result.error)) {
+            if (!firstError) firstError = [NSString stringWithFormat:@"%@: %@", url.lastPathComponent, error];
+            failures++;
+        }
+    }
+    if (outError && firstError) {
+        *outError = failures > 1 ? [NSString stringWithFormat:@"%lu files could not be prepared. %@",
+                                                   (unsigned long)failures, firstError] : firstError;
+    }
+    return rewrites;
+}
+
+NSURL *SpliceKitURLImport_PrepareLocalURL(NSURL *url, NSString **outError) {
+    if (!url) return nil;
+    if ([NSThread isMainThread]) return SpliceKitURLImport_CachedLocalURL(url, YES);
+    return SpliceKitURLImportPrepareLocalURLs(@[url], outError)[url] ?: url;
+}
+

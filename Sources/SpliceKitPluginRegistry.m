@@ -1,15 +1,16 @@
 #import "SpliceKitPluginRegistry.h"
 #import "SpliceKit.h"
-#import "SpliceKitPluginV2.h"
+#import "PluginV2/SpliceKitPluginV2Internal.h"
 
 static NSMutableDictionary<NSString *, SpliceKitMethodHandler> *sPluginHandlers = nil;
 static NSMutableDictionary<NSString *, NSDictionary *> *sPluginMethodMeta = nil;
 static NSMutableDictionary<NSString *, NSDictionary *> *sPluginManifests = nil;
 static NSMutableDictionary<NSString *, NSObject *> *sPluginMethodRevisions;
+static NSMutableDictionary<NSString *, NSString *> *sPluginMethodImages;
 static NSString * const kLegacyInitScope = @"SpliceKit.PluginV2.LegacyInitScope";
 
 @interface SpliceKitLegacyInitScope : NSObject
-@property(nonatomic, strong) SpliceKitPluginOwnerV2 *owner;
+@property(nonatomic, copy) NSString *imagePath;
 @property(nonatomic, strong) NSThread *thread;
 @property(nonatomic, strong) NSMutableArray<NSDictionary *> *changes;
 @end
@@ -23,15 +24,16 @@ static void SpliceKit_ensurePluginRegistryInit(void) {
         sPluginMethodMeta = [NSMutableDictionary dictionary];
         sPluginManifests = [NSMutableDictionary dictionary];
         sPluginMethodRevisions = [NSMutableDictionary new];
+        sPluginMethodImages = [NSMutableDictionary new];
     });
 }
 
-SpliceKitLegacyInitScope *SpliceKit_beginLegacyPluginInit(SpliceKitPluginOwnerV2 *owner) {
+SpliceKitLegacyInitScope *SpliceKit_beginLegacyPluginInit(NSString *imagePath) {
     NSMutableDictionary *thread = NSThread.currentThread.threadDictionary;
     if (thread[kLegacyInitScope])
         [NSException raise:NSInternalInconsistencyException format:@"nested legacy init scope"];
     SpliceKitLegacyInitScope *scope = [SpliceKitLegacyInitScope new];
-    scope.owner = owner;
+    scope.imagePath = imagePath;
     scope.thread = NSThread.currentThread;
     scope.changes = [NSMutableArray new];
     thread[kLegacyInitScope] = scope;
@@ -45,6 +47,7 @@ static void RecordLegacyMutation(NSString *method, NSObject *previousReservation
         [scope.changes addObject:@{@"method": [method copy],
             @"handler": (id)sPluginHandlers[method] ?: NSNull.null,
             @"metadata": sPluginMethodMeta[method] ?: NSNull.null,
+            @"image": sPluginMethodImages[method] ?: NSNull.null,
             @"previousMethod": sPluginMethodRevisions[method] ?: NSNull.null,
             @"previousReservation": previousReservation ?: NSNull.null,
             @"revision": revision, @"wasReserved": @(wasReserved)}];
@@ -62,15 +65,20 @@ void SpliceKit_endLegacyPluginInit(SpliceKitLegacyInitScope *scope, BOOL succeed
         NSString *method = change[@"method"];
         NSObject *previousReservation = change[@"previousReservation"];
         if (previousReservation == NSNull.null) previousReservation = nil;
+        __block __attribute__((objc_precise_lifetime)) NSArray *replaced = nil;
         SpliceKitV2RestoreLegacyMethod(method, change[@"revision"], previousReservation,
             [change[@"wasReserved"] boolValue], ^BOOL {
                 @synchronized (sPluginHandlers) {
                     if (sPluginMethodRevisions[method] != change[@"revision"]) return NO;
+                    replaced = @[(id)sPluginHandlers[method] ?: NSNull.null, sPluginMethodMeta[method] ?: NSNull.null];
                     id handler = change[@"handler"], metadata = change[@"metadata"];
                     if (handler == NSNull.null) [sPluginHandlers removeObjectForKey:method];
                     else sPluginHandlers[method] = handler;
                     if (metadata == NSNull.null) [sPluginMethodMeta removeObjectForKey:method];
                     else sPluginMethodMeta[method] = metadata;
+                    id image = change[@"image"];
+                    if (image == NSNull.null) [sPluginMethodImages removeObjectForKey:method];
+                    else sPluginMethodImages[method] = image;
                     id previous = change[@"previousMethod"];
                     if (previous == NSNull.null) [sPluginMethodRevisions removeObjectForKey:method];
                     else sPluginMethodRevisions[method] = previous;
@@ -80,36 +88,85 @@ void SpliceKit_endLegacyPluginInit(SpliceKitLegacyInitScope *scope, BOOL succeed
     }
 }
 
-void SpliceKit_registerPluginMethod(NSString *fullMethod,
-                                     SpliceKitMethodHandler handler,
-                                     NSDictionary *metadata) {
-    if (!fullMethod) return;
+static NSString *SpliceKit_legacyHandlerImage(SpliceKitMethodHandler handler) {
+    SpliceKitLegacyInitScope *scope = NSThread.currentThread.threadDictionary[kLegacyInitScope];
+    if (scope.imagePath) return scope.imagePath;
+    if (!handler) return nil;
+    // The Block ABI's invoke pointer identifies the dylib even for late registrations.
+    const struct {
+        void *isa;
+        int flags, reserved;
+        void (*invoke)(void *, ...);
+    } *block = (__bridge const void *)handler;
+    Dl_info image;
+    return dladdr((const void *)block->invoke, &image) && image.dli_fname ? @(image.dli_fname) : nil;
+}
+
+BOOL SpliceKit_registerOwnedPluginMethod(NSString *method, SpliceKitMethodHandler handler, NSDictionary *metadata) {
+    if (!method) return NO;
     SpliceKit_ensurePluginRegistryInit();
     // Release replaced values after the registry unlocks; a block can own plugin objects.
     __block __attribute__((objc_precise_lifetime)) NSArray *replaced = nil;
-    BOOL accepted = SpliceKitV2MutateLegacyMethod(fullMethod, ^(NSObject *previous, NSObject *revision, BOOL wasReserved) {
+    return SpliceKitV2MutateLegacyRegistration(method, SpliceKit_legacyHandlerImage(handler),
+        ^BOOL(NSObject *previous, NSObject *revision, BOOL wasReserved, NSString *image) {
         @synchronized (sPluginHandlers) {
-            RecordLegacyMutation(fullMethod, previous, revision, wasReserved);
-            replaced = @[(id)sPluginHandlers[fullMethod] ?: NSNull.null, sPluginMethodMeta[fullMethod] ?: NSNull.null];
-            sPluginHandlers[fullMethod] = [handler copy];
-            if (metadata) sPluginMethodMeta[fullMethod] = [metadata copy];
+            RecordLegacyMutation(method, previous, revision, wasReserved);
+            replaced = @[(id)sPluginHandlers[method] ?: NSNull.null, sPluginMethodMeta[method] ?: NSNull.null];
+            sPluginHandlers[method] = [handler copy];
+            sPluginMethodImages[method] = image;
+            if (metadata) sPluginMethodMeta[method] = [metadata copy];
+            return YES;
         }
     });
-    if (!accepted) SpliceKit_log(@"[Plugin] Refusing replacement of v2 method: %@", fullMethod);
 }
 
-void SpliceKit_unregisterPluginMethod(NSString *method) {
+void SpliceKit_registerPluginMethod(NSString *method, SpliceKitMethodHandler handler, NSDictionary *metadata) {
+    if (method && !SpliceKit_registerOwnedPluginMethod(method, handler, metadata)) {
+        SpliceKit_log(@"[Plugin] Refusing legacy method registration: %@", method);
+    }
+}
+
+static void SpliceKit_unregisterLegacyMethod(NSString *method, SpliceKitMethodHandler handler) {
     if (!method) return;
     SpliceKit_ensurePluginRegistryInit();
     __block __attribute__((objc_precise_lifetime)) NSArray *replaced = nil;
-    SpliceKitV2MutateLegacyMethod(method, ^(NSObject *previous, NSObject *revision, BOOL wasReserved) {
+    SpliceKitV2MutateLegacyRegistration(method, nil,
+        ^BOOL(NSObject *previous, NSObject *revision, BOOL wasReserved, NSString *image) {
         @synchronized (sPluginHandlers) {
+            if (handler && sPluginHandlers[method] != handler) return NO;
             RecordLegacyMutation(method, previous, revision, wasReserved);
             replaced = @[(id)sPluginHandlers[method] ?: NSNull.null, sPluginMethodMeta[method] ?: NSNull.null];
             [sPluginHandlers removeObjectForKey:method];
             [sPluginMethodMeta removeObjectForKey:method];
+            [sPluginMethodImages removeObjectForKey:method];
+            return YES;
         }
     });
+}
+
+void SpliceKit_unregisterOwnedPluginMethod(NSString *method, SpliceKitMethodHandler handler) {
+    if (handler) SpliceKit_unregisterLegacyMethod(method, handler);
+}
+
+void SpliceKit_unregisterPluginMethod(NSString *method) {
+    SpliceKit_unregisterLegacyMethod(method, nil);
+}
+
+NSDictionary *SpliceKit_retireLegacyImageMethods(NSString *imagePath) {
+    SpliceKit_ensurePluginRegistryInit();
+    NSMutableDictionary *retired = [NSMutableDictionary new];
+    @synchronized (sPluginHandlers) {
+        for (NSString *method in sPluginMethodImages.allKeys) {
+            if (![sPluginMethodImages[method] isEqual:imagePath]) continue;
+            retired[method] = @[(id)sPluginHandlers[method] ?: NSNull.null,
+                                sPluginMethodMeta[method] ?: NSNull.null];
+            [sPluginHandlers removeObjectForKey:method];
+            [sPluginMethodMeta removeObjectForKey:method];
+            [sPluginMethodImages removeObjectForKey:method];
+            [sPluginMethodRevisions removeObjectForKey:method];
+        }
+    }
+    return retired;
 }
 
 void SpliceKit_registerPluginManifest(NSString *pluginId, NSDictionary *manifest) {

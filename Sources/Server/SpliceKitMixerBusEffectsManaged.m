@@ -5,8 +5,6 @@
 
 #import "SpliceKitMixerBusEffectsInternal.h"
 
-static void SpliceKit_mixerAdoptExistingBusEffectsForRole(NSString *role, NSString *scopeKey, NSArray<NSDictionary *> *busTargets);
-
 static NSMutableDictionary<NSString *, NSMutableArray<NSMutableDictionary *> *> *sMixerManagedBusEffects = nil;
 static BOOL sMixerManagedBusReconciling = NO;
 
@@ -22,18 +20,13 @@ static BOOL SpliceKit_mixerManagedBusEntryMatchesScope(NSDictionary *entry, NSSt
     return entryScope.length > 0 && scopeKey.length > 0 && [entryScope isEqualToString:scopeKey];
 }
 
-static NSMutableDictionary<NSString *, NSMutableArray<NSMutableDictionary *> *> *SpliceKit_mixerManagedBusRegistry(void) {
-    if (!sMixerManagedBusEffects) sMixerManagedBusEffects = [NSMutableDictionary dictionary];
-    return sMixerManagedBusEffects;
-}
-
 NSMutableArray<NSMutableDictionary *> *SpliceKit_mixerManagedBusEntriesForRole(NSString *role, BOOL create) {
     if (role.length == 0) return nil;
-    NSMutableDictionary *registry = SpliceKit_mixerManagedBusRegistry();
-    NSMutableArray *entries = registry[role];
+    NSMutableArray *entries = sMixerManagedBusEffects[role];
     if (!entries && create) {
+        if (!sMixerManagedBusEffects) sMixerManagedBusEffects = [NSMutableDictionary dictionary];
         entries = [NSMutableArray array];
-        registry[role] = entries;
+        sMixerManagedBusEffects[role] = entries;
     }
     return entries;
 }
@@ -104,54 +97,6 @@ NSMutableDictionary *SpliceKit_mixerNewManagedBusEntry(NSString *role,
     NSMutableArray *entries = SpliceKit_mixerManagedBusEntriesForRole(role, YES);
     [entries addObject:entry];
     return entry;
-}
-
-static NSSet<NSString *> *SpliceKit_mixerObjectKeysForBusTargets(NSArray<NSDictionary *> *busTargets) {
-    NSMutableSet<NSString *> *keys = [NSMutableSet set];
-    for (NSDictionary *target in busTargets) {
-        NSString *objectKey = SpliceKit_handlePointerKey(target[@"object"]) ?: @"";
-        if (objectKey.length > 0) [keys addObject:objectKey];
-    }
-    return keys;
-}
-
-static NSSet<NSString *> *SpliceKit_mixerObjectKeysForManagedEntry(NSDictionary *entry) {
-    NSMutableSet<NSString *> *keys = [NSMutableSet set];
-    NSArray *instances = [entry[@"instances"] isKindOfClass:[NSArray class]] ? entry[@"instances"] : @[];
-    for (NSDictionary *instance in instances) {
-        NSString *objectKey = [instance[@"objectKey"] isKindOfClass:[NSString class]] ? instance[@"objectKey"] : @"";
-        if (objectKey.length > 0) [keys addObject:objectKey];
-    }
-    return keys;
-}
-
-static BOOL SpliceKit_mixerManagedBusRoleNeedsReconcile(NSString *role,
-                                                        NSArray<NSDictionary *> *allClips,
-                                                        NSString *scopeKey) {
-    NSArray<NSMutableDictionary *> *entries = SpliceKit_mixerManagedBusEntriesForRoleInScope(role, scopeKey);
-    if (entries.count == 0) return NO;
-
-    NSArray *roleObjects = SpliceKit_mixerObjectsForRole(allClips, role);
-    NSArray<NSDictionary *> *busTargets = SpliceKit_mixerBusTargetsForRoleObjects(roleObjects, NO);
-    NSSet<NSString *> *currentObjectKeys = SpliceKit_mixerObjectKeysForBusTargets(busTargets);
-
-    for (NSDictionary *entry in entries) {
-        NSSet<NSString *> *trackedObjectKeys = SpliceKit_mixerObjectKeysForManagedEntry(entry);
-        if (![trackedObjectKeys isEqualToSet:currentObjectKeys]) {
-            return YES;
-        }
-    }
-    return NO;
-}
-
-BOOL SpliceKit_mixerManagedBusNeedsReconcile(NSArray<NSDictionary *> *allClips, NSString *scopeKey) {
-    if (!SpliceKit_mixerManagedBusRegistryHasEntriesForScope(scopeKey)) return NO;
-    for (NSString *role in SpliceKit_mixerManagedBusRolesForScope(scopeKey)) {
-        if (SpliceKit_mixerManagedBusRoleNeedsReconcile(role, allClips, scopeKey)) {
-            return YES;
-        }
-    }
-    return NO;
 }
 
 NSMutableDictionary *SpliceKit_mixerManagedBusEntryForID(NSString *busEffectID,
@@ -234,130 +179,78 @@ NSArray<NSDictionary *> *SpliceKit_mixerManagedBusEffectSummariesForRole(NSStrin
     return summaries;
 }
 
-static void SpliceKit_mixerAdoptExistingBusEffectsForRole(NSString *role,
-                                                          NSString *scopeKey,
-                                                          NSArray<NSDictionary *> *busTargets) {
-    if (role.length == 0 || busTargets.count == 0) return;
-    if (SpliceKit_mixerManagedBusEntriesForRoleInScope(role, scopeKey).count > 0) return;
+static void SpliceKit_mixerReconcileManagedBusEntry(NSMutableDictionary *entry, NSArray *targets, id sequence) {
+    NSArray *tracked = SpliceKit_mixerTrackedBusObjects(entry);
+    NSHashTable *current = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+    for (NSDictionary *target in targets) [current addObject:target[@"object"]];
 
-    NSMutableDictionary<NSString *, NSMutableDictionary *> *entryBySlot = [NSMutableDictionary dictionary];
-    for (NSDictionary *target in busTargets) {
+    NSMutableArray *removals = [NSMutableArray array];
+    NSMutableArray *departed = [NSMutableArray array];
+    for (id object in tracked) {
+        if ([current containsObject:object]) continue;
+        [departed addObject:object];
+        if (!SpliceKit_mixerBusObjectIsOnSequence(object, sequence)) continue;
+        id stack = nil;
+        id effect = SpliceKit_mixerTrackedEffectForObject(entry, object, &stack, NULL);
+        if (effect) [removals addObject:@{@"object": object, @"effectStack": stack, @"effect": effect}];
+    }
+    NSString *error = SpliceKit_mixerMutateBusEffects(removals, nil);
+    if (error) {
+        SpliceKit_log(@"[Mixer] Could not remove effects from departed role bus targets: %@", error);
+        return;
+    }
+    for (id object in departed) SpliceKit_mixerForgetManagedInstance(entry, object);
+
+    NSMutableArray *addedObjects = [NSMutableArray array];
+    NSMutableArray *before = [NSMutableArray array];
+    for (NSDictionary *target in targets) {
         id object = target[@"object"];
-        id effectStack = target[@"effectStack"];
-        NSArray *effects = SpliceKit_mixerEffectsInStack(effectStack);
-        for (NSUInteger effectIndex = 0; effectIndex < effects.count; effectIndex++) {
-            id effect = effects[effectIndex];
-            NSDictionary *effectSummary = SpliceKit_mixerEffectSummary(effect, effectIndex);
-            NSString *effectID = [effectSummary[@"effectID"] isKindOfClass:[NSString class]] ? effectSummary[@"effectID"] : @"";
-            NSString *name = [effectSummary[@"name"] isKindOfClass:[NSString class]] ? effectSummary[@"name"] : @"";
-            NSString *identity = effectID.length > 0 ? effectID : name;
-            if (identity.length == 0) identity = NSStringFromClass([effect class]) ?: @"Effect";
-            NSString *slotKey = [NSString stringWithFormat:@"%lu:%@", (unsigned long)effectIndex, identity];
+        if ([tracked indexOfObjectIdenticalTo:object] != NSNotFound) continue;
+        [addedObjects addObject:object];
+        [before addObject:[SpliceKit_mixerEffectsInStack(target[@"effectStack"]) copy]];
+    }
+    if (addedObjects.count == 0) return;
 
-            NSMutableDictionary *entry = entryBySlot[slotKey];
-            if (!entry) {
-                entry = SpliceKit_mixerNewManagedBusEntry(role, scopeKey, effectSummary);
-                entry[@"enabled"] = effectSummary[@"enabled"] ?: @YES;
-                entry[@"adopted"] = @YES;
-                entryBySlot[slotKey] = entry;
-            }
-            SpliceKit_mixerRememberManagedInstance(entry, object, effectStack, effect);
-        }
+    if (!SpliceKit_mixerApplyAudioEffectIDToObjects(entry[@"effectID"], addedObjects, &error)) {
+        SpliceKit_log(@"[Mixer] Could not add effects to new role bus targets: %@", error);
+        return;
     }
 
-    NSMutableArray *entries = SpliceKit_mixerManagedBusEntriesForRole(role, NO);
-    for (NSMutableDictionary *entry in [[entryBySlot allValues] copy]) {
-        NSArray *instances = [entry[@"instances"] isKindOfClass:[NSArray class]] ? entry[@"instances"] : @[];
-        if (instances.count < busTargets.count) {
-            [entries removeObject:entry];
+    NSMutableArray *disable = [NSMutableArray array];
+    for (NSUInteger i = 0; i < addedObjects.count; i++) {
+        id object = addedObjects[i];
+        if (!SpliceKit_mixerCaptureManagedInstanceAfterApply(entry, object, before[i])) {
+            SpliceKit_log(@"[Mixer] Could not identify newly applied role bus effect %@", entry[@"effectID"]);
+            continue;
+        }
+        if (![entry[@"enabled"] boolValue]) {
+            id stack = nil;
+            id effect = SpliceKit_mixerTrackedEffectForObject(entry, object, &stack, NULL);
+            if (effect) [disable addObject:@{@"object": object, @"effectStack": stack, @"effect": effect}];
         }
     }
-    SpliceKit_mixerPruneManagedBusRole(role);
+    error = SpliceKit_mixerMutateBusEffects(disable, @NO);
+    if (error) SpliceKit_log(@"[Mixer] Could not disable newly applied role bus effects: %@", error);
+    error = SpliceKit_mixerRefreshBusMixdown(addedObjects);
+    if (error) SpliceKit_log(@"[Mixer] Could not refresh role bus routing: %@", error);
 }
 
-void SpliceKit_mixerReconcileManagedBusEffects(NSArray<NSDictionary *> *allClips, NSString *scopeKey) {
-    if (sMixerManagedBusReconciling || !SpliceKit_mixerManagedBusRegistryHasEntriesForScope(scopeKey)) return;
+void SpliceKit_mixerReconcileManagedBusEffects(NSArray<NSDictionary *> *allClips, id sequence, id root) {
+    NSString *scopeKey = SpliceKit_mixerManagedBusScopeKey(sequence, root);
+    if (sMixerManagedBusReconciling || SpliceKit_openEditError(sequence) ||
+        !SpliceKit_mixerManagedBusRegistryHasEntriesForScope(scopeKey)) return;
     sMixerManagedBusReconciling = YES;
     @try {
-        for (NSString *role in [[sMixerManagedBusEffects allKeys] copy]) {
-            NSArray<NSMutableDictionary *> *entries = SpliceKit_mixerManagedBusEntriesForRoleInScope(role, scopeKey);
-            NSArray *roleObjects = SpliceKit_mixerObjectsForRole(allClips, role);
-            NSArray<NSDictionary *> *busTargets = SpliceKit_mixerBusTargetsForRoleObjects(roleObjects, NO);
-
-            NSMutableSet<NSString *> *currentObjectKeys = [NSMutableSet set];
-            for (NSDictionary *target in busTargets) {
-                NSString *objectKey = SpliceKit_handlePointerKey(target[@"object"]);
-                if (objectKey.length > 0) [currentObjectKeys addObject:objectKey];
+        for (NSString *role in SpliceKit_mixerManagedBusRolesForScope(scopeKey)) {
+            NSArray *objects = SpliceKit_mixerObjectsForRole(allClips, role);
+            for (NSMutableDictionary *entry in SpliceKit_mixerManagedBusEntriesForRoleInScope(role, scopeKey)) {
+                NSArray *targets = SpliceKit_mixerBusTargetsForRoleObjects(objects, [entry[@"allowObjectFallback"] boolValue]);
+                SpliceKit_mixerReconcileManagedBusEntry(entry, targets, sequence);
             }
-
-            for (NSMutableDictionary *entry in [entries copy]) {
-                NSMutableArray *instances = [entry[@"instances"] isKindOfClass:[NSMutableArray class]]
-                    ? entry[@"instances"]
-                    : nil;
-                if (!instances) {
-                    instances = [NSMutableArray array];
-                    entry[@"instances"] = instances;
-                }
-
-                for (NSDictionary *instance in [instances copy]) {
-                    NSString *objectKey = [instance[@"objectKey"] isKindOfClass:[NSString class]] ? instance[@"objectKey"] : @"";
-                    if (objectKey.length == 0 || [currentObjectKeys containsObject:objectKey]) continue;
-
-                    NSString *effectHandle = [instance[@"effectHandle"] isKindOfClass:[NSString class]] ? instance[@"effectHandle"] : @"";
-                    NSString *stackHandle = [instance[@"effectStackHandle"] isKindOfClass:[NSString class]] ? instance[@"effectStackHandle"] : @"";
-                    NSString *objectHandle = [instance[@"objectHandle"] isKindOfClass:[NSString class]] ? instance[@"objectHandle"] : @"";
-                    id effect = effectHandle.length > 0 ? SpliceKit_resolveHandle(effectHandle) : nil;
-                    id stack = stackHandle.length > 0 ? SpliceKit_resolveHandle(stackHandle) : nil;
-                    NSInteger effectIndex = SpliceKit_mixerIndexOfEffectInStack(stack, effect);
-                    id object = objectHandle.length > 0 ? SpliceKit_resolveHandle(objectHandle) : nil;
-                    if ((!stack || effectIndex == NSNotFound) && object) {
-                        effect = SpliceKit_mixerFindManagedEffectOnObject(entry, object, &stack, &effectIndex);
-                    }
-                    if (stack && effectIndex != NSNotFound) {
-                        SpliceKit_mixerRemoveEffectFromStackAtIndex(stack, effectIndex);
-                    }
-                    SpliceKit_mixerUpdateObjectAfterBusEffectMutation(object);
-                    for (NSDictionary *candidate in [instances copy]) {
-                        NSString *candidateObjectKey = [candidate[@"objectKey"] isKindOfClass:[NSString class]]
-                            ? candidate[@"objectKey"]
-                            : @"";
-                        if (candidateObjectKey.length == 0 || [candidateObjectKey isEqualToString:objectKey]) {
-                            [instances removeObject:candidate];
-                        }
-                    }
-                }
-
-                NSString *effectID = [entry[@"effectID"] isKindOfClass:[NSString class]] ? entry[@"effectID"] : @"";
-                BOOL enabled = ![entry[@"enabled"] isKindOfClass:[NSNumber class]] || [entry[@"enabled"] boolValue];
-                for (NSDictionary *target in busTargets) {
-                    id object = target[@"object"];
-                    id stack = nil;
-                    NSInteger effectIndex = NSNotFound;
-                    id existingEffect = SpliceKit_mixerTrackedEffectForObject(entry, object, &stack, &effectIndex);
-                    if (existingEffect && stack) {
-                        SpliceKit_mixerSetEffectEnabledInStack(existingEffect, stack, enabled);
-                        continue;
-                    }
-
-                    id effectStack = target[@"effectStack"];
-                    NSUInteger beforeCount = SpliceKit_mixerEffectsInStack(effectStack).count;
-                    NSString *applyError = nil;
-                    if (!SpliceKit_mixerApplyAudioEffectIDToObjects(effectID, @[object], &applyError)) {
-                        SpliceKit_log(@"[Mixer] Failed to reconcile role bus effect %@ for %@: %@",
-                                      entry[@"name"] ?: effectID,
-                                      role,
-                                      applyError ?: @"unknown error");
-                        continue;
-                    }
-                    SpliceKit_mixerCaptureManagedInstanceAfterApply(entry, object, beforeCount);
-                    SpliceKit_mixerUpdateObjectAfterBusEffectMutation(object);
-                }
-            }
-
-            SpliceKit_mixerPruneManagedBusRole(role);
         }
     } @catch (NSException *e) {
         SpliceKit_log(@"[Mixer] Managed bus reconcile exception: %@", e.reason);
+    } @finally {
+        sMixerManagedBusReconciling = NO;
     }
-    sMixerManagedBusReconciling = NO;
 }

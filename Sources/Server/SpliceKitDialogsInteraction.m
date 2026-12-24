@@ -204,10 +204,24 @@ NSDictionary *SpliceKit_handleDialogFill(NSDictionary *params) {
     return result ?: @{@"error": @"Dialog fill failed"};
 }
 
+static void SpliceKit_visitDialogSubviews(NSView *root, BOOL (^visit)(NSView *)) {
+    if (!root) return;
+    NSMutableArray<NSView *> *stack = [NSMutableArray arrayWithObject:root];
+    while (stack.count > 0) {
+        NSView *view = stack.lastObject;
+        [stack removeLastObject];
+        if (view != root && visit(view)) return;
+        NSArray<NSView *> *subviews = SpliceKit_safeSubviews(view);
+        // Preserve the original depth-first order for popup indices.
+        for (NSUInteger i = subviews.count; i > 0; i--) [stack addObject:subviews[i - 1]];
+    }
+}
+
 NSDictionary *SpliceKit_handleDialogCheckbox(NSDictionary *params) {
-    NSString *checkboxTitle = params[@"checkbox"];
-    NSNumber *checked = params[@"checked"]; // YES/NO
-    if (!checkboxTitle) return @{@"error": @"checkbox (title) parameter required"};
+    NSString *checkboxTitle = SpliceKit_jsonString(params[@"checkbox"]);
+    NSNumber *checked = SpliceKit_jsonNumber(params[@"checked"]);
+    if (!checkboxTitle.length) return @{@"error": @"checkbox (title) parameter required"};
+    if (params[@"checked"] && !checked) return @{@"error": @"checked must be a boolean"};
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
@@ -222,26 +236,15 @@ NSDictionary *SpliceKit_handleDialogCheckbox(NSDictionary *params) {
             if (!dialogWindow) { result = @{@"error": @"No dialog found"}; return; }
 
             __block NSButton *targetCB = nil;
-            __block void (^findCB)(NSView *);
-            __weak void (^weakCB)(NSView *);
-            weakCB = findCB = ^(NSView *view) {
-                if (!view) return;
-                NSArray *subs = SpliceKit_safeSubviews(view);
-                if (!subs) return;
-                for (NSView *subview in subs) {
-                    if (!subview) continue;
-                    if ([subview isKindOfClass:[NSButton class]]) {
-                        NSButton *btn = (NSButton *)subview;
-                        if (([[btn className] containsString:@"Checkbox"] || [btn allowsMixedState]) &&
-                            [[btn title] localizedCaseInsensitiveContainsString:checkboxTitle]) {
-                            targetCB = btn;
-                            return;
-                        }
-                    }
-                    if (!targetCB) weakCB(subview);
-                }
-            };
-            findCB([dialogWindow contentView]);
+            SpliceKit_visitDialogSubviews(dialogWindow.contentView, ^BOOL(NSView *view) {
+                if (![view isKindOfClass:[NSButton class]]) return NO;
+                NSButton *button = (NSButton *)view;
+                BOOL checkbox = [button.accessibilityRole isEqualToString:NSAccessibilityCheckBoxRole] ||
+                    [button.className containsString:@"Checkbox"] || button.allowsMixedState;
+                if (!checkbox || ![button.title localizedCaseInsensitiveContainsString:checkboxTitle]) return NO;
+                targetCB = button;
+                return YES;
+            });
 
             if (!targetCB) {
                 result = @{@"error": [NSString stringWithFormat:@"Checkbox '%@' not found", checkboxTitle]};
@@ -264,9 +267,13 @@ NSDictionary *SpliceKit_handleDialogCheckbox(NSDictionary *params) {
 }
 
 NSDictionary *SpliceKit_handleDialogPopup(NSDictionary *params) {
-    NSString *selection = params[@"select"]; // item title to select
-    NSNumber *popupIndex = params[@"popupIndex"] ?: @(0); // which popup (if multiple)
+    NSString *selection = SpliceKit_jsonString(params[@"select"]);
+    NSNumber *popupIndex = SpliceKit_jsonNumber(params[@"popupIndex"] ?: @0);
     if (!selection) return @{@"error": @"select parameter required"};
+    if (!popupIndex || popupIndex.doubleValue < 0 || popupIndex.doubleValue >= (double)NSIntegerMax ||
+        trunc(popupIndex.doubleValue) != popupIndex.doubleValue) {
+        return @{@"error": @"popupIndex must be a nonnegative integer"};
+    }
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
@@ -280,32 +287,20 @@ NSDictionary *SpliceKit_handleDialogPopup(NSDictionary *params) {
             }
             if (!dialogWindow) { result = @{@"error": @"No dialog found"}; return; }
 
-            NSMutableArray *popups = [NSMutableArray array];
-            __block void (^findPopups)(NSView *);
-            __weak void (^weakPU)(NSView *);
-            weakPU = findPopups = ^(NSView *view) {
-                if (!view) return;
-                NSArray *subs = SpliceKit_safeSubviews(view);
-                if (!subs) return;
-                for (NSView *subview in subs) {
-                    if (!subview) continue;
-                    if ([subview isKindOfClass:[NSPopUpButton class]]) {
-                        [popups addObject:subview];
-                    }
-                    weakPU(subview);
-                }
-            };
-            findPopups([dialogWindow contentView]);
+            NSInteger idx = popupIndex.integerValue;
+            __block NSInteger count = 0;
+            __block NSPopUpButton *popup = nil;
+            SpliceKit_visitDialogSubviews(dialogWindow.contentView, ^BOOL(NSView *view) {
+                if (![view isKindOfClass:[NSPopUpButton class]] || count++ != idx) return NO;
+                popup = (NSPopUpButton *)view;
+                return YES;
+            });
 
-            NSInteger idx = [popupIndex integerValue];
-            if (idx >= 0 && idx < (NSInteger)popups.count) {
-                NSPopUpButton *popup = popups[idx];
-                [popup selectItemWithTitle:selection];
-                if ([popup selectedItem]) {
-                    // Trigger the action
-                    if ([popup action]) {
-                        ((void (*)(id, SEL, id))objc_msgSend)([popup target], [popup action], popup);
-                    }
+            if (popup) {
+                NSInteger itemIndex = [popup indexOfItemWithTitle:selection];
+                if (itemIndex >= 0) {
+                    [popup selectItemAtIndex:itemIndex];
+                    if (popup.action) [NSApp sendAction:popup.action to:popup.target from:popup];
                     result = @{@"status": @"ok", @"selected": selection, @"popupIndex": @(idx)};
                 } else {
                     NSMutableArray *available = [NSMutableArray array];
@@ -316,8 +311,8 @@ NSDictionary *SpliceKit_handleDialogPopup(NSDictionary *params) {
                                 selection, [available componentsJoinedByString:@", "]]};
                 }
             } else {
-                result = @{@"error": [NSString stringWithFormat:@"Popup index %ld not found (have %lu)",
-                            (long)idx, (unsigned long)popups.count]};
+                result = @{@"error": [NSString stringWithFormat:@"Popup index %ld not found (have %ld)",
+                            (long)idx, (long)count]};
             }
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};

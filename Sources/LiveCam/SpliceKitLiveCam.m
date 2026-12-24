@@ -49,6 +49,7 @@ static double SpliceKitLiveCamResidentMB(void) {
                                                  0);
     _audioQueue = dispatch_queue_create("com.splicekit.livecam.audio", audioQueueAttributes);
     _expectedNextAudioPTS = kCMTimeInvalid;
+    _audioWriterStartTime = kCMTimeInvalid;
     _presets = @[
         [SpliceKitLiveCamPreset presetWithIdentifier:@"clean" name:@"Clean" category:@"Clean" summary:@"Natural camera image with no stylized treatment." premium:NO],
         [SpliceKitLiveCamPreset presetWithIdentifier:@"faceCamPunch" name:@"Face-Cam Punch" category:@"Clean" summary:@"Tightens the framing for quick commentary pickups." premium:NO],
@@ -163,6 +164,10 @@ static double SpliceKitLiveCamResidentMB(void) {
     [self.panel setFrame:desiredFrame display:NO];
     [self.panel makeKeyAndOrderFront:nil];
     [self postVisibilityChange];
+    if (self.recordingActive || self.finalizingRecording) {
+        if (!self.previewReady) self.previewReconfigurePending = YES;
+        return;
+    }
     [self reloadDevices];
     [self refreshBackgroundUI];
     [self requestPermissionsAndStartPreviewIfPossible];
@@ -183,6 +188,7 @@ static double SpliceKitLiveCamResidentMB(void) {
     }
     [self.panel orderOut:nil];
     [self postVisibilityChange];
+    [self stopClicked:nil];
     [self stopPreviewSession];
 }
 
@@ -204,55 +210,65 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         CIImage *source = [CIImage imageWithCVPixelBuffer:imageBuffer];
         if (!source) return;
 
+        SpliceKitLiveCamCaptureSettings *settings;
+        @synchronized (self) {
+            settings = self.captureSettings;
+        }
+        if (!settings) return;
+
+        if (settings.maskRevision != self.appliedMaskRevision) {
+            self.segmentationEngine.quality = settings.segmentationQuality;
+            [self.segmentationEngine reset];
+            [self.renderer resetMaskHistory];
+            self.appliedMaskRevision = settings.maskRevision;
+        }
+
         CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
         NSTimeInterval seconds = CMTimeGetSeconds(pts);
-        SpliceKitLiveCamAdjustmentState *adjustments = [self.adjustments copy];
-        SpliceKitLiveCamPreset *preset = [self selectedPreset];
-        SpliceKitLiveCamBackgroundMode backgroundMode = [self selectedBackgroundMode];
-        BOOL mirrored = (self.mirrorCheckbox.state == NSControlStateValueOn);
         CIImage *maskImage = nil;
-        CIColor *backgroundColor = nil;
         SpliceKitLiveCamMaskParams *maskParams = nil;
-
-        BOOL transparentBg = NO;
-        if (backgroundMode == SpliceKitLiveCamBackgroundModeGreenScreen && self.segmentationEngine.supported) {
+        if (settings.backgroundMode == SpliceKitLiveCamBackgroundModeGreenScreen && self.segmentationEngine.supported) {
             maskImage = [self.segmentationEngine maskImageForSampleBuffer:sampleBuffer];
-            NSString *colorKey = [self selectedBackgroundColorKey];
-            transparentBg = [colorKey isEqualToString:@"transparent"];
-            backgroundColor = transparentBg ? nil : SpliceKitLiveCamBackgroundCIColor(colorKey);
-            maskParams = [[SpliceKitLiveCamMaskParams alloc] init];
-            maskParams.edgeSoftness = self.backgroundEdgeSlider.doubleValue;
-            maskParams.refinement = self.backgroundRefinementSlider.doubleValue;
-            maskParams.choke = self.backgroundChokeSlider.doubleValue;
-            maskParams.spill = self.backgroundSpillSlider.doubleValue;
-            maskParams.wrap = self.backgroundWrapSlider.doubleValue;
-            maskParams.temporalSmoothing = 0.45;
-            maskParams.transparentBackground = transparentBg;
-            maskParams.sourceGeneration = self.segmentationEngine.maskGeneration;
+            if (maskImage) {
+                maskParams = [[SpliceKitLiveCamMaskParams alloc] init];
+                maskParams.edgeSoftness = settings.edgeSoftness;
+                maskParams.refinement = settings.refinement;
+                maskParams.choke = settings.choke;
+                maskParams.spill = settings.spill;
+                maskParams.wrap = settings.wrap;
+                maskParams.temporalSmoothing = 0.45;
+                maskParams.transparentBackground = settings.transparentBackground;
+                maskParams.sourceGeneration = self.segmentationEngine.maskGeneration;
+            }
         }
 
         CIImage *rendered = [self.renderer renderedImageFromImage:source
-                                                           preset:preset
+                                                           preset:settings.preset
                                                              time:seconds
-                                                      adjustments:adjustments
+                                                      adjustments:settings.adjustments
                                                          maskImage:maskImage
                                                        maskParams:maskParams
-                                                   backgroundColor:backgroundColor
-                                                         mirrored:mirrored
+                                                   backgroundColor:settings.backgroundColor
+                                                         mirrored:settings.mirrored
+                                                 timestampOverlay:settings.timestampOverlay
                                                         recording:self.recordingActive
                                                        canvasSize:source.extent.size];
         // Preview composites alpha over a checkerboard so the user can see the cut.
         // The recording path keeps the untouched alpha-bearing frame.
-        CIImage *previewImage = transparentBg
+        CIImage *previewImage = settings.transparentBackground
             ? [self.renderer imageByCompositingOverPreviewCheckerboard:rendered]
             : rendered;
+        BOOL needsDraw;
         @synchronized (self) {
             self.latestPreviewImage = previewImage;
-        }
-        if (!self.previewDrawPending) {
+            needsDraw = !self.previewDrawPending;
             self.previewDrawPending = YES;
+        }
+        if (needsDraw) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                self.previewDrawPending = NO;
+                @synchronized (self) {
+                    self.previewDrawPending = NO;
+                }
                 [self.previewView draw];
             });
         }
@@ -284,12 +300,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                           rssMB,
                           CGRectGetWidth(source.extent),
                           CGRectGetHeight(source.extent),
-                          (long)backgroundMode,
-                          self.backgroundRefinementSlider.doubleValue,
-                          self.backgroundChokeSlider.doubleValue,
-                          self.backgroundEdgeSlider.doubleValue,
-                          self.backgroundSpillSlider.doubleValue,
-                          self.backgroundWrapSlider.doubleValue);
+                          (long)settings.backgroundMode,
+                          settings.refinement, settings.choke, settings.edgeSoftness,
+                          settings.spill, settings.wrap);
             self.perfFrameCount = 0;
             self.perfFrameMsSum = 0;
             self.perfFrameMsMax = 0;
@@ -298,16 +311,18 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     } else if (output == self.audioOutput) {
         [self trackAudioFormatAndContinuityFromSampleBuffer:sampleBuffer];
         [self handleAudioMeterFromSampleBuffer:sampleBuffer];
-        if (self.muteCheckbox.state != NSControlStateValueOn) {
-            [self appendAudioSampleBuffer:sampleBuffer];
+        if (self.recordingActive) {
+            BOOL muted;
+            @synchronized (self) {
+                muted = self.captureSettings.muted;
+            }
+            if (!muted) [self appendAudioSampleBuffer:sampleBuffer];
         }
     }
     }
 }
 
 - (void)drawInMTKView:(MTKView *)view {
-    if (!view.currentDrawable) return;
-
     CIImage *image = nil;
     @synchronized (self) {
         image = self.latestPreviewImage;
@@ -316,6 +331,8 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
     CGSize drawableSize = view.drawableSize;
     if (drawableSize.width <= 0 || drawableSize.height <= 0) return;
+    id<CAMetalDrawable> drawable = view.currentDrawable;
+    if (!drawable) return;
 
     CIImage *fitted = [self.renderer imageFittedForCanvas:image
                                                canvasSize:drawableSize
@@ -325,11 +342,11 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     if (!commandBuffer) return;
 
     [self.renderer.ciContext render:fitted
-                       toMTLTexture:view.currentDrawable.texture
+                       toMTLTexture:drawable.texture
                       commandBuffer:commandBuffer
                              bounds:CGRectMake(0, 0, drawableSize.width, drawableSize.height)
                          colorSpace:self.renderer.colorSpace];
-    [commandBuffer presentDrawable:view.currentDrawable];
+    [commandBuffer presentDrawable:drawable];
     [commandBuffer commit];
 }
 
@@ -337,11 +354,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
-    if (self.recordingActive) {
-        [self stopClicked:nil];
-    } else {
-        [self hidePanel];
-    }
+    [self hidePanel];
 }
 
 @end

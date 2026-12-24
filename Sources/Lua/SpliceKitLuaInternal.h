@@ -18,17 +18,38 @@
 #pragma GCC visibility push(hidden)
 
 // SpliceKitLua.m
-extern lua_State *sLuaState;
-extern NSDate *sExecutionStartTime;
+extern lua_State *sLuaState; // Lua queue only
 extern NSString *sScriptsDir;
-void SpliceKitLua_timeoutHook(lua_State *L, lua_Debug *ar);
 void SpliceKitLua_runRPCOnQueue(dispatch_block_t work);
+BOOL SpliceKitLua_onQueue(void);
+lua_State *SpliceKitLua_activeState(void);
+NSDictionary *SpliceKitLua_resetResult(void);
+BOOL SpliceKitLua_isComplete(NSString *code);
+NSDictionary *SpliceKitLua_executePluginFile(NSString *path, NSString *pluginId, NSString *libPath);
+void SpliceKitLua_runAutoScripts(void);
+uint64_t SpliceKitLua_beginExecution(void);
+void SpliceKitLua_endExecution(uint64_t previousDeadline);
 
 // SpliceKitLuaConversion.m
+int SpliceKitLua_pcall(lua_State *L, lua_CFunction function, void *context, int nargs, int nresults);
+void SpliceKitLua_protect(lua_State *L, lua_CFunction function, void *context, int nargs, int nresults);
+int SpliceKitLua_bridge(lua_State *L, lua_CFunction function);
+NSString *SpliceKitLua_stringAt(lua_State *L, int index);
+NSString *SpliceKitLua_errorAtTop(lua_State *L, NSString *fallback);
+NSString *SpliceKitLua_checkString(lua_State *L, int index);
+NSString *SpliceKitLua_optString(lua_State *L, int index, NSString *fallback);
+lua_Number SpliceKitLua_checkNumber(lua_State *L, int index);
+lua_Integer SpliceKitLua_optInteger(lua_State *L, int index, lua_Integer fallback);
+void SpliceKitLua_checkStack(lua_State *L, int slots);
 void SpliceKitLua_pushValue(lua_State *L, id value);
 NSDictionary *SpliceKitLua_toNSDictionary(lua_State *L, int idx);
 NSArray *SpliceKitLua_toNSArray(lua_State *L, int idx);
 id SpliceKitLua_toObjC(lua_State *L, int idx);
+
+#define SK_LUA_BRIDGE(linkage, name) \
+    static int name##_body(lua_State *L); \
+    linkage int name(lua_State *L) { return SpliceKitLua_bridge(L, name##_body); } \
+    static int name##_body(lua_State *L)
 
 // SpliceKitLuaModule.m
 void SpliceKitLua_registerSkModule(lua_State *L);
@@ -39,6 +60,7 @@ int sk_toast(lua_State *L);
 int sk_prompt(lua_State *L);
 
 // SpliceKitLuaPlugins.m
+void SpliceKitLua_unregisterMethods(void);
 int sk_register_method(lua_State *L);
 int sk_unregister_method(lua_State *L);
 int sk_plugin_data_path(lua_State *L);
@@ -46,9 +68,7 @@ int sk_get_config(lua_State *L);
 int sk_set_config(lua_State *L);
 
 // SpliceKitLuaWatcher.m
-extern NSMutableSet<NSString *> *sWatchedPaths;
-extern NSMutableDictionary<NSString *, NSTimer *> *sDebounceTimers;
-void SpliceKitLua_startFileWatcher(void);
+void SpliceKitLua_initializeWatcher(void);
 
 #pragma GCC visibility pop
 

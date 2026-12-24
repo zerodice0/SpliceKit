@@ -92,25 +92,15 @@ BOOL SpliceKit_setChannelValue(id channel, double value) {
 BOOL SpliceKit_mixerSetStaticChannelValue(id channel, double value) {
     if (!channel) return NO;
 
-    BOOL beganOperation = NO;
+    SEL beginSel = @selector(operationBegin), endSel = @selector(operationEnd);
+    BOOL bracket = [channel respondsToSelector:beginSel] && [channel respondsToSelector:endSel];
+    if (bracket) ((void (*)(id, SEL))objc_msgSend)(channel, beginSel);
     @try {
-        SEL beginSel = NSSelectorFromString(@"operationBegin");
-        if ([channel respondsToSelector:beginSel]) {
-            ((void (*)(id, SEL))objc_msgSend)(channel, beginSel);
-            beganOperation = YES;
-        }
-    } @catch (NSException *e) {}
-
-    // Match FCP's own control flow: touch the current value before updating.
-    (void)SpliceKit_channelValue(channel);
-    BOOL ok = SpliceKit_setChannelValue(channel, value);
-
-    @try {
-        SEL endSel = NSSelectorFromString(@"operationEnd");
-        if (beganOperation && [channel respondsToSelector:endSel]) {
-            ((void (*)(id, SEL))objc_msgSend)(channel, endSel);
-        }
-    } @catch (NSException *e) {}
-
-    return ok;
+        if (!SpliceKit_removeChannelKeyframes(channel)) return NO;
+        // Match FCP's own control flow: touch the current value before updating.
+        (void)SpliceKit_channelValue(channel);
+        return SpliceKit_setChannelValue(channel, value);
+    } @finally {
+        if (bracket) ((void (*)(id, SEL))objc_msgSend)(channel, endSel);
+    }
 }

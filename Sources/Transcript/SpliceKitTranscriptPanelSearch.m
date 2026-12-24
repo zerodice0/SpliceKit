@@ -234,30 +234,30 @@
 }
 
 - (void)updateSearchResultsUI {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        NSUInteger total = self.searchResultRanges.count;
-        if (total > 0) {
-            self.resultCountLabel.stringValue = [NSString stringWithFormat:@"%ld/%lu",
-                (long)(self.currentSearchIndex + 1), (unsigned long)total];
-            self.prevResultButton.enabled = YES;
-            self.nextResultButton.enabled = YES;
-            self.deleteResultsButton.enabled = YES;
-        } else {
-            self.resultCountLabel.stringValue = @"";
-            self.prevResultButton.enabled = NO;
-            self.nextResultButton.enabled = NO;
-            self.deleteResultsButton.enabled = (self.currentSearchQuery.length > 0 ||
-                                                ![self.currentFilter isEqualToString:@"all"]);
-        }
-    });
+    NSUInteger total = self.searchResultRanges.count;
+    if (total > 0) {
+        self.resultCountLabel.stringValue = [NSString stringWithFormat:@"%ld/%lu",
+            (long)(self.currentSearchIndex + 1), (unsigned long)total];
+        self.prevResultButton.enabled = YES;
+        self.nextResultButton.enabled = YES;
+        self.deleteResultsButton.enabled = YES;
+    } else {
+        self.resultCountLabel.stringValue = @"";
+        self.prevResultButton.enabled = NO;
+        self.nextResultButton.enabled = NO;
+        self.deleteResultsButton.enabled = (self.currentSearchQuery.length > 0 ||
+                                            ![self.currentFilter isEqualToString:@"all"]);
+    }
 }
 
 - (NSDictionary *)searchTranscript:(NSString *)query {
-    [self ensurePersistedStateLoaded];
-
-    if (!query || query.length == 0) {
-        return @{@"error": @"Query cannot be empty"};
+    if (!SpliceKit_jsonString(query).length) return @{@"error": @"Query cannot be empty"};
+    if (![NSThread isMainThread]) {
+        __block NSDictionary *result = nil;
+        SpliceKit_executeOnMainThread(^{ result = [self searchTranscript:query]; });
+        return result ?: @{@"error": @"Search failed"};
     }
+    [self ensurePersistedStateLoaded];
 
     NSMutableArray *results = [NSMutableArray array];
 
@@ -293,12 +293,9 @@
         }
     }
 
-    // Also update the UI search
-    dispatch_async(dispatch_get_main_queue(), ^{
-        self.searchField.stringValue = query;
-        self.currentSearchQuery = query;
-        [self performSearchHighlighting];
-    });
+    self.searchField.stringValue = query;
+    self.currentSearchQuery = query;
+    [self performSearchHighlighting];
 
     return @{@"query": query, @"resultCount": @(results.count), @"results": results};
 }

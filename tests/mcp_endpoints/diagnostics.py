@@ -1,6 +1,8 @@
 """Live runtime diagnostics endpoint cases."""
 
-from .support import _res, expect_error, ok, rpc, skip
+from functools import partial
+
+from .support import _res, connect, expect_error, ok, rpc, skip
 
 
 # ── Debug endpoints ─────────────────────────────────────────
@@ -35,6 +37,12 @@ def test_debug_runtime():
 
 
 def test_debug_breakpoint():
+    # Breakpoints last as long as the connection that set them.
+    with connect() as sock:
+        _test_debug_breakpoint(partial(rpc, sock=sock))
+
+
+def _test_debug_breakpoint(rpc):
     print("\n[debug.breakpoint]")
     rpc("debug.breakpoint", {"action": "removeAll"})
 
@@ -48,11 +56,11 @@ def test_debug_breakpoint():
     ok("disable", rpc("debug.breakpoint", {
         "action": "disable", "className": "NSApplication", "selector": "isActive"
     }))
+    ok("inspect (not paused)", rpc("debug.breakpoint", {"action": "inspect"}),
+       lambda r: _res(r).get("paused") == False)
     ok("enable", rpc("debug.breakpoint", {
         "action": "enable", "className": "NSApplication", "selector": "isActive"
     }))
-    ok("inspect (not paused)", rpc("debug.breakpoint", {"action": "inspect"}),
-       lambda r: _res(r).get("paused") == False)
     ok("remove", rpc("debug.breakpoint", {
         "action": "remove", "className": "NSApplication", "selector": "isActive"
     }))
@@ -65,10 +73,10 @@ def test_debug_breakpoint():
     ok("removeAll", rpc("debug.breakpoint", {"action": "removeAll"}))
 
     # Multi-arg method
-    ok("add multi-arg (trace_only)", rpc("debug.breakpoint", {
+    ok("add multi-arg", rpc("debug.breakpoint", {
         "action": "add", "className": "PEAppController",
         "selector": "application:openFile:"
-    }), lambda r: "trace_only" in str(r))
+    }), lambda r: "swizzle" in str(r))
     ok("removeAll cleanup", rpc("debug.breakpoint", {"action": "removeAll"}))
 
     # Error cases

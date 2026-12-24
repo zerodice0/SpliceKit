@@ -9,6 +9,28 @@ static const NSUInteger kMaxBytes = 1024 * 1024;
 static const NSUInteger kMaxFrames = 256;
 
 NSMutableSet *sConnections;
+static _Thread_local void *sRequestConnection;
+
+SpliceKitConnectionV2 *SpliceKitV2CurrentRequestConnection(void) {
+    return (__bridge SpliceKitConnectionV2 *)sRequestConnection;
+}
+
+NSDictionary *SpliceKitV2WithRequestConnection(SpliceKitConnectionV2 *connection,
+    NSDictionary *(^execute)(void)) {
+    void *previous = sRequestConnection;
+    sRequestConnection = (__bridge void *)connection;
+    @try { return execute(); }
+    @finally { sRequestConnection = previous; }
+}
+
+BOOL SpliceKitV2SetDisconnectHook(SpliceKitConnectionV2 *c,
+    void (^hook)(SpliceKitConnectionV2 *)) {
+    [sLock lock];
+    BOOL live = c.live;
+    if (live) c.disconnectHook = hook;
+    [sLock unlock];
+    return live;
+}
 
 @implementation SpliceKitFrameV2
 
@@ -112,6 +134,8 @@ void SpliceKitV2CloseConnection(SpliceKitConnectionV2 *c) {
         if (owner.installed && owner.closedHandler)
             [callbacks addObject:@{@"handler": owner.closedHandler, @"identity": ConnectionIdentity(owner, c)}];
     }
+    void (^disconnectHook)(SpliceKitConnectionV2 *) = c.disconnectHook;
+    c.disconnectHook = nil;
     [c.owners removeAllObjects]; [sConnections removeObject:c];
     // shutdown revokes the socket, but only the writer cancel handler closes its
     // private descriptor, after every in-flight ioQueue callback has returned.
@@ -120,6 +144,8 @@ void SpliceKitV2CloseConnection(SpliceKitConnectionV2 *c) {
     if (!c.monitorResumed) { c.monitorResumed = YES; dispatch_resume(c.monitor); }
     dispatch_source_cancel(c.writer); dispatch_source_cancel(c.monitor);
     [sLock unlock];
+    // A breakpoint can be holding the main thread when its client disconnects.
+    if (disconnectHook) disconnectHook(c);
     for (NSDictionary *callback in callbacks) {
         dispatch_async(dispatch_get_main_queue(), ^{
             @try { ((void (^)(NSDictionary *))callback[@"handler"])(callback[@"identity"]); }
@@ -184,9 +210,9 @@ SpliceKitConnectionV2 *SpliceKitV2OpenConnection(int readerFd) {
             ssize_t n = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
             closed = n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
             // `echo … | nc` stops sending before it reads the answer. The reader
-            // finds the end of input itself once the answer is out. Plugin
-            // contexts must still be revoked immediately.
-            if (n == 0 && (c.answering || c.frames.count) && c.owners.count == 0) closed = NO;
+            // finds the end of input once the answer is out. Plugin contexts
+            // and owned production pauses must still be revoked immediately.
+            if (n == 0 && (c.answering || c.frames.count) && c.owners.count == 0 && !c.disconnectHook) closed = NO;
             // Read data is consumed only by the reader. Rearm after framing.
             if (!closed && c.monitorResumed) { c.monitorResumed = NO; dispatch_suspend(c.monitor); }
         }
@@ -228,8 +254,9 @@ BOOL SpliceKitV2Reply(SpliceKitConnectionV2 *c, NSDictionary *response) {
 BOOL ReplyWhenReady(SpliceKitConnectionV2 *c, NSDictionary *response) {
     // A handler can return a value JSON cannot represent. Answer with an error
     // that keeps the request id, so the waiting client can match it.
-    NSData *bytes = Frame(response) ?: Frame(@{@"jsonrpc": @"2.0", @"id": response[@"id"],
+    NSData *bytes = Frame(response) ?: Frame(@{@"jsonrpc": @"2.0", @"id": response[@"id"] ?: NSNull.null,
         @"error": @{@"code": @(-32603), @"message": @"Response serialization failed"}});
+    if (!bytes) return NO;
     for (;;) {
         WaitForQueue(c, NO);
         [sLock lock]; BOOL live = c.live, queued = Queue(c, bytes, nil); [sLock unlock];

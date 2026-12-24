@@ -165,9 +165,7 @@ cleanup:
         return NO;
     }
 
-    // Single variable for alloc + init, see startWithDisplayName for the rationale.
-    id frame = [_videoFrameClass alloc];
-    frame = ((MsgSend_init_buf_buf)objc_msgSend)(frame, @selector(initWithLeftEye:rightEye:), leftEye, rightEye);
+    id frame = ((MsgSend_init_buf_buf)objc_msgSend)([_videoFrameClass alloc], @selector(initWithLeftEye:rightEye:), leftEye, rightEye);
     if (!frame) {
         if (error) *error = [NSError errorWithDomain:@"SpliceKitVisionPro" code:-21
                                             userInfo:@{NSLocalizedDescriptionKey: @"VideoFrame init returned nil"}];

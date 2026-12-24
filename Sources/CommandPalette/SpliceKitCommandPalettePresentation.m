@@ -347,7 +347,7 @@ static void FCPPaletteAfter(NSTimeInterval delay, dispatch_block_t block) {
     } completionHandler:nil];
 
     [self relinquishPaletteFocus];
-    dispatch_async(dispatch_get_main_queue(), ^{
+    SpliceKit_executeOnMainThreadAsync(^{
         [self executeCommand:cmd.action type:cmd.type];
     });
 

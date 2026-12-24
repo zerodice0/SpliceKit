@@ -149,19 +149,7 @@ static bool extractFrameIndex(CMSampleBufferRef sampleBuffer, uint32_t &frameInd
     size_t total = CMBlockBufferGetDataLength(bb);
     if (total != sizeof(uint32_t)) return false;
 
-    CMBlockBufferRef contig = nullptr;
-    if (!CMBlockBufferIsRangeContiguous(bb, 0, 0)) {
-        if (CMBlockBufferCreateContiguous(kCFAllocatorDefault, bb, kCFAllocatorDefault,
-                                          nullptr, 0, 0, 0, &contig) != noErr || !contig) return false;
-        bb = contig;
-    }
-    char *data = nullptr;
-    OSStatus s = CMBlockBufferGetDataPointer(bb, 0, nullptr, nullptr, &data);
-    if (contig) CFRelease(contig);
-    if (s != noErr || !data) return false;
-
-    memcpy(&frameIndexOut, data, sizeof(frameIndexOut));
-    return true;
+    return CMBlockBufferCopyDataBytes(bb, 0, sizeof(frameIndexOut), &frameIndexOut) == noErr;
 }
 
 static uint32_t frameIndexForSampleBuffer(const BRAWDecoderInstance *d,
@@ -221,8 +209,10 @@ OSStatus decodeFrame(VTVideoDecoderRef decoderRef,
     BRAWDecoderInstance *d = instanceFromRef(decoderRef);
     if (!d || !sampleBuffer) return paramErr;
 
-    std::lock_guard<std::mutex> lock(d->decodeMutex);
+    std::unique_lock<std::mutex> lock(d->decodeMutex);
     if (infoFlagsOut) *infoFlagsOut = 0;
+    VTVideoDecoderSession session = d->session;
+    if (!session) return kVTInvalidSessionErr;
 
     uint32_t frameIndex = 0;
     if (!extractFrameIndex(sampleBuffer, frameIndex)) {
@@ -274,7 +264,8 @@ OSStatus decodeFrame(VTVideoDecoderRef decoderRef,
         CVPixelBufferUnlockBaseAddress(pb, 0);
     }
 
-    OSStatus emitStatus = VTDecoderSessionEmitDecodedFrame(d->session, frame, noErr, 0, pb);
+    lock.unlock();
+    OSStatus emitStatus = VTDecoderSessionEmitDecodedFrame(session, frame, noErr, 0, pb);
     CFRelease(pb);
     return emitStatus;
 }

@@ -15,7 +15,9 @@
     BOOL ok = ((MsgSend_bool_id_idp)objc_msgSend)(ivt,
                                                   @selector(loadStaticMetadataWithAimeUrl:error:),
                                                   aimeURL, &nsError) != 0;
-    if (!ok) {
+    if (ok) {
+        self.lastErrorMessage = nil;
+    } else {
         self.lastErrorMessage = [nsError isKindOfClass:[NSError class]]
             ? [(NSError *)nsError localizedDescription]
             : @"loadAime failed";

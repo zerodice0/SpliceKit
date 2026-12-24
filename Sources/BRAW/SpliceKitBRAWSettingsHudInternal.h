@@ -17,7 +17,6 @@
 extern "C" {
 void SpliceKitBRAW_SetRAWSettingsForPath(CFStringRef _Nonnull pathRef, CFDictionaryRef _Nullable settingsRef);
 CFDictionaryRef _Nullable SpliceKitBRAW_CopyRAWSettingsForPath(CFStringRef _Nonnull pathRef);
-id _Nullable SpliceKit_getActiveTimelineModule(void);
 }
 
 NS_ASSUME_NONNULL_BEGIN
@@ -57,15 +56,19 @@ typedef NS_ENUM(NSInteger, SpliceKitBRAWControlKind) {
     NSMutableDictionary<NSString *, NSButton *> *_revertButtonByKey;
     SpliceKitBRAWAdjustmentInfo *_adjustmentInfo;
     BOOL _suppressActions;
-    id _Nullable _currentAsset;
+    __weak id _Nullable _currentAsset;
 }
 @property (nonatomic, strong, nullable) NSPanel *panel;
 @property (nonatomic, strong, nullable) NSGridView *grid;
 @property (nonatomic, strong, nullable) NSTextField *itemLabel;
 @property (nonatomic, strong, nullable) NSTextField *subtitleLabel;
 @property (nonatomic, strong, nullable) NSBox *formBox;
-@property (nonatomic, copy, nullable) NSArray *items;
-@property (nonatomic, strong, nullable) id currentAsset;
+@property (nonatomic, weak, nullable) id currentAsset;
+@property (nonatomic, weak, nullable) id currentLibrary;
+@property (nonatomic) NSUInteger persistGeneration;
+@property (nonatomic) BOOL persistPending;
+@property (nonatomic) NSUInteger persistRetriesRemaining;
+@property (nonatomic, strong) NSHashTable *closingLibraries;
 @property (nonatomic, copy, nullable) NSString *currentPath;
 @property (nonatomic, strong) SpliceKitBRAWAdjustmentInfo *adjustmentInfo;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, id> *controlByKey;
@@ -74,6 +77,7 @@ typedef NS_ENUM(NSInteger, SpliceKitBRAWControlKind) {
 @property (nonatomic, assign) BOOL suppressActions;
 
 - (instancetype)init;
+- (void)reloadAdjustmentInfoFromAsset;
 @end
 
 @interface SpliceKitBRAWSettingsHud (Controls)
@@ -87,6 +91,10 @@ typedef NS_ENUM(NSInteger, SpliceKitBRAWControlKind) {
 - (void)popupChanged:(NSPopUpButton *)sender;
 - (void)checkboxChanged:(NSButton *)sender;
 - (void)revertFieldPressed:(NSButton *)sender;
+- (void)persistAssetSettingsNow;
+- (void)schedulePersistAssetWrite;
+- (void)writeSettingsToAssetAndCache;
+- (void)updateDecoderSettingsCache;
 @end
 
 #pragma GCC visibility push(hidden)

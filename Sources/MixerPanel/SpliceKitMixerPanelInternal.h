@@ -13,6 +13,7 @@
 #import <float.h>
 #import <math.h>
 #import "SpliceKit.h"
+#import "SpliceKitTimelineEdit.h"
 
 // Forward declarations from Sources/Server
 extern id SpliceKit_getActiveTimelineModule(void);
@@ -23,9 +24,14 @@ extern id SpliceKit_resolveHandle(NSString *handle);
 
 extern BOOL SpliceKit_mixerSetStaticChannelValue(id channel, double value);
 
-extern BOOL SpliceKit_removeChannelKeyframes(id channel);
+extern BOOL SpliceKit_mixerAppendAutomationSample(id channel, double linear, NSMutableData *samples);
 
-extern BOOL SpliceKit_mixerWriteAutomationPoint(id clip, id channel, double value);
+extern BOOL SpliceKit_mixerWriteAutomationSamples(id channel, NSData *samples);
+
+extern id SpliceKit_mixerVolumeClipForChannel(id channel, id sequence);
+
+extern BOOL SpliceKit_mixerTransportIsPlaying(id timeline);
+extern const NSTimeInterval SpliceKit_mixerLiveVolumeInterval;
 
 extern NSDictionary *SpliceKit_handleEffectsListAvailable(NSDictionary *params);
 
@@ -44,8 +50,6 @@ static const NSInteger kSpliceKitMixerMaxFaders = 12;
 @property (nonatomic, assign) NSInteger index;
 @property (nonatomic, strong) NSString *clipHandle;
 @property (nonatomic, strong) NSString *volumeChannelHandle;
-@property (nonatomic, strong) NSString *audioEffectStackHandle;
-@property (nonatomic, strong) NSString *effectStackHandle; // main effectStack (for undo transactions)
 @property (nonatomic, strong) NSString *busKind;
 @property (nonatomic, strong) NSString *busEffectStackHandle;
 @property (nonatomic, strong) NSArray<NSString *> *busEffectNames;
@@ -75,12 +79,16 @@ static const NSInteger kSpliceKitMixerMaxFaders = 12;
 @property (nonatomic, assign) BOOL isDragging;
 @property (nonatomic, assign) BOOL isRecordingAutomation;
 @property (nonatomic, assign) BOOL didRecordAutomationInDrag;
-@property (nonatomic, assign) BOOL didPrepareAutomationInDrag;
+@property (nonatomic, strong) NSMapTable<id, NSMutableData *> *automationSamples;
+@property (nonatomic, weak) id lastAutomationChannel;
 @property (nonatomic, assign) double lastAutomationPlayheadSeconds;
-@property (nonatomic, assign) double lastAutomationLinear;
+@property (nonatomic, strong) id pendingVolumeChannel;
+@property (nonatomic, assign) double pendingVolumeLinear;
+@property (nonatomic, weak) id lastCommittedVolumeChannel;
+@property (nonatomic, assign) double lastCommittedVolumeLinear;
+@property (nonatomic, assign) NSTimeInterval lastVolumeCommit;
 @property (nonatomic, assign) double minDB;
 @property (nonatomic, assign) double maxDB;
-@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *openEffectStackHandlesByPointer;
 @end
 
 #pragma mark - Fader View
@@ -119,6 +127,7 @@ static const NSInteger kSpliceKitMixerMaxFaders = 12;
 @property (nonatomic, copy) void (^onToggleMute)(void);
 @property (nonatomic, copy) void (^onShowEffects)(void);
 - (instancetype)initWithFrame:(NSRect)frame index:(NSInteger)idx;
+- (void)finishTracking;
 @end
 
 @interface SpliceKitFaderView (Appearance)
@@ -158,8 +167,6 @@ static const NSInteger kSpliceKitMixerMaxFaders = 12;
 - (void)toggleAutomationArmForFaderIndex:(NSInteger)faderIndex;
 - (void)toggleSoloForFaderIndex:(NSInteger)faderIndex;
 - (void)toggleMuteForFaderIndex:(NSInteger)faderIndex;
-- (NSString *)currentUndoEffectStackHandleForFader:(SpliceKitFaderView *)fv;
-- (void)finishUndoTransactionsForFader:(SpliceKitFaderView *)fv;
 - (void)recordAutomationSamplesIfNeeded;
 - (void)beginMasterVolumeChange;
 - (void)setMasterVolumeDB:(double)db;
@@ -171,7 +178,6 @@ static const NSInteger kSpliceKitMixerMaxFaders = 12;
 
 @interface SpliceKitMixerPanel (Effects)
 - (void)showAudioEffectsForFaderIndex:(NSInteger)faderIndex;
-- (void)notifyEffectsChangedForFader:(SpliceKitFaderView *)fv;
 - (void)removeAudioBusEffectFromMenu:(NSMenuItem *)sender;
 - (void)toggleAudioBusEffectFromMenu:(NSMenuItem *)sender;
 - (void)openAudioBusEffectFromMenu:(NSMenuItem *)sender;

@@ -146,7 +146,14 @@ void SpliceKitV2ServeClientFd(int fd, NSDictionary *(^fallback)(NSDictionary *))
                     if (!firstMethod) firstMethod = method;
                     lastMethod = method;
                 }
-                NSMutableDictionary *response = [@{@"jsonrpc": @"2.0", @"id": request[@"id"] ?: NSNull.null} mutableCopy];
+                id rawId = request[@"id"];
+                id requestId = SpliceKit_jsonString(rawId) ?: (id)SpliceKit_jsonNumber(rawId) ?: NSNull.null;
+                if (rawId && requestId != rawId) {
+                    NSMutableDictionary *normalized = [request mutableCopy];
+                    normalized[@"id"] = requestId;
+                    request = normalized;
+                }
+                NSMutableDictionary *response = [@{@"jsonrpc": @"2.0", @"id": requestId} mutableCopy];
                 @try {
                     if (!parsed) {
                         response[@"error"] = @{@"code": @(-32700), @"message": @"Parse error"};
@@ -166,7 +173,9 @@ void SpliceKitV2ServeClientFd(int fd, NSDictionary *(^fallback)(NSDictionary *))
                             value = loader[@"error"] ? loader : @{@"result": loader};
                             handled = YES;
                         } else value = SpliceKitV2DispatchMethod(c, method, params, 20.0, &handled);
-                        if (!handled) value = fallback(request);
+                        if (!handled) {
+                            value = SpliceKitV2WithRequestConnection(c, ^{ return fallback(request); });
+                        }
                         if (value[@"error"]) response[@"error"] = value[@"error"];
                         else response[@"result"] = value[@"result"] ?: NSNull.null;
                     }

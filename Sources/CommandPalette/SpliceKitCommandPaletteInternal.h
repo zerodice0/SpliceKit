@@ -148,11 +148,9 @@ typedef NS_ENUM(NSInteger, SpliceKitPalettePresentationState) {
 
 // Gemma 4 (MLX) AI engine
 @property (nonatomic, strong) NSPopUpButton *aiEnginePopup;
-@property (nonatomic, strong) NSMutableArray *gemmaMessages;
-@property (nonatomic, assign) NSInteger gemmaIterationCount;
 @property (nonatomic, assign) NSInteger gemmaMaxIterations;
-@property (nonatomic, strong) NSArray *gemmaToolSchema;
-@property (nonatomic, assign) BOOL gemmaCancelled;
+@property (atomic, strong) NSArray *gemmaToolSchema;
+@property (atomic, assign) BOOL gemmaCancelled;
 @property (nonatomic, strong) NSString *gemmaCurrentTask;
 
 // Live voice dictation
@@ -160,6 +158,7 @@ typedef NS_ENUM(NSInteger, SpliceKitPalettePresentationState) {
 @property (nonatomic, strong) SFSpeechAudioBufferRecognitionRequest *dictationRequest;
 @property (nonatomic, strong) SFSpeechRecognitionTask *dictationTask;
 @property (nonatomic, strong) AVAudioEngine *dictationAudioEngine;
+@property (nonatomic, assign) BOOL dictationTapInstalled;
 @property (nonatomic, assign) BOOL dictationActive;
 @property (nonatomic, strong) NSString *dictationSeedQuery;
 @property (nonatomic, assign) SpliceKitPalettePresentationState presentationState;
@@ -215,6 +214,7 @@ typedef NS_ENUM(NSInteger, SpliceKitPalettePresentationState) {
 @interface SpliceKitCommandPalette (URLImport)
 - (NSPanel *)showProcessingHUD:(NSString *)message;
 - (void)dismissProcessingHUD:(NSPanel *)hud;
+- (void)showSimpleAlertWithTitle:(NSString *)title message:(NSString *)message;
 - (void)showURLImportPromptWithDefaultMode:(NSString *)defaultMode;
 @end
 
@@ -285,8 +285,14 @@ void FCPSelectSingleTableRow(NSTableView *tableView, NSInteger row);
 // SpliceKitCommandPaletteKeywordFallbackAdvancedActions.m
 void SpliceKitKeywordFallbackAppendAdvancedActions(NSString *q, NSMutableArray *actions);
 
+// SpliceKitCommandPalette.m
+void FCPPaletteRunAIWorker(dispatch_block_t work, void (^onError)(NSString *));
+NSString *FCPPaletteReadTaskOutput(NSTask *task, NSPipe *outPipe, NSPipe *errPipe,
+                                   NSData **output, NSData **diagnostics);
+
 // SpliceKitCommandPaletteExecution.m
 NSString *FCPPaletteEffectName(NSString *name);
+BOOL FCPPaletteActionIsValid(NSDictionary *action);
 
 #pragma GCC visibility pop
 

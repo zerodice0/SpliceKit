@@ -13,8 +13,17 @@
 // Most handlers just forward parameters and return the panel's result.
 //
 NSDictionary *SpliceKit_handleTranscriptOpen(NSDictionary *params) {
-    NSString *fileURL = params[@"fileURL"];
-    BOOL forceRetranscribe = [params[@"forceRetranscribe"] boolValue];
+    NSString *fileURL = SpliceKit_jsonString(params[@"fileURL"]);
+    if (params[@"fileURL"] && !fileURL.length) return @{@"error": @"fileURL must be a non-empty path"};
+    NSNumber *force = SpliceKit_jsonNumber(params[@"forceRetranscribe"]);
+    if (params[@"forceRetranscribe"] && !force) return @{@"error": @"forceRetranscribe must be a boolean"};
+    NSNumber *timelineStart = SpliceKit_jsonNumber(params[@"timelineStart"]);
+    NSNumber *trimStart = SpliceKit_jsonNumber(params[@"trimStart"]);
+    NSNumber *trimDuration = SpliceKit_jsonNumber(params[@"trimDuration"]);
+    if ((params[@"timelineStart"] && !timelineStart) || (params[@"trimStart"] && !trimStart) ||
+        (params[@"trimDuration"] && !trimDuration)) {
+        return @{@"error": @"timelineStart, trimStart and trimDuration must be finite numbers"};
+    }
     __block BOOL startedTranscription = NO;
     __block BOOL restoredTranscript = NO;
     __block BOOL alreadyTranscribing = NO;
@@ -23,17 +32,15 @@ NSDictionary *SpliceKit_handleTranscriptOpen(NSDictionary *params) {
         SpliceKitTranscriptPanel *panel = [SpliceKitTranscriptPanel sharedPanel];
         [panel showPanel];
 
-        if (fileURL) {
-            NSURL *url = [NSURL fileURLWithPath:fileURL];
-            double timelineStart = [params[@"timelineStart"] doubleValue];
-            double trimStart = [params[@"trimStart"] doubleValue];
-            double trimDuration = [params[@"trimDuration"] doubleValue] ?: HUGE_VAL;
-            [panel transcribeFromURL:url timelineStart:timelineStart trimStart:trimStart trimDuration:trimDuration];
-            startedTranscription = YES;
-        } else if (!forceRetranscribe && panel.status == SpliceKitTranscriptStatusReady && panel.words.count > 0) {
-            restoredTranscript = YES;
-        } else if (!forceRetranscribe && panel.status == SpliceKitTranscriptStatusTranscribing) {
+        if (panel.status == SpliceKitTranscriptStatusTranscribing) {
             alreadyTranscribing = YES;
+        } else if (fileURL) {
+            NSURL *url = [NSURL fileURLWithPath:fileURL];
+            [panel transcribeFromURL:url timelineStart:timelineStart.doubleValue trimStart:trimStart.doubleValue
+                        trimDuration:(trimDuration.doubleValue ?: HUGE_VAL)];
+            startedTranscription = YES;
+        } else if (!force.boolValue && panel.status == SpliceKitTranscriptStatusReady && panel.words.count > 0) {
+            restoredTranscript = YES;
         } else {
             [panel transcribeTimeline];
             startedTranscription = YES;
@@ -69,15 +76,7 @@ NSDictionary *SpliceKit_handleTranscriptClose(NSDictionary *params) {
 }
 
 NSDictionary *SpliceKit_handleTranscriptGetState(NSDictionary *params) {
-    // Check for project switch before returning state — ensures stale transcript
-    // from a previous project is cleared/replaced with the current project's data.
-    SpliceKitTranscriptPanel *panel = [SpliceKitTranscriptPanel sharedPanel];
-    if (panel.status != SpliceKitTranscriptStatusTranscribing) {
-        SpliceKit_executeOnMainThread(^{
-            [panel ensurePersistedStateLoaded];
-        });
-    }
-    return [panel getState] ?: @{@"status": @"idle"};
+    return [[SpliceKitTranscriptPanel sharedPanel] getState];
 }
 
 NSDictionary *SpliceKit_handleTranscriptDeleteWords(NSDictionary *params) {
@@ -106,10 +105,9 @@ NSDictionary *SpliceKit_handleTranscriptMoveWords(NSDictionary *params) {
 }
 
 NSDictionary *SpliceKit_handleTranscriptSearch(NSDictionary *params) {
-    NSString *query = params[@"query"];
-    if (!query || query.length == 0) return @{@"error": @"query is required"};
-
-    return [[SpliceKitTranscriptPanel sharedPanel] searchTranscript:query] ?: @{@"error": @"Search failed"};
+    NSString *query = SpliceKit_jsonString(params[@"query"]);
+    if (!query.length) return @{@"error": @"query is required"};
+    return [[SpliceKitTranscriptPanel sharedPanel] searchTranscript:query];
 }
 
 NSDictionary *SpliceKit_handleTranscriptDeleteSilences(NSDictionary *params) {
@@ -121,44 +119,64 @@ NSDictionary *SpliceKit_handleTranscriptDeleteSilences(NSDictionary *params) {
 }
 
 NSDictionary *SpliceKit_handleTranscriptSetSilenceThreshold(NSDictionary *params) {
-    double threshold = [params[@"threshold"] doubleValue];
-    if (threshold <= 0) return @{@"error": @"threshold must be > 0"};
+    NSNumber *threshold = SpliceKit_jsonNumber(params[@"threshold"]);
+    if (threshold.doubleValue <= 0) return @{@"error": @"threshold must be > 0"};
 
-    SpliceKitTranscriptPanel *panel = [SpliceKitTranscriptPanel sharedPanel];
-    panel.silenceThreshold = threshold;
-    [panel redetectSilencesAndRefreshUI];
-
-    return @{@"status": @"ok", @"silenceThreshold": @(threshold), @"silenceCount": @(panel.silences.count)};
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{
+        SpliceKitTranscriptPanel *panel = [SpliceKitTranscriptPanel sharedPanel];
+        panel.silenceThreshold = threshold.doubleValue;
+        NSUInteger count = [panel redetectSilencesAndRefreshUI];
+        result = @{@"status": @"ok", @"silenceThreshold": threshold, @"silenceCount": @(count)};
+    });
+    return result ?: @{@"error": @"Could not update silence threshold"};
 }
 
 NSDictionary *SpliceKit_handleTranscriptSetEngine(NSDictionary *params) {
-    NSString *engineName = params[@"engine"];
-    if (!engineName) return @{@"error": @"engine is required ('fcpNative', 'appleSpeech', 'parakeetV3', 'parakeetV2', 'whisperLargeV3Turbo', 'whisperLargeV3')"};
+    NSString *engineName = SpliceKit_jsonString(params[@"engine"]);
+    if (!engineName.length) return @{@"error": @"engine is required ('fcpNative', 'appleSpeech', 'parakeetV3', 'parakeetV2')"};
 
-    SpliceKitTranscriptPanel *panel = [SpliceKitTranscriptPanel sharedPanel];
+    SpliceKitTranscriptEngine engine;
+    NSString *model = nil;
     if ([engineName isEqualToString:@"fcpNative"]) {
-        panel.engine = SpliceKitTranscriptEngineFCPNative;
+        engine = SpliceKitTranscriptEngineFCPNative;
     } else if ([engineName isEqualToString:@"appleSpeech"]) {
-        panel.engine = SpliceKitTranscriptEngineAppleSpeech;
+        engine = SpliceKitTranscriptEngineAppleSpeech;
     } else if ([engineName isEqualToString:@"parakeetV3"] || [engineName isEqualToString:@"parakeet"]) {
-        panel.engine = SpliceKitTranscriptEngineParakeet;
-        panel.parakeetModelVersion = @"v3";
+        engine = SpliceKitTranscriptEngineParakeet;
+        model = @"v3";
     } else if ([engineName isEqualToString:@"parakeetV2"]) {
-        panel.engine = SpliceKitTranscriptEngineParakeet;
-        panel.parakeetModelVersion = @"v2";
+        engine = SpliceKitTranscriptEngineParakeet;
+        model = @"v2";
     } else {
-        return @{@"error": @"Unknown engine. Use 'fcpNative', 'appleSpeech', 'parakeetV3', 'parakeetV2', 'whisperLargeV3Turbo', or 'whisperLargeV3'"};
+        return @{@"error": @"Unknown engine. Use 'fcpNative', 'appleSpeech', 'parakeetV3', or 'parakeetV2'"};
     }
-    return @{@"status": @"ok", @"engine": engineName};
+
+    __block BOOL updated = NO;
+    SpliceKit_executeOnMainThread(^{
+        SpliceKitTranscriptPanel *panel = [SpliceKitTranscriptPanel sharedPanel];
+        panel.engine = engine;
+        if (model) panel.parakeetModelVersion = model;
+        updated = YES;
+    });
+    return updated ? @{@"status": @"ok", @"engine": engineName} : @{@"error": @"Could not update transcript engine"};
 }
 
 NSDictionary *SpliceKit_handleTranscriptSetSpeaker(NSDictionary *params) {
-    NSString *speaker = params[@"speaker"];
-    NSUInteger startIndex = [params[@"startIndex"] unsignedIntegerValue];
-    NSUInteger count = [params[@"count"] unsignedIntegerValue];
-    if (!speaker || speaker.length == 0) return @{@"error": @"speaker name is required"};
-    if (count == 0) return @{@"error": @"count must be > 0"};
+    NSString *speaker = SpliceKit_jsonString(params[@"speaker"]);
+    NSNumber *start = SpliceKit_jsonNumber(params[@"startIndex"]);
+    NSNumber *length = SpliceKit_jsonNumber(params[@"count"]);
+    if (!speaker.length) return @{@"error": @"speaker name is required"};
+    if ((params[@"startIndex"] && !start) || start.doubleValue < 0) return @{@"error": @"startIndex must be >= 0"};
+    if (length.doubleValue <= 0 || length.unsignedIntegerValue == 0) return @{@"error": @"count must be > 0"};
+    NSUInteger startIndex = start.unsignedIntegerValue;
+    NSUInteger count = length.unsignedIntegerValue;
 
-    [[SpliceKitTranscriptPanel sharedPanel] setSpeaker:speaker forWordsFrom:startIndex count:count];
-    return @{@"status": @"ok", @"speaker": speaker, @"startIndex": @(startIndex), @"count": @(count)};
+    __block BOOL updated = NO;
+    SpliceKit_executeOnMainThread(^{
+        [[SpliceKitTranscriptPanel sharedPanel] setSpeaker:speaker forWordsFrom:startIndex count:count];
+        updated = YES;
+    });
+    return updated ? @{@"status": @"ok", @"speaker": speaker, @"startIndex": @(startIndex), @"count": @(count)}
+                   : @{@"error": @"Could not update speaker"};
 }

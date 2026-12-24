@@ -51,6 +51,51 @@ NSString *SpliceKit_flexMusicConstant(const char *symbolName) {
     return (__bridge NSString *)(*cfPtr);
 }
 
+NSString *SpliceKit_flexMusicDurationError(double seconds) {
+    return isfinite(seconds) && seconds > 0 && seconds <= 4 * 60 * 60
+        ? nil : @"durationSeconds must be a finite number greater than 0 and at most 14400 (4 hours)";
+}
+
+id SpliceKit_resolveFlexMusicSong(NSString *handle, NSString *songUID) {
+    id song = handle.length ? SpliceKit_resolveHandle(handle) : nil;
+    if (!song && songUID.length) {
+        id library = SpliceKit_getFlexMusicLibrary();
+        SEL selector = @selector(songForUID:);
+        if ([library respondsToSelector:selector]) {
+            song = ((id (*)(id, SEL, id))objc_msgSend)(library, selector, songUID);
+        }
+    }
+    return song;
+}
+
+id SpliceKit_flexMusicRendition(id song, double seconds, NSDictionary *defaultOptions) {
+    SEL renditionSel = @selector(renditionForDuration:withOptions:);
+    if (![song respondsToSelector:renditionSel]) return nil;
+
+    Class flexMusic = objc_getClass("FFAnchoredFlexMusicObject");
+    SEL optionsSel = @selector(optionsForDuration:);
+    Method method = flexMusic ? class_getClassMethod(flexMusic, optionsSel) : NULL;
+    NSMethodSignature *signature = method ? [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)] : nil;
+    id options = signature.numberOfArguments == 3 && signature.methodReturnType[0] == '@' &&
+        strcmp([signature getArgumentTypeAtIndex:2], @encode(double)) == 0
+        ? ((id (*)(id, SEL, double))objc_msgSend)(flexMusic, optionsSel, seconds) : nil;
+    SpliceKit_CMTime time = SpliceKit_cmtimeFromSeconds(seconds);
+    if (time.value == 0) time.value = 1;
+    return ((id (*)(id, SEL, SpliceKit_CMTime, id))objc_msgSend)(
+        song, renditionSel, time, options ?: defaultOptions);
+}
+
+double SpliceKit_flexMusicFittedSeconds(id rendition, double requested) {
+    SEL selector = @selector(duration);
+    NSMethodSignature *signature = [rendition methodSignatureForSelector:selector];
+    // An integer return does not establish the unit of the duration.
+    if (signature.numberOfArguments != 2 ||
+        strcmp(signature.methodReturnType, @encode(CMTime)) != 0) return requested;
+    CMTime time = ((CMTime (*)(id, SEL))STRET_MSG)(rendition, selector);
+    double seconds = CMTimeGetSeconds(time);
+    return SpliceKit_flexMusicDurationError(seconds) ? requested : seconds;
+}
+
 // ---------- 1. flexmusic.listSongs ----------
 NSDictionary *SpliceKit_handleFlexMusicListSongs(NSDictionary *params) {
     NSString *filter = params[@"filter"];

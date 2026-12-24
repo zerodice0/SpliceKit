@@ -8,20 +8,21 @@
 @implementation SpliceKitTranscriptPanel (SpeechEngineAppleTimeline)
 
 #pragma mark - Apple Speech Transcription (SFSpeechRecognizer fallback)
-- (void)performAppleSpeechTranscription {
+- (void)performAppleSpeechTranscriptionForJob:(NSObject *)job speakers:(BOOL)speakers {
     SpliceKit_log(@"[Transcript] Using Apple Speech engine (SFSpeechRecognizer)");
-    SpliceKitTranscript_loadSpeechFramework();
     NSDate *diagStartTime = [NSDate date];
     SpliceKitTranscriptDiag_logAppleSpeechState();
 
     __block NSArray *clips = nil;
     __block double totalDuration = 0;
+    __block NSString *timelineError = @"No media clips found on timeline.";
 
     SpliceKit_executeOnMainThread(^{
+        if (self.transcriptionJob != job) return;
         @try {
             id timeline = [self getActiveTimelineModule];
             if (!timeline) {
-                [self setErrorState:@"No active timeline. Open a project first."];
+                timelineError = @"No active timeline. Open a project first.";
                 return;
             }
 
@@ -35,6 +36,10 @@
             }
 
             id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
+            if (sequence != self.transcriptionSequence) {
+                timelineError = @"Project changed during transcription.";
+                return;
+            }
             id primaryObj = [sequence respondsToSelector:@selector(primaryObject)]
                 ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject))
                 : nil;
@@ -44,7 +49,7 @@
                                          primaryObject:primaryObj
                                           errorMessage:&collectError];
             if (!clips) {
-                [self setErrorState:collectError ?: @"No items on timeline."];
+                timelineError = collectError ?: @"No items on timeline.";
                 return;
             }
 
@@ -54,24 +59,17 @@
             }
 
         } @catch (NSException *e) {
-            [self setErrorState:[NSString stringWithFormat:@"Error reading timeline: %@", e.reason]];
+            timelineError = [NSString stringWithFormat:@"Error reading timeline: %@", e.reason];
         }
     });
 
-    if (!clips || clips.count == 0) {
-        if (self.status != SpliceKitTranscriptStatusError) {
-            [self setErrorState:@"No media clips found on timeline."];
-        }
+    if (clips.count == 0) {
+        [self failTranscriptionForJob:job error:timelineError];
         return;
     }
 
     SpliceKit_log(@"[Transcript] Found %lu clips, total duration: %.2fs", (unsigned long)clips.count, totalDuration);
     SpliceKitTranscriptDiag_logClipInfos(clips, @"Apple Speech");
-
-    [self.mutableWords removeAllObjects];
-    [self.mutableSilences removeAllObjects];
-    self.completedTranscriptions = 0;
-    self.totalTranscriptions = 0;
 
     NSMutableArray *transcribableClips = [NSMutableArray array];
     for (NSDictionary *clipInfo in clips) {
@@ -81,64 +79,27 @@
     }
 
     if (transcribableClips.count == 0) {
-        [self setErrorState:@"Could not find source media files for any clips. Try providing a file path directly."];
+        [self failTranscriptionForJob:job error:@"Could not find source media files for any clips. Try providing a file path directly."];
         return;
     }
 
-    self.totalTranscriptions = transcribableClips.count;
-
-    dispatch_async(dispatch_get_main_queue(), ^{
+    [self enqueueTranscriptionUpdateForJob:job update:^{
+        self.totalTranscriptions = transcribableClips.count;
         [self updateStatusUI:[NSString stringWithFormat:@"Transcribing clip 1/%lu...",
             (unsigned long)self.totalTranscriptions]];
         self.progressBar.hidden = NO;
         self.progressBar.indeterminate = NO;
         self.progressBar.doubleValue = 0;
-    });
+    }];
 
-    [self transcribeClipsSequentially:transcribableClips index:0 completion:^{
-        dispatch_async(dispatch_get_main_queue(), ^{
-            @synchronized (self.mutableWords) {
-                [self.mutableWords sortUsingComparator:^NSComparisonResult(SpliceKitTranscriptWord *a, SpliceKitTranscriptWord *b) {
-                    if (a.startTime < b.startTime) return NSOrderedAscending;
-                    if (a.startTime > b.startTime) return NSOrderedDescending;
-                    return NSOrderedSame;
-                }];
-
-                for (NSUInteger i = 0; i < self.mutableWords.count; i++) {
-                    self.mutableWords[i].wordIndex = i;
-                }
-            }
-
-            // Detect silences and assign speakers
-            [self detectSilences];
-            [self assignSpeakers];
-
-            self.status = SpliceKitTranscriptStatusReady;
-            [self rebuildTextView];
-            [self startPlayheadTimer];
-
-            self.spinner.hidden = YES;
-            [self.spinner stopAnimation:nil];
-            self.progressBar.hidden = YES;
-            self.refreshButton.enabled = YES;
-            self.deleteSilencesButton.enabled = (self.mutableSilences.count > 0);
-
-            NSUInteger silenceCount = self.mutableSilences.count;
-            [self updateStatusUI:[NSString stringWithFormat:@"%lu words, %lu pauses",
-                (unsigned long)self.mutableWords.count, (unsigned long)silenceCount]];
-
-            SpliceKit_log(@"[Transcript] Complete: %lu words, %lu silences",
-                          (unsigned long)self.mutableWords.count, (unsigned long)silenceCount);
-            SpliceKitTranscriptDiag_logSummary(@"Apple Speech",
-                -[diagStartTime timeIntervalSinceNow],
-                self.mutableWords.count, silenceCount, transcribableClips.count,
-                self.errorMessage);
-            [[NSNotificationCenter defaultCenter] postNotificationName:@"SpliceKitTranscriptDidComplete" object:self];
-        });
+    [self transcribeClipsSequentially:transcribableClips index:0 speakers:speakers job:job completion:^{
+        [self finishTranscriptionForJob:job words:nil engineName:@"Apple Speech"
+                               startTime:diagStartTime clipCount:transcribableClips.count];
     }];
 }
 
-- (void)transcribeClipsSequentially:(NSArray *)clips index:(NSUInteger)idx completion:(void(^)(void))completion {
+- (void)transcribeClipsSequentially:(NSArray *)clips index:(NSUInteger)idx speakers:(BOOL)speakers
+                              job:(NSObject *)job completion:(dispatch_block_t)completion {
     if (idx >= clips.count) {
         completion();
         return;
@@ -160,6 +121,8 @@
                     trimStart:fileRelativeTrimStart
                  trimDuration:clipDuration
                    clipHandle:clipHandle
+                     speakers:speakers
+                          job:job
                    completion:^(NSArray<SpliceKitTranscriptWord *> *words, NSError *error) {
         if (error) {
             SpliceKit_log(@"[Transcript] Transcription error for %@: %@", mediaURL.lastPathComponent, error);
@@ -168,8 +131,8 @@
             NSString *errDesc = error.localizedDescription ?: @"";
             if ([errDesc containsString:@"permission"] || [errDesc containsString:@"denied"] ||
                 [errDesc containsString:@"not authorized"] || error.code == 4 /* kAFAssistantErrorDomain denied */) {
-                [self setErrorState:@"Apple Speech denied — FCP can't request speech permission. "
-                                    "Use Parakeet or FCP Native engine instead."];
+                [self failTranscriptionForJob:job error:@"Apple Speech denied — FCP can't request speech permission. "
+                                                        "Use Parakeet or FCP Native engine instead."];
                 return;
             }
         } else {
@@ -182,17 +145,18 @@
                     word.sourceMediaOffset = trimStart; // original FCP trimStart
                 }
             }
-            @synchronized (self.mutableWords) {
-                [self.mutableWords addObjectsFromArray:words];
-            }
             SpliceKit_log(@"[Transcript] Transcribed %lu words from %@",
                           (unsigned long)words.count, mediaURL.lastPathComponent);
         }
-        self.completedTranscriptions++;
 
-        dispatch_async(dispatch_get_main_queue(), ^{
-            double progress = (double)self.completedTranscriptions / MAX(self.totalTranscriptions, 1);
-            self.progressBar.doubleValue = progress;
+        [self enqueueTranscriptionUpdateForJob:job update:^{
+            if (words.count) {
+                @synchronized (self.mutableWords) {
+                    [self.mutableWords addObjectsFromArray:words];
+                }
+            }
+            self.completedTranscriptions = idx + 1;
+            self.progressBar.doubleValue = (double)self.completedTranscriptions / self.totalTranscriptions;
 
             if (self.completedTranscriptions < self.totalTranscriptions) {
                 [self updateStatusUI:[NSString stringWithFormat:@"Transcribing clip %lu/%lu (%lu words so far)...",
@@ -203,9 +167,12 @@
                 [self updateStatusUI:[NSString stringWithFormat:@"Processing %lu words...",
                     (unsigned long)self.mutableWords.count]];
             }
-        });
 
-        [self transcribeClipsSequentially:clips index:idx + 1 completion:completion];
+            // Only start another clip after checking that this job is still current.
+            [self runTranscriptionWorkForJob:job work:^{
+                [self transcribeClipsSequentially:clips index:idx + 1 speakers:speakers job:job completion:completion];
+            }];
+        }];
     }];
 }
 

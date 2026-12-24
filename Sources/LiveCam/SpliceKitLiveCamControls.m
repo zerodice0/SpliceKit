@@ -119,39 +119,24 @@
 
     self.backgroundStatusLabel.hidden = (mode == SpliceKitLiveCamBackgroundModeNone);
     self.openVideoEffectsButton.hidden = !showVideoEffectsButton;
-    self.openVideoEffectsButton.enabled = blurAvailable;
     // Toggle the whole Keying sub-section inside Advanced — it lives as
     // its own NSStackView group now, so one hidden toggle collapses all
     // 7 rows rather than leaving the "empty" keying container visible.
     self.advancedKeyingGroup.hidden = !greenScreen;
     self.backgroundColorRow.hidden = !greenScreen;
     self.backgroundEdgeRow.hidden = !greenScreen;
-    self.backgroundColorPopup.enabled = greenScreen;
-    self.backgroundEdgeSlider.enabled = greenScreen;
-    self.backgroundRefinementSlider.enabled = greenScreen;
-    self.backgroundChokeSlider.enabled = greenScreen;
-    self.backgroundSpillSlider.enabled = greenScreen;
-    // Light wrap is a no-op in transparent mode (no background color to bleed).
-    BOOL transparentKey = [[self selectedBackgroundColorKey] isEqualToString:@"transparent"];
-    self.backgroundWrapSlider.enabled = greenScreen && !transparentKey;
-    self.backgroundQualityPopup.enabled = greenScreen;
-
     if (blur) {
         self.backgroundStatusLabel.stringValue = self.systemBlurSupported
             ? @"System Portrait Effect available."
             : @"Background blur unavailable on this camera.";
     } else if (greenScreen) {
-        if (self.segmentationEngine.supported) {
-            NSString *colorName = [[self selectedBackgroundColorKey] isEqualToString:@"blue"] ? @"blue" : @"green";
-            self.backgroundStatusLabel.stringValue = [NSString stringWithFormat:@"LiveCam subject isolation. %@ field.", colorName];
-        } else {
-            self.backgroundStatusLabel.stringValue = self.segmentationEngine.lastError.length > 0
-                ? self.segmentationEngine.lastError
-                : @"Green Screen is unavailable on this system.";
-        }
+        NSString *colorName = [[self selectedBackgroundColorKey] isEqualToString:@"blue"] ? @"blue" : @"green";
+        self.backgroundStatusLabel.stringValue = [NSString stringWithFormat:@"LiveCam subject isolation. %@ field.", colorName];
     } else {
         self.backgroundStatusLabel.stringValue = @"";
     }
+    [self publishCaptureSettings];
+    [self updateControlsForState];
 }
 
 - (void)refreshAdvancedUI {
@@ -192,9 +177,10 @@
     self.backgroundRefinementSlider.enabled = bgEnabled;
     self.backgroundChokeSlider.enabled = bgEnabled;
     self.backgroundSpillSlider.enabled = bgEnabled;
-    self.backgroundWrapSlider.enabled = bgEnabled;
+    self.backgroundWrapSlider.enabled = bgEnabled && ![[self selectedBackgroundColorKey] isEqualToString:@"transparent"];
     self.backgroundQualityPopup.enabled = bgEnabled;
-    self.openVideoEffectsButton.enabled = !locked && !self.openVideoEffectsButton.isHidden;
+    self.openVideoEffectsButton.enabled = !locked && !self.openVideoEffectsButton.isHidden &&
+        (self.systemBlurSupported || self.systemBlurActive);
     self.advancedToggleButton.enabled = !locked;
     self.cameraPopup.enabled = !locked;
     self.microphonePopup.enabled = !locked;
@@ -215,8 +201,8 @@
     self.temperatureSlider.enabled = !locked;
     self.sharpnessSlider.enabled = !locked;
     self.glowSlider.enabled = !locked;
-    self.recordButton.enabled = !locked && self.cameraAuthorized && self.session.isRunning;
-    self.stopButton.enabled = self.recordingActive || self.finalizingRecording;
+    self.recordButton.enabled = !locked && self.cameraAuthorized && self.previewReady && self.session.isRunning;
+    self.stopButton.enabled = self.recordingActive;
 }
 
 - (void)adjustmentSliderChanged:(id)sender {
@@ -227,6 +213,7 @@
     self.adjustments.temperature = self.temperatureSlider.doubleValue;
     self.adjustments.sharpness = self.sharpnessSlider.doubleValue;
     self.adjustments.glow = self.glowSlider.doubleValue;
+    [self publishCaptureSettings];
     [self persistDefaults];
 }
 
@@ -246,6 +233,7 @@
     [self buildPresetButtons];
     [self refreshPresetButtons];
     [self updateStatus:[NSString stringWithFormat:@"Previewing %@.", [self selectedPreset].name ?: @"Clean"]];
+    [self publishCaptureSettings];
     [self persistDefaults];
 }
 
@@ -254,25 +242,16 @@
     [self storeSelectedPresetIdentifier:identifier];
     [self refreshPresetButtons];
     [self updateStatus:[NSString stringWithFormat:@"Previewing %@.", [self selectedPreset].name ?: @"Clean"]];
+    [self publishCaptureSettings];
     [self persistDefaults];
 }
 
 - (void)backgroundQualityChanged:(id)sender {
-    NSString *key = SpliceKitLiveCamString(self.backgroundQualityPopup.selectedItem.representedObject);
-    SpliceKitLiveCamSegmentationQuality q = SpliceKitLiveCamSegmentationQualityBalanced;
-    if ([key isEqualToString:@"fast"]) q = SpliceKitLiveCamSegmentationQualityFast;
-    else if ([key isEqualToString:@"accurate"]) q = SpliceKitLiveCamSegmentationQualityAccurate;
-    self.segmentationEngine.quality = q;
-    [self.segmentationEngine reset];
-    [self.renderer resetMaskHistory];
+    [self publishCaptureSettings];
     [self persistDefaults];
 }
 
 - (void)backgroundModeChanged:(id)sender {
-    if ([self selectedBackgroundMode] != SpliceKitLiveCamBackgroundModeGreenScreen) {
-        [self.segmentationEngine reset];
-        [self.renderer resetMaskHistory];
-    }
     [self refreshBackgroundUI];
 
     switch ([self selectedBackgroundMode]) {
@@ -308,6 +287,7 @@
 }
 
 - (void)timestampOverlayChanged:(id)sender {
+    [self publishCaptureSettings];
     [self persistDefaults];
 }
 
@@ -323,6 +303,7 @@
     SpliceKitLiveCamPreset *preset = self.presets[(NSUInteger)index];
     [self storeSelectedPresetIdentifier:preset.identifier];
     [self refreshPresetButtons];
+    [self publishCaptureSettings];
     [self persistDefaults];
 }
 

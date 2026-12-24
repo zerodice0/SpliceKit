@@ -31,7 +31,6 @@ NSDictionary *SpliceKit_handleMixerGetState(NSDictionary *params) {
                 playhead = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(timeline, @selector(playheadTime));
             }
             double playheadSec = (playhead.timescale > 0) ? (double)playhead.value / playhead.timescale : 0;
-            BOOL transportPlaying = NO;
             double transportRate = 0.0;
             double frameRate = 0.0;
 
@@ -49,11 +48,7 @@ NSDictionary *SpliceKit_handleMixerGetState(NSDictionary *params) {
             }
             sMixerContainer = primaryObj; // For clip-local time conversion in readVolume
 
-            SEL isPlayingSel = NSSelectorFromString(@"isPlaying");
-            if ([timeline respondsToSelector:isPlayingSel]) {
-                transportPlaying = ((BOOL (*)(id, SEL))objc_msgSend)(timeline, isPlayingSel);
-            }
-
+            BOOL transportPlaying = SpliceKit_mixerTransportIsPlaying(timeline);
             SEL frameDurationSel = NSSelectorFromString(@"frameDuration");
             if ([sequence respondsToSelector:frameDurationSel]) {
                 SpliceKit_CMTime frameDuration = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(sequence, frameDurationSel);
@@ -163,9 +158,6 @@ NSDictionary *SpliceKit_handleMixerGetState(NSDictionary *params) {
             NSMutableArray *indexed = [NSMutableArray array];
             NSInteger faderIdx = 0;
             NSString *scopeKey = SpliceKit_mixerManagedBusScopeKey(sequence, primaryObj);
-            if (SpliceKit_mixerManagedBusNeedsReconcile(allClips, scopeKey)) {
-                SpliceKit_mixerReconcileManagedBusEffects(allClips, scopeKey);
-            }
             SpliceKit_mixerAddManagedBusRolesToRoleOrder(roleOrder, scopeKey);
 
             for (NSString *role in roleOrder) {

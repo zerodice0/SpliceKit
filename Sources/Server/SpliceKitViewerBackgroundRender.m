@@ -102,23 +102,6 @@ static NSDictionary *SpliceKit_collectBackgroundRenderStatusOnMainThread(void) {
             queueStatus[@"generalQueue"] = SpliceKit_backgroundRenderDescribeQueue(generalQueue, generalQueue.name);
         }
 
-        NSDictionary *runGroups = SpliceKit_backgroundRenderValueForKey(bgQueue, @"_runGroups");
-        if ([runGroups isKindOfClass:[NSDictionary class]]) {
-            NSMutableArray *runGroupStates = [NSMutableArray array];
-            NSArray *sortedKeys = [[runGroups allKeys] sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
-            for (id key in sortedKeys) {
-                id queueObj = runGroups[key];
-                if ([queueObj isKindOfClass:[NSOperationQueue class]]) {
-                    NSDictionary *queueDesc = SpliceKit_backgroundRenderDescribeQueue((NSOperationQueue *)queueObj, [key description]);
-                    [runGroupStates addObject:queueDesc];
-                    if ([[key description] isEqualToString:@"Background Render"]) {
-                        queueStatus[@"backgroundRenderQueue"] = queueDesc;
-                    }
-                }
-            }
-            queueStatus[@"runGroups"] = runGroupStates;
-        }
-
         result[@"taskQueue"] = queueStatus;
     }
 

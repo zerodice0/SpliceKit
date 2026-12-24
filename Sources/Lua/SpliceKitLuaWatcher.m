@@ -7,8 +7,8 @@
 
 // File watcher
 static FSEventStreamRef sEventStream = NULL;
-NSMutableSet<NSString *> *sWatchedPaths = nil;
-NSMutableDictionary<NSString *, NSTimer *> *sDebounceTimers = nil;
+static NSMutableSet<NSString *> *sWatchedPaths;
+static NSMutableDictionary<NSString *, NSTimer *> *sDebounceTimers;
 
 static void SpliceKitLua_stopFileWatcher(void);
 
@@ -33,7 +33,7 @@ static void SpliceKitLua_fsEventCallback(
         // Only auto-execute files in auto/ directories
         BOOL isAuto = NO;
         for (NSString *watchPath in sWatchedPaths) {
-            NSString *autoDir = [watchPath stringByAppendingPathComponent:@"auto"];
+            NSString *autoDir = [[watchPath stringByAppendingPathComponent:@"auto"] stringByAppendingString:@"/"];
             if ([path hasPrefix:autoDir]) {
                 isAuto = YES;
                 break;
@@ -75,17 +75,16 @@ static void SpliceKitLua_fsEventCallback(
     }
 }
 
-void SpliceKitLua_startFileWatcher(void) {
-    [sWatchedPaths addObject:sScriptsDir];
-
-    CFArrayRef pathsToWatch = (__bridge CFArrayRef)@[sScriptsDir];
+static void SpliceKitLua_startFileWatcher(void) {
+    if (!sWatchedPaths.count) return;
+    NSArray<NSString *> *pathsToWatch = [sWatchedPaths allObjects];
     FSEventStreamContext ctx = {0, NULL, NULL, NULL, NULL};
 
     sEventStream = FSEventStreamCreate(
         kCFAllocatorDefault,
         &SpliceKitLua_fsEventCallback,
         &ctx,
-        pathsToWatch,
+        (__bridge CFArrayRef)pathsToWatch,
         kFSEventStreamEventIdSinceNow,
         0.2,  // latency in seconds
         kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagUseCFTypes
@@ -93,8 +92,21 @@ void SpliceKitLua_startFileWatcher(void) {
 
     if (sEventStream) {
         FSEventStreamSetDispatchQueue(sEventStream, dispatch_get_main_queue());
-        FSEventStreamStart(sEventStream);
-        SpliceKit_log(@"[Lua] File watcher started on %@", sScriptsDir);
+        if (FSEventStreamStart(sEventStream)) {
+            SpliceKit_log(@"[Lua] File watcher started on %@", pathsToWatch);
+        } else {
+            FSEventStreamInvalidate(sEventStream);
+            FSEventStreamRelease(sEventStream);
+            sEventStream = NULL;
+        }
+    }
+}
+
+void SpliceKitLua_initializeWatcher(void) {
+    if (!sWatchedPaths && sScriptsDir) {
+        sWatchedPaths = [NSMutableSet setWithObject:sScriptsDir];
+        sDebounceTimers = [NSMutableDictionary dictionary];
+        SpliceKitLua_startFileWatcher();
     }
 }
 
@@ -107,21 +119,15 @@ static void SpliceKitLua_stopFileWatcher(void) {
     }
 }
 
-NSDictionary *SpliceKitLua_watchAction(NSString *action, NSString *path) {
+static NSDictionary *SpliceKitLua_watchOnMain(NSString *action, NSString *path) {
+    if (!sWatchedPaths) return @{@"error": @"Lua file watcher is not initialized"};
     if ([action isEqualToString:@"add"] && path.length > 0) {
-        // Expand tilde
-        path = [path stringByExpandingTildeInPath];
-        BOOL isDir = NO;
-        if (![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] || !isDir) {
-            return @{@"error": [NSString stringWithFormat:@"directory not found: %@", path]};
-        }
         [sWatchedPaths addObject:path];
         // Restart watcher with new paths
         SpliceKitLua_stopFileWatcher();
         SpliceKitLua_startFileWatcher();
         return @{@"status": @"added", @"watched_paths": [sWatchedPaths allObjects]};
     } else if ([action isEqualToString:@"remove"] && path.length > 0) {
-        path = [path stringByExpandingTildeInPath];
         [sWatchedPaths removeObject:path];
         SpliceKitLua_stopFileWatcher();
         if (sWatchedPaths.count > 0) SpliceKitLua_startFileWatcher();
@@ -132,25 +138,36 @@ NSDictionary *SpliceKitLua_watchAction(NSString *action, NSString *path) {
     return @{@"error": @"invalid action (use: add, remove, list)"};
 }
 
+NSDictionary *SpliceKitLua_watchAction(NSString *action, NSString *path) {
+    if (!SpliceKit_jsonString(action) || !SpliceKit_jsonString(path)) {
+        return @{@"error": @"'action' and 'path' must be strings"};
+    }
+    NSString *watchPath = [path stringByExpandingTildeInPath];
+    if ([action isEqualToString:@"add"] && watchPath.length) {
+        BOOL isDir = NO;
+        if (![[NSFileManager defaultManager] fileExistsAtPath:watchPath isDirectory:&isDir] || !isDir) {
+            return @{@"error": [NSString stringWithFormat:@"directory not found: %@", watchPath]};
+        }
+    }
+    __block NSDictionary *result;
+    SpliceKit_executeOnMainThread(^{ result = SpliceKitLua_watchOnMain(action, watchPath); });
+    return result ?: @{@"error": @"Lua file watcher did not respond"};
+}
+
 // ============================================================================
 #pragma mark - JSON-RPC Handlers
 // ============================================================================
 NSDictionary *SpliceKit_handleLuaExecute(NSDictionary *params) {
-    NSString *code = params[@"code"];
-    if (!code) return @{@"error": @"missing 'code' parameter"};
-    return SpliceKitLua_execute(code);
+    return SpliceKitLua_execute(params[@"code"]);
 }
 
 NSDictionary *SpliceKit_handleLuaExecuteFile(NSDictionary *params) {
-    NSString *path = params[@"path"];
-    if (!path) return @{@"error": @"missing 'path' parameter"};
-    return SpliceKitLua_executeFile(path);
+    return SpliceKitLua_executeFile(params[@"path"]);
 }
 
 NSDictionary *SpliceKit_handleLuaReset(NSDictionary *params) {
     (void)params;
-    SpliceKitLua_reset();
-    return @{@"status": @"ok"};
+    return SpliceKitLua_resetResult();
 }
 
 NSDictionary *SpliceKit_handleLuaGetState(NSDictionary *params) {

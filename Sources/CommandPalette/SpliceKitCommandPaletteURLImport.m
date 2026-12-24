@@ -11,13 +11,9 @@
 #pragma mark - Processing HUD
 - (NSPanel *)showProcessingHUD:(NSString *)message {
     __block NSPanel *hud = nil;
-    if ([NSThread isMainThread]) {
+    SpliceKit_executeOnMainThread(^{
         hud = [self _createProcessingHUD:message];
-    } else {
-        dispatch_sync(dispatch_get_main_queue(), ^{
-            hud = [self _createProcessingHUD:message];
-        });
-    }
+    });
     return hud;
 }
 
@@ -65,7 +61,7 @@
 
 - (void)updateProcessingHUD:(NSPanel *)hud message:(NSString *)message {
     if (!hud) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    SpliceKit_executeOnMainThreadAsync(^{
         NSTextField *label = objc_getAssociatedObject(hud, "processingLabel");
         if (label) {
             label.stringValue = message ?: @"Working...";
@@ -82,7 +78,7 @@
 
 - (void)attachURLImportCancelButtonToHUD:(NSPanel *)hud jobID:(NSString *)jobID {
     if (!hud || jobID.length == 0) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    SpliceKit_executeOnMainThreadAsync(^{
         if (objc_getAssociatedObject(hud, "urlImportCancelButton")) return;
 
         NSVisualEffectView *bg = hud.contentView.subviews.firstObject;
@@ -115,13 +111,13 @@
 
 - (void)dismissProcessingHUD:(NSPanel *)hud {
     if (!hud) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    SpliceKit_executeOnMainThreadAsync(^{
         [hud close];
     });
 }
 
 - (void)showSimpleAlertWithTitle:(NSString *)title message:(NSString *)message {
-    dispatch_async(dispatch_get_main_queue(), ^{
+    SpliceKit_executeOnMainThreadAsync(^{
         NSAlert *alert = [[NSAlert alloc] init];
         alert.messageText = title ?: @"SpliceKit";
         alert.informativeText = message ?: @"";
@@ -156,7 +152,7 @@
 }
 
 - (void)showURLImportPromptWithDefaultMode:(NSString *)defaultMode {
-    dispatch_async(dispatch_get_main_queue(), ^{
+    SpliceKit_executeOnMainThreadAsync(^{
         BOOL defaultsToTimeline = ![defaultMode isEqualToString:@"import_only"];
         NSString *promptTitle = defaultsToTimeline
             ? @"Import URL to Timeline"

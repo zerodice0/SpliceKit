@@ -11,11 +11,7 @@
 // frame/processedImage FIRST, then release job. Releasing the job before
 // reading the processedImage can tear it down under our feet.
 void SpliceKitBRAWHostDecodeCallback::ReadComplete(IBlackmagicRawJob *job, HRESULT result, IBlackmagicRawFrame *frame) {
-    SpliceKitBRAWHostDecodeContext *ctx = Snapshot();
-    if (ctx) {
-        std::lock_guard<std::mutex> lock(ctx->mutex);
-        ctx->readResult = result;
-    }
+    auto ctx = Snapshot();
 
     if (result == S_OK && frame && ctx) {
         frame->SetResolutionScale(ctx->scale);
@@ -37,116 +33,85 @@ void SpliceKitBRAWHostDecodeCallback::ReadComplete(IBlackmagicRawJob *job, HRESU
             }
         } else {
             if (decodeJob) decodeJob->Release();
-            Fail(ctx, "CreateJobDecodeAndProcessFrame failed", hr);
+            Fail(ctx, "CreateJobDecodeAndProcessFrame failed", hr != S_OK ? hr : E_FAIL);
         }
-    } else if (ctx && result != S_OK) {
-        Fail(ctx, "ReadComplete failed", result);
+    } else if (ctx) {
+        Fail(ctx, "ReadComplete failed", result != S_OK ? result : E_FAIL);
     }
 
     if (job) job->Release();
 }
 
 void SpliceKitBRAWHostDecodeCallback::ProcessComplete(IBlackmagicRawJob *job, HRESULT result, IBlackmagicRawProcessedImage *processedImage) {
-    SpliceKitBRAWHostDecodeContext *ctx = Snapshot();
-    if (ctx) {
-        uint32_t w = 0, h = 0, sz = 0;
-        void *resource = nullptr;
-        BlackmagicRawResourceType resourceType = blackmagicRawResourceTypeBufferCPU;
-        if (result == S_OK && processedImage) {
-            processedImage->GetWidth(&w);
-            processedImage->GetHeight(&h);
-            processedImage->GetResourceSizeBytes(&sz);
-            processedImage->GetResourceType(&resourceType);
-            processedImage->GetResource(&resource);
-        }
+    auto ctx = Snapshot();
+    if (!ctx || result != S_OK || !processedImage) {
+        if (job) job->Release();
+        if (ctx) Fail(ctx, "ProcessComplete returned failure", result != S_OK ? result : E_FAIL);
+        return;
+    }
+    processedImage->AddRef();
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    ctx->image = processedImage;
+    ctx->imageJob = job;
+    ctx->processResult = S_OK;
+    ctx->finished = true;
+    ctx->cv.notify_all();
+}
 
-        std::unique_lock<std::mutex> lock(ctx->mutex);
-        ctx->processResult = result;
-        ctx->width = w;
-        ctx->height = h;
-        ctx->resourceSizeBytes = sz;
+static bool SpliceKitBRAWConsumeDecodedImage(SpliceKitBRAWHostDecodeContext *ctx) {
+    uint32_t w = 0, h = 0;
+    ctx->image->GetWidth(&w);
+    ctx->image->GetHeight(&h);
+    ctx->width = w;
+    ctx->height = h;
+    if (ctx->dimensionsOnly) return w > 0 && h > 0;
 
-        if (result != S_OK) {
-            ctx->error = "ProcessComplete returned failure";
-        } else if (!resource || sz == 0 || sz > 2u * 1024u * 1024u * 1024u || w == 0 || h == 0) {
-            // Upper bound raised from 512 MB to 2 GB: URSA Cine Immersive
-            // decodes to 17520x8040 BGRA8 = 563 MB per frame, which was
-            // triggering a spurious "invalid resource" rejection. 2 GB
-            // still catches a genuinely corrupt size report without
-            // false-positing on high-res immersive formats.
-            ctx->error = "ProcessComplete returned invalid resource";
-        } else if (resourceType == blackmagicRawResourceTypeBufferCPU) {
-            const uint8_t *bytes = static_cast<const uint8_t *>(resource);
-            if (ctx->destPixelBuffer) {
-                lock.unlock();
-                std::string cpuError;
-                bool cpuOK = ctx->remapImmersiveFisheyeToEquirect
-                    ? SpliceKitBRAWRemapCPUFisheyeToEquirect(bytes,
-                                                             w,
-                                                             h,
-                                                             ctx->destPixelBuffer,
-                                                             ctx->fisheyeHalfFovRadians,
-                                                             ctx->fisheyeLensRadiusScale,
-                                                             cpuError)
-                    : SpliceKitBRAWCopyBGRABytesToPixelBuffer(bytes, w, h, ctx->destPixelBuffer, cpuError);
-                lock.lock();
-                if (!cpuOK) ctx->error = cpuError.empty() ? "CPU pixel buffer copy failed" : cpuError;
-            } else {
-                try {
-                    ctx->bytes.assign(bytes, bytes + sz);
-                } catch (...) {
-                    ctx->error = "failed to copy CPU bytes";
-                }
-            }
-        } else if (resourceType == blackmagicRawResourceTypeBufferMetal) {
-            // Drop the lock while encoding/waiting on the GPU blit — we don't
-            // need ctx->mutex for any of it, and holding it would block a
-            // parallel decode that's waiting on the condition variable.
-            lock.unlock();
+    uint32_t sz = 0;
+    void *resource = nullptr;
+    BlackmagicRawResourceType resourceType = blackmagicRawResourceTypeBufferCPU;
+    ctx->image->GetResourceSizeBytes(&sz);
+    ctx->image->GetResourceType(&resourceType);
+    ctx->image->GetResource(&resource);
 
-            id<MTLBuffer> srcBuffer = (__bridge id<MTLBuffer>)resource;
-            std::string blitError;
-            bool blitOK = false;
-
-            if (ctx->destPixelBuffer) {
-                blitOK = ctx->remapImmersiveFisheyeToEquirect
-                    ? EncodeMetalFisheyeToEquirect(srcBuffer,
-                                                   w,
-                                                   h,
-                                                   ctx->destPixelBuffer,
-                                                   ctx->fisheyeHalfFovRadians,
-                                                   ctx->fisheyeLensRadiusScale,
-                                                   blitError)
-                    : EncodeMetalBlit(srcBuffer, w, h, ctx->destPixelBuffer, blitError);
-            } else {
-                // Bytes API fallback — copy MTLBuffer.contents into the vector.
-                // Shared-storage MTLBuffers are CPU-visible immediately after
-                // GPU work completes; the callback fires after that.
-                const void *contents = srcBuffer ? [srcBuffer contents] : nullptr;
-                if (contents) {
-                    const uint8_t *bytes = static_cast<const uint8_t *>(contents);
-                    try {
-                        std::lock_guard<std::mutex> l2(ctx->mutex);
-                        ctx->bytes.assign(bytes, bytes + sz);
-                        blitOK = true;
-                    } catch (...) {
-                        blitError = "failed to copy Metal buffer bytes";
-                    }
-                } else {
-                    blitError = "MTLBuffer contents null";
-                }
-            }
-
-            lock.lock();
-            if (!blitOK) ctx->error = blitError.empty() ? "Metal blit failed" : blitError;
-        } else {
-            ctx->error = "ProcessComplete returned unsupported resource type";
-        }
-        ctx->finished = true;
-        ctx->cv.notify_all();
+    if (!resource || sz == 0 || sz > 2u * 1024u * 1024u * 1024u || w == 0 || h == 0) {
+        ctx->error = "ProcessComplete returned invalid resource";
+        return false;
     }
 
-    if (job) job->Release();
+    if (resourceType == blackmagicRawResourceTypeBufferCPU) {
+        const auto *bytes = static_cast<const uint8_t *>(resource);
+        if (ctx->destPixelBuffer) {
+            return ctx->remapImmersiveFisheyeToEquirect
+                ? SpliceKitBRAWRemapCPUFisheyeToEquirect(bytes, w, h, ctx->destPixelBuffer,
+                    ctx->fisheyeHalfFovRadians, ctx->fisheyeLensRadiusScale, ctx->error)
+                : SpliceKitBRAWCopyBGRABytesToPixelBuffer(bytes, w, h, ctx->destPixelBuffer, ctx->error);
+        }
+    } else if (resourceType == blackmagicRawResourceTypeBufferMetal) {
+        id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)resource;
+        if (ctx->destPixelBuffer) {
+            return ctx->remapImmersiveFisheyeToEquirect
+                ? SpliceKitBRAWHostDecodeCallback::EncodeMetalFisheyeToEquirect(buffer, w, h,
+                    ctx->destPixelBuffer, ctx->fisheyeHalfFovRadians, ctx->fisheyeLensRadiusScale, ctx->error)
+                : SpliceKitBRAWHostDecodeCallback::EncodeMetalBlit(buffer, w, h, ctx->destPixelBuffer, ctx->error);
+        }
+        resource = buffer.contents;
+        if (!resource) {
+            ctx->error = "MTLBuffer contents null";
+            return false;
+        }
+    } else {
+        ctx->error = "ProcessComplete returned unsupported resource type";
+        return false;
+    }
+
+    const auto *bytes = static_cast<const uint8_t *>(resource);
+    try {
+        ctx->bytes.assign(bytes, bytes + sz);
+        return true;
+    } catch (...) {
+        ctx->error = "failed to copy decoded bytes";
+        return false;
+    }
 }
 
 bool SpliceKitBRAWHostDecodeCallback::EncodeMetalBlit(id<MTLBuffer> srcBuffer,
@@ -290,23 +255,15 @@ bool SpliceKitBRAWHostDecodeCallback::EncodeMetalFisheyeToEquirect(id<MTLBuffer>
 }
 
 bool SpliceKitBRAWRunDecodeJob(SpliceKitBRAWHostClipEntry *entry,
-                                      SpliceKitBRAWHostDecodeContext &ctx,
-                                      uint32_t frameIndex,
-                                      int eyeIndex /* -1 = monoscopic */) {
-    ctx.clipProcessingAttributes = SpliceKitBRAWCreateClipProcessingOverride(entry->codec,
-                                                                             entry->clip,
-                                                                             ctx.rawSettings,
-                                                                             entry->path);
-    auto releaseClipProcessingOverride = [&ctx]() {
-        if (ctx.clipProcessingAttributes) {
-            ctx.clipProcessingAttributes->Release();
-            ctx.clipProcessingAttributes = nullptr;
-        }
-    };
-    entry->callback->Bind(&ctx);
+                              const std::shared_ptr<SpliceKitBRAWHostDecodeContext> &context,
+                              uint32_t frameIndex,
+                              int eyeIndex /* -1 = monoscopic */) {
+    auto &ctx = *context;
+    ctx.clipProcessingAttributes = SpliceKitBRAWCreateClipProcessingOverride(
+        entry->codec, entry->clip, ctx.rawSettings, entry->path);
 
     IBlackmagicRawJob *readJob = nullptr;
-    HRESULT hr = S_OK;
+    HRESULT hr;
     // Stereo/immersive path: use CreateJobImmersiveReadFrame with the eye
     // enum when the clip exposes IBlackmagicRawClipImmersiveVideo AND the
     // caller provided an eye index. Everything else (including monoscopic
@@ -317,40 +274,37 @@ bool SpliceKitBRAWRunDecodeJob(SpliceKitBRAWHostClipEntry *entry,
             ? blackmagicRawImmersiveVideoTrackLeft
             : blackmagicRawImmersiveVideoTrackRight;
         hr = entry->immersiveClip->CreateJobImmersiveReadFrame(track, (uint64_t)frameIndex, &readJob);
-        if (hr != S_OK || !readJob) {
-            entry->callback->Unbind();
-            releaseClipProcessingOverride();
-            SpliceKitBRAWTrace([NSString stringWithFormat:
-                @"[host-decode] CreateJobImmersiveReadFrame failed frame=%u eye=%d hr=0x%08X",
-                frameIndex, eyeIndex, (uint32_t)hr]);
-            return false;
-        }
     } else {
         hr = entry->clip->CreateJobReadFrame(frameIndex, &readJob);
-        if (hr != S_OK || !readJob) {
-            entry->callback->Unbind();
-            releaseClipProcessingOverride();
-            SpliceKitBRAWTrace([NSString stringWithFormat:@"[host-decode] CreateJobReadFrame failed frame=%u hr=0x%08X", frameIndex, (uint32_t)hr]);
-            return false;
-        }
     }
+    if (hr != S_OK || !readJob) {
+        if (readJob) readJob->Release();
+        SpliceKitBRAWTrace([NSString stringWithFormat:@"[host-decode] read job creation failed frame=%u eye=%d hr=0x%08X",
+                            frameIndex, eyeIndex, (uint32_t)hr]);
+        return false;
+    }
+    entry->callback->Bind(context);
     hr = readJob->Submit();
     if (hr != S_OK) {
         readJob->Release();
         entry->callback->Unbind();
-        releaseClipProcessingOverride();
         return false;
     }
 
-    entry->codec->FlushJobs();
+    bool finished;
     {
         std::unique_lock<std::mutex> lock(ctx.mutex);
-        ctx.cv.wait_for(lock, std::chrono::seconds(10), [&] { return ctx.finished; });
+        finished = ctx.cv.wait_for(lock, std::chrono::seconds(10), [&] { return ctx.finished; });
     }
     entry->callback->Unbind();
-    releaseClipProcessingOverride();
+    if (!finished) {
+        SpliceKitBRAWTrace([NSString stringWithFormat:@"[host-decode] timed out frame=%u path=%@", frameIndex, entry->path]);
+        SpliceKitBRAWHostRetireEntry(entry);
+        return false;
+    }
 
-    if (ctx.processResult != S_OK) {
+    // The callback never writes into a buffer the caller could reuse after a timeout.
+    if (ctx.processResult != S_OK || !SpliceKitBRAWConsumeDecodedImage(&ctx)) {
         SpliceKitBRAWTrace([NSString stringWithFormat:@"[host-decode] decode failed frame=%u error=%s",
                             frameIndex, ctx.error.c_str()]);
         return false;

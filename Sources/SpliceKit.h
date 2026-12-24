@@ -18,6 +18,10 @@
 #define SPLICEKIT_VERSION "3.1.148"
 #endif
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 // We keep strong refs to ObjC objects the caller might need later.
 // Cap it so a forgetful client can't balloon our memory.
 #define SPLICEKIT_MAX_HANDLES 2000
@@ -46,9 +50,6 @@ id SpliceKit_sendMsg2(id target, SEL selector, id arg1, id arg2);
 BOOL SpliceKit_sendMsgBool(id target, SEL selector);
 
 // Returns the active libraries, or nil if the FCP API is unavailable.
-#ifdef __cplusplus
-extern "C"
-#endif
 NSArray *SpliceKit_activeLibraries(void);
 
 // Enumerate classes loaded from a specific Mach-O image, or grab everything in the process.
@@ -61,6 +62,7 @@ NSArray *SpliceKit_allLoadedClasses(void);
 // Uses CFRunLoopPerformBlock so it works even during modal dialogs
 // (dispatch_sync deadlocks in that situation because the main queue stalls).
 void SpliceKit_executeOnMainThread(dispatch_block_t block);
+// Queues the block and returns at once. Exceptions are logged.
 void SpliceKit_executeOnMainThreadAsync(dispatch_block_t block);
 BOOL SpliceKit_isMainThreadInRPCDispatch(void);
 
@@ -78,6 +80,13 @@ SpliceKitRPCWaitStatus SpliceKit_swapRPCWaitStatus(SpliceKitRPCWaitStatus status
 BOOL *SpliceKit_getRPCDialogCheck(void);
 BOOL *SpliceKit_swapRPCDialogCheck(BOOL *checked);
 void SpliceKit_prepareRPCUI(void);
+
+#pragma mark - JSON Values
+
+// `value` when it has the expected JSON type, otherwise nil. Values from a request or a saved
+// file can be anything; keep unchecked ones out of AppKit and Final Cut Pro objects.
+NSString *SpliceKit_jsonString(id value);
+NSNumber *SpliceKit_jsonNumber(id value); // Finite numbers only.
 
 #pragma mark - Sequence State Persistence
 
@@ -98,7 +107,7 @@ BOOL SpliceKit_safeInstall(const char *featureName, void (^block)(void));
 #pragma mark - Swizzling
 
 // Swap a method implementation and stash the original so we can put it back later.
-// Returns the original IMP, or NULL if the method wasn't found.
+// Returns the original IMP, or NULL if the method wasn't found or already has this hook.
 IMP SpliceKit_swizzleMethod(Class cls, SEL selector, IMP newImpl);
 BOOL SpliceKit_unswizzleMethod(Class cls, SEL selector);
 
@@ -392,5 +401,9 @@ NSDictionary *SpliceKit_handleStructureGenerateBlocks(NSDictionary *params);
 NSDictionary *SpliceKit_handleStructureGenerateCaptions(NSDictionary *params);
 NSDictionary *SpliceKit_handleStructureRemove(NSDictionary *params);
 NSDictionary *SpliceKit_handleStructureToggle(NSDictionary *params);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* SpliceKit_h */

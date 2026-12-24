@@ -5,15 +5,22 @@
 
 #import "SpliceKitServerInternal.h"
 
+static NSDictionary *SpliceKit_onCaptionMain(NSDictionary *(^work)(SpliceKitCaptionPanel *panel)) {
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{ result = work([SpliceKitCaptionPanel sharedPanel]); });
+    return result ?: @{@"error": @"Final Cut Pro did not run the caption request"};
+}
+
+static BOOL SpliceKit_captionBusy(SpliceKitCaptionPanel *panel) {
+    return panel.status == SpliceKitCaptionStatusGenerating || panel.status == SpliceKitCaptionStatusTranscribing;
+}
+
 #pragma mark - Social Media Captions
-//
-// Handlers for the social captions panel — word-by-word highlighted titles
-// generated as FCPXML and imported into the timeline. The caption panel does
-// the heavy lifting; these handlers just proxy parameters through.
-//
 NSDictionary *SpliceKit_handleCaptionsOpen(NSDictionary *params) {
-    NSString *fileURL = params[@"fileURL"];
-    NSString *presetID = params[@"style"];
+    NSString *fileURL = SpliceKit_jsonString(params[@"fileURL"]);
+    NSString *presetID = SpliceKit_jsonString(params[@"style"]);
+    if (params[@"fileURL"] && !fileURL) return @{@"error": @"fileURL must be a string"};
+    if (params[@"style"] && !presetID) return @{@"error": @"style must be a preset name"};
     __block BOOL startedTranscription = NO;
     __block BOOL restoredCaptions = NO;
     __block BOOL alreadyTranscribing = NO;
@@ -25,13 +32,13 @@ NSDictionary *SpliceKit_handleCaptionsOpen(NSDictionary *params) {
             if (style) [panel setStyle:style];
         }
         [panel showPanel];
-        if (fileURL) {
+        if (SpliceKit_captionBusy(panel)) {
+            alreadyTranscribing = YES;
+        } else if (fileURL) {
             [panel transcribeTimeline];
             startedTranscription = YES;
         } else if (panel.status == SpliceKitCaptionStatusReady && panel.words.count > 0) {
             restoredCaptions = YES;
-        } else if (panel.status == SpliceKitCaptionStatusTranscribing) {
-            alreadyTranscribing = YES;
         } else if (panel.words.count == 0) {
             [panel transcribeTimeline];
             startedTranscription = YES;
@@ -60,14 +67,12 @@ NSDictionary *SpliceKit_handleCaptionsOpen(NSDictionary *params) {
 }
 
 NSDictionary *SpliceKit_handleCaptionsClose(NSDictionary *params) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [[SpliceKitCaptionPanel sharedPanel] hidePanel];
-    });
+    SpliceKit_executeOnMainThreadAsync(^{ [[SpliceKitCaptionPanel sharedPanel] hidePanel]; });
     return @{@"status": @"ok"};
 }
 
 NSDictionary *SpliceKit_handleCaptionsGetState(NSDictionary *params) {
-    return [[SpliceKitCaptionPanel sharedPanel] getState] ?: @{@"status": @"idle"};
+    return SpliceKit_onCaptionMain(^NSDictionary *(SpliceKitCaptionPanel *panel) { return [panel getState]; });
 }
 
 NSDictionary *SpliceKit_handleCaptionsGetStyles(NSDictionary *params) {
@@ -80,111 +85,125 @@ NSDictionary *SpliceKit_handleCaptionsGetStyles(NSDictionary *params) {
 }
 
 NSDictionary *SpliceKit_handleCaptionsSetStyle(NSDictionary *params) {
-    NSString *presetID = params[@"presetID"];
-    SpliceKitCaptionStyle *style = nil;
-
-    if (presetID) {
-        style = [SpliceKitCaptionStyle presetWithID:presetID];
-        if (!style) return @{@"error": [NSString stringWithFormat:@"Unknown preset: %@", presetID]};
-        // Merge all params as overrides on top of the preset
-        NSMutableDictionary *merged = [[style toDictionary] mutableCopy];
-        for (NSString *key in params) {
-            if (![key isEqualToString:@"presetID"]) merged[key] = params[key];
-        }
-        style = [SpliceKitCaptionStyle fromDictionary:merged];
-    } else {
-        style = [SpliceKitCaptionStyle fromDictionary:params];
+    NSDictionary *styleValues = params;
+    if (params[@"presetID"]) {
+        NSString *presetID = SpliceKit_jsonString(params[@"presetID"]);
+        if (!presetID) return @{@"error": @"presetID must be a string"};
+        SpliceKitCaptionStyle *preset = [SpliceKitCaptionStyle presetWithID:presetID];
+        if (!preset) return @{@"error": [NSString stringWithFormat:@"Unknown preset: %@", presetID]};
+        NSMutableDictionary *values = [[preset toDictionary] mutableCopy];
+        [values addEntriesFromDictionary:params];
+        styleValues = values;
     }
+    NSString *error = nil;
+    SpliceKitCaptionStyle *style = [SpliceKitCaptionStyle fromDictionary:styleValues error:&error];
+    if (!style) return @{@"error": error};
+    return SpliceKit_onCaptionMain(^NSDictionary *(SpliceKitCaptionPanel *panel) {
+        [panel setStyle:style];
+        return @{@"status": @"ok", @"style": [style toDictionary]};
+    });
+}
 
-    [[SpliceKitCaptionPanel sharedPanel] setStyle:style];
-    return @{@"status": @"ok", @"style": [style toDictionary]};
+static NSNumber *SpliceKit_captionCount(id value) {
+    NSNumber *n = SpliceKit_jsonNumber(value);
+    double count = n.doubleValue;
+    return count > 0 && count < (double)NSUIntegerMax && trunc(count) == count ? n : nil;
 }
 
 NSDictionary *SpliceKit_handleCaptionsSetGrouping(NSDictionary *params) {
-    SpliceKitCaptionPanel *panel = [SpliceKitCaptionPanel sharedPanel];
-    NSString *mode = params[@"mode"];
-    if ([mode isEqualToString:@"words"]) panel.groupingMode = SpliceKitCaptionGroupingByWordCount;
-    else if ([mode isEqualToString:@"sentence"]) panel.groupingMode = SpliceKitCaptionGroupingBySentence;
-    else if ([mode isEqualToString:@"time"]) panel.groupingMode = SpliceKitCaptionGroupingByTime;
-    else if ([mode isEqualToString:@"chars"]) panel.groupingMode = SpliceKitCaptionGroupingByCharCount;
-    else if ([mode isEqualToString:@"social"]) panel.groupingMode = SpliceKitCaptionGroupingSocial;
-
-    if (params[@"maxWords"]) panel.maxWordsPerSegment = [params[@"maxWords"] unsignedIntegerValue];
-    if (params[@"maxChars"]) panel.maxCharsPerSegment = [params[@"maxChars"] unsignedIntegerValue];
-    if (params[@"maxSeconds"]) panel.maxSecondsPerSegment = [params[@"maxSeconds"] doubleValue];
-
-    [panel regroupSegments];
-    return @{@"status": @"ok", @"segmentCount": @(panel.segments.count)};
+    NSArray *modes = @[@"words", @"sentence", @"time", @"chars", @"social"];
+    NSString *mode = SpliceKit_jsonString(params[@"mode"]);
+    NSUInteger index = mode ? [modes indexOfObject:mode] : NSNotFound;
+    if (params[@"mode"] && index == NSNotFound) return @{@"error": @"Unknown caption grouping mode"};
+    NSNumber *words = SpliceKit_captionCount(params[@"maxWords"]);
+    NSNumber *chars = SpliceKit_captionCount(params[@"maxChars"]);
+    NSNumber *seconds = SpliceKit_jsonNumber(params[@"maxSeconds"]);
+    if ((params[@"maxWords"] && !words) || (params[@"maxChars"] && !chars) ||
+        (params[@"maxSeconds"] && seconds.doubleValue <= 0)) {
+        return @{@"error": @"Grouping limits must be positive, finite numbers; word and character limits must be integers"};
+    }
+    return SpliceKit_onCaptionMain(^NSDictionary *(SpliceKitCaptionPanel *panel) {
+        if (index != NSNotFound) panel.groupingMode = (SpliceKitCaptionGrouping)index;
+        if (words) panel.maxWordsPerSegment = words.unsignedIntegerValue;
+        if (chars) panel.maxCharsPerSegment = chars.unsignedIntegerValue;
+        if (seconds) panel.maxSecondsPerSegment = seconds.doubleValue;
+        [panel regroupSegments];
+        return @{@"status": @"ok", @"segmentCount": @(panel.segments.count)};
+    });
 }
 
 NSDictionary *SpliceKit_handleCaptionsGenerate(NSDictionary *params) {
-    SpliceKitCaptionPanel *panel = [SpliceKitCaptionPanel sharedPanel];
+    id presetValue = params[@"style"] ?: params[@"presetID"];
+    NSString *presetID = SpliceKit_jsonString(presetValue);
+    if (presetValue && !presetID) return @{@"error": @"style must be a preset name"};
+    SpliceKitCaptionStyle *preset = presetID ? [SpliceKitCaptionStyle presetWithID:presetID] : nil;
+    if (presetID && !preset) return @{@"error": [NSString stringWithFormat:@"Unknown preset: %@", presetID]};
+    NSNumber *words = SpliceKit_captionCount(params[@"maxWords"]);
+    if (params[@"maxWords"] && !words) return @{@"error": @"maxWords must be a positive integer"};
 
-    // Support one-shot: set style + grouping + generate in one call
-    if (params[@"style"] || params[@"presetID"]) {
-        NSString *pid = params[@"style"] ?: params[@"presetID"];
-        SpliceKitCaptionStyle *style = [SpliceKitCaptionStyle presetWithID:pid];
-        if (style) {
-            // Apply overrides via serialization round-trip.
-            // Map MCP param names to style dict keys.
-            NSDictionary *keyMap = @{
+    return SpliceKit_onCaptionMain(^NSDictionary *(SpliceKitCaptionPanel *panel) {
+        if (SpliceKit_captionBusy(panel)) return @{@"error": @"Caption work is already in progress"};
+        [panel ensurePersistedStateLoaded];
+
+        if (preset || params.count > (words ? 1 : 0)) {
+            NSDictionary *aliases = @{
                 @"word_highlight": @"wordByWordHighlight",
                 @"all_caps": @"allCaps",
                 @"font_size": @"fontSize",
                 @"font_face": @"fontFace",
                 @"outline_width": @"outlineWidth",
             };
-            NSMutableDictionary *merged = [[style toDictionary] mutableCopy];
+            NSMutableDictionary *values = [[(preset ?: panel.currentStyle) toDictionary] mutableCopy];
+            BOOL changed = preset != nil;
             for (NSString *key in params) {
-                if ([key isEqualToString:@"style"] || [key isEqualToString:@"presetID"] ||
-                    [key isEqualToString:@"maxWords"]) continue;
-                NSString *mappedKey = keyMap[key] ?: key;
-                merged[mappedKey] = params[key];
+                NSString *mapped = aliases[key] ?: key;
+                if ([mapped isEqualToString:@"presetID"] || !values[mapped]) continue;
+                values[mapped] = params[key];
+                changed = YES;
             }
-            style = [SpliceKitCaptionStyle fromDictionary:merged];
-            [panel setStyle:style];
+            if (changed) {
+                NSString *error = nil;
+                SpliceKitCaptionStyle *style = [SpliceKitCaptionStyle fromDictionary:values error:&error];
+                if (!style) return @{@"error": error};
+                [panel setStyle:style];
+            }
         }
-    }
-    if (params[@"maxWords"]) {
-        panel.maxWordsPerSegment = [params[@"maxWords"] unsignedIntegerValue];
-        [panel regroupSegments];
-    }
-
-    // Run on background thread — generateCaptions touches FCP on the main thread
-    // as needed, then stores the final result on the caption panel for getState.
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSDictionary *genResult = [panel generateCaptions];
-        SpliceKit_log(@"[Captions] Generate result: %@", genResult);
+        NSString *error = [panel startCaptionGenerationWithMaxWords:words];
+        if (error) return @{@"error": error};
+        return @{@"status": @"ok", @"message": @"Caption generation started. Check captions.getState for results."};
     });
-    return @{@"status": @"ok", @"message": @"Caption generation started. Check captions.getState for results."};
 }
 
 NSDictionary *SpliceKit_handleCaptionsExportSRT(NSDictionary *params) {
-    NSString *path = params[@"path"];
-    if (!path) return @{@"error": @"path parameter required"};
+    NSString *path = SpliceKit_jsonString(params[@"path"]);
+    if (!path.length) return @{@"error": @"path parameter required"};
     return [[SpliceKitCaptionPanel sharedPanel] exportSRT:path];
 }
 
 NSDictionary *SpliceKit_handleCaptionsExportTXT(NSDictionary *params) {
-    NSString *path = params[@"path"];
-    if (!path) return @{@"error": @"path parameter required"};
+    NSString *path = SpliceKit_jsonString(params[@"path"]);
+    if (!path.length) return @{@"error": @"path parameter required"};
     return [[SpliceKitCaptionPanel sharedPanel] exportTXT:path];
 }
 
 NSDictionary *SpliceKit_handleCaptionsSetWords(NSDictionary *params) {
-    NSArray *wordDicts = params[@"words"];
-    if (!wordDicts || ![wordDicts isKindOfClass:[NSArray class]])
-        return @{@"error": @"words array required"};
-    [[SpliceKitCaptionPanel sharedPanel] setWordsManually:wordDicts];
-    return @{@"status": @"ok", @"wordCount": @(wordDicts.count)};
+    NSArray *words = params[@"words"];
+    if (![words isKindOfClass:[NSArray class]]) return @{@"error": @"words array required"};
+    return SpliceKit_onCaptionMain(^NSDictionary *(SpliceKitCaptionPanel *panel) {
+        if (panel.status == SpliceKitCaptionStatusGenerating)
+            return @{@"error": @"Caption generation is already in progress"};
+        [panel setWordsManually:words];
+        return @{@"status": @"ok", @"wordCount": @(words.count)};
+    });
 }
 
 NSDictionary *SpliceKit_handleCaptionsSetXML(NSDictionary *params) {
-    NSString *xml = params[@"xml"];
+    NSString *xml = SpliceKit_jsonString(params[@"xml"]);
     if (!xml) return @{@"error": @"xml parameter required"};
-    SpliceKitCaptionPanel *panel = [SpliceKitCaptionPanel sharedPanel];
-    panel.generatedFCPXML = xml;
-    return @{@"status": @"ok", @"xmlLength": @(xml.length)};
+    return SpliceKit_onCaptionMain(^NSDictionary *(SpliceKitCaptionPanel *panel) {
+        panel.generatedFCPXML = xml;
+        return @{@"status": @"ok", @"xmlLength": @(xml.length)};
+    });
 }
 
 // Verify that generated captions rendered correctly by inspecting timeline items.
@@ -374,22 +393,23 @@ NSDictionary *SpliceKit_handleCaptionsCleanup(NSDictionary *params) {
 
             int removed = 0;
             for (id seq in toDelete) {
-                @try {
-                    SEL containerEventSel = NSSelectorFromString(@"containerEvent");
-                    SEL eventSel = NSSelectorFromString(@"event");
-                    id event = nil;
-                    if ([seq respondsToSelector:containerEventSel])
-                        event = ((id (*)(id, SEL))objc_msgSend)(seq, containerEventSel);
-                    else if ([seq respondsToSelector:eventSel])
-                        event = ((id (*)(id, SEL))objc_msgSend)(seq, eventSel);
-                    if (event) {
-                        SEL removeSel = NSSelectorFromString(@"removeObjectFromContainedItems:");
-                        if ([event respondsToSelector:removeSel]) {
-                            ((void (*)(id, SEL, id))objc_msgSend)(event, removeSel, seq);
-                            removed++;
-                        }
-                    }
-                } @catch (NSException *e) {}
+                SEL containerEventSel = NSSelectorFromString(@"containerEvent");
+                SEL eventSel = NSSelectorFromString(@"event");
+                id event = [seq respondsToSelector:containerEventSel]
+                    ? ((id (*)(id, SEL))objc_msgSend)(seq, containerEventSel) : nil;
+                if (!event && [seq respondsToSelector:eventSel])
+                    event = ((id (*)(id, SEL))objc_msgSend)(seq, eventSel);
+                SEL removeSel = NSSelectorFromString(@"removeObjectFromContainedItems:");
+                if (![event respondsToSelector:removeSel]) {
+                    result = @{@"error": @"Cannot remove the caption import project from its event"};
+                    return;
+                }
+                NSString *error = SpliceKit_performLibraryEdit(event, @"Remove Caption Import Project", ^NSString *{
+                    ((void (*)(id, SEL, id))objc_msgSend)(event, removeSel, seq);
+                    return nil;
+                });
+                if (error) { result = @{@"error": error}; return; }
+                removed++;
             }
 
             result = @{

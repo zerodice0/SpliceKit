@@ -63,9 +63,20 @@ static double sliderPosToDB(double pos, double minDB, double maxDB) {
 @end
 
 @interface SpliceKitInputSlider : NSSlider
+@property(nonatomic, readonly) BOOL trackingMouse;
 @end
 
 @implementation SpliceKitInputSlider
+
+- (void)mouseDown:(NSEvent *)event {
+    _trackingMouse = YES;
+    @try {
+        [super mouseDown:event];
+    } @finally {
+        _trackingMouse = NO;
+        [(SpliceKitFaderView *)self.target finishTracking];
+    }
+}
 
 - (BOOL)acceptsFirstResponder {
     return NO;
@@ -412,8 +423,8 @@ static double sliderPosToDB(double pos, double minDB, double maxDB) {
     self.nameLabel.frame = NSInsetRect(self.clipTagView.bounds, 4.0, 3.0);
 }
 
-- (void)sliderChanged:(NSSlider *)sender {
-    NSEvent *event = [NSApp currentEvent];
+- (void)sliderChanged:(SpliceKitInputSlider *)sender {
+    if (!_state.isActive || !self.window.isVisible) return;
     BOOL starting = !_tracking;
     _tracking = YES;
 
@@ -423,14 +434,26 @@ static double sliderPosToDB(double pos, double minDB, double maxDB) {
     [self updateDBLabel];
     [self setNeedsLayout:YES];
 
-    if (starting && self.onDragStart) self.onDragStart();
-    if (self.onDragChange) self.onDragChange(db);
+    @try {
+        if (starting && self.onDragStart) self.onDragStart();
+        if (self.onDragChange) self.onDragChange(db);
+    } @catch (NSException *e) {
+        SpliceKit_log(@"[Mixer] Fader change failed: %@", e.reason);
+        [self finishTracking];
+    } @finally {
+        if (!sender.trackingMouse) [self finishTracking];
+    }
+}
 
-    // Detect mouse-up (end of drag)
-    if (event.type == NSEventTypeLeftMouseUp) {
-        _tracking = NO;
-        _state.isDragging = NO;
+- (void)finishTracking {
+    if (!_tracking) return;
+    _tracking = NO;
+    @try {
         if (self.onDragEnd) self.onDragEnd();
+    } @catch (NSException *e) {
+        SpliceKit_log(@"[Mixer] Ending fader tracking failed: %@", e.reason);
+    } @finally {
+        _state.isDragging = NO;
     }
 }
 

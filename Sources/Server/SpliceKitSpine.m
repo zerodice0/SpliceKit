@@ -4,6 +4,7 @@
 //
 
 #import "SpliceKitServerInternal.h"
+#import "SpliceKitTimelineEdit.h"
 
 #pragma mark - Spine Manipulation (spine.*)
 //
@@ -12,11 +13,10 @@
 // the data model level — no cut/paste, no FCPXML roundtrip.
 //
 // The spine is: sequence -> primaryObject (FFAnchoredCollection) -> containedItems.
-// containedItems is an NSMutableArray of clips, transitions, and gaps.
+// containedItems is an array of clips, transitions, and gaps.
 //
-// All mutations wrap in FCP's editing transaction system:
-//   sequence.actionBeginEditing -> mutate -> sequence.actionEndEditing
-// This ensures undo support and proper notification propagation.
+// Every mutation runs in SpliceKit_performTimelineEdit. Background rendering reads
+// containedItems at any time, so changing it without the library lock crashes Final Cut Pro.
 //
 
 // Helper: get the sequence and spine (primaryObject) for the active timeline.
@@ -132,337 +132,141 @@ id SpliceKit_getUndoManager(void) {
     return ((id (*)(id, SEL))objc_msgSend)(doc, @selector(undoManager));
 }
 
-// Helper: apply a specific item order to the spine. Used by both reorder and undo.
-static void SpliceKit_applySpineOrder(id spine, NSArray *newItems) {
-    SEL removeSel = NSSelectorFromString(@"removeObjectFromContainedItemsAtIndex:");
-    SEL addSel = NSSelectorFromString(@"addObjectToContainedItems:");
-    SEL deferSel = NSSelectorFromString(@"_setDeferUpdates:");
-
-    // Defer updates during bulk mutation
-    if ([spine respondsToSelector:deferSel]) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(spine, deferSel, YES);
-    }
-
-    // Remove all items (reverse order)
-    id currentItems = ((id (*)(id, SEL))objc_msgSend)(spine, @selector(containedItems));
-    NSInteger count = [(NSArray *)currentItems count];
-    for (NSInteger i = count - 1; i >= 0; i--) {
-        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(spine, removeSel, (NSUInteger)i);
-    }
-
-    // Re-add in the target order
-    for (id item in newItems) {
-        ((void (*)(id, SEL, id))objc_msgSend)(spine, addSel, item);
-    }
-
-    // Un-defer and process
-    if ([spine respondsToSelector:deferSel]) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(spine, deferSel, NO);
-    }
-    SEL processSel = NSSelectorFromString(@"_processDeferredUpdates");
-    if ([spine respondsToSelector:processSel]) {
-        ((void (*)(id, SEL))objc_msgSend)(spine, processSel);
-    }
-
-    // Clear cached values on every item (invalidates sibling offset cache)
-    SEL clearSel = NSSelectorFromString(@"clearCachedValues");
-    id newContained = ((id (*)(id, SEL))objc_msgSend)(spine, @selector(containedItems));
-    if ([newContained isKindOfClass:[NSArray class]]) {
-        for (id item in (NSArray *)newContained) {
-            if ([item respondsToSelector:clearSel]) {
-                ((void (*)(id, SEL))objc_msgSend)(item, clearSel);
-            }
+// Runs `edit` on the primary storyline as one undo step, then redraws the timeline.
+// `edit` returns nil to commit; an error rolls everything back. Returns the error response, or nil.
+static NSDictionary *SpliceKit_editSpine(NSString *name, NSString *(^edit)(id spine, NSArray *items)) {
+    NSString *error = SpliceKit_performTimelineEdit(name, ^NSString *(__unused id timeline, id sequence, __unused id root) {
+        id spine = ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject));
+        if (![spine respondsToSelector:@selector(containedItems)] ||
+            ![spine respondsToSelector:@selector(removeObjectFromContainedItems:)] ||
+            ![spine respondsToSelector:@selector(insertObject:inContainedItemsAtIndex:)]) {
+            return @"This version of Final Cut Pro does not support storyline edits";
         }
-    }
-    // Clear spine's own caches
-    if ([spine respondsToSelector:clearSel]) {
-        ((void (*)(id, SEL))objc_msgSend)(spine, clearSel);
-    }
-    // Invalidate lane sorting
-    SEL updateLanesSel = NSSelectorFromString(@"_updateCollectionLanes");
-    if ([spine respondsToSelector:updateLanesSel]) {
-        ((void (*)(id, SEL))objc_msgSend)(spine, updateLanesSel);
-    }
-    // Notify that contained items changed
-    SEL informSel = NSSelectorFromString(@"informContainedItemsAddedRemovedOrPlayEnableChanged:");
-    if ([spine respondsToSelector:informSel]) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(spine, informSel, YES);
-    }
+        return edit(spine, [((id (*)(id, SEL))objc_msgSend)(spine, @selector(containedItems)) copy]);
+    });
+    if (error) return @{@"error": error};
+    SpliceKit_executeOnMainThread(^{
+        id timeline = SpliceKit_getActiveTimelineModule();
+        if ([timeline respondsToSelector:@selector(reloadTimelineView:)]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(timeline, @selector(reloadTimelineView:), nil);
+        }
+    });
+    return nil;
 }
 
-// Helper: refresh timeline after spine mutation.
-static void SpliceKit_refreshTimeline(id sequence) {
-    SEL forceUpdateSel = NSSelectorFromString(@"forceUpdate");
-    if ([sequence respondsToSelector:forceUpdateSel]) {
-        ((void (*)(id, SEL))objc_msgSend)(sequence, forceUpdateSel);
-    }
-    id timeline = SpliceKit_getActiveTimelineModule();
-    if (timeline) {
-        SEL reloadSel = NSSelectorFromString(@"reloadTimelineView:");
-        if ([timeline respondsToSelector:reloadSel]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(timeline, reloadSel, nil);
-        }
-    }
+static BOOL SpliceKit_removeSpineItem(id spine, id item) {
+    return ((BOOL (*)(id, SEL, id))objc_msgSend)(spine, @selector(removeObjectFromContainedItems:), item);
+}
+
+static void SpliceKit_insertSpineItem(id spine, id item, NSUInteger index) {
+    ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(
+        spine, @selector(insertObject:inContainedItemsAtIndex:), item, index);
 }
 
 NSDictionary *SpliceKit_handleSpineReorder(NSDictionary *params) {
     NSArray *order = params[@"order"];  // array of integers (0-based indices into clip list)
-    if (!order || ![order isKindOfClass:[NSArray class]] || order.count < 2) {
+    if (![order isKindOfClass:[NSArray class]] || order.count < 2) {
         return @{@"error": @"'order' must be an array of at least 2 indices"};
     }
 
-    __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
-        @try {
-            id sequence = nil, spine = nil;
-            NSDictionary *err = nil;
-            if (!SpliceKit_getSequenceAndSpine(&sequence, &spine, &err)) {
-                result = err;
-                return;
-            }
-
-            id containedItems = ((id (*)(id, SEL))objc_msgSend)(spine, @selector(containedItems));
-            if (![containedItems isKindOfClass:[NSArray class]]) {
-                result = @{@"error": @"containedItems is not an array"};
-                return;
-            }
-
-            // Snapshot the original order for undo
-            NSArray *originalItems = [(NSArray *)containedItems copy];
-
-            // Separate clips from transitions
-            NSMutableArray *clips = [NSMutableArray array];
-            NSMutableArray *transitions = [NSMutableArray array];
-            for (id item in originalItems) {
-                NSString *cls = NSStringFromClass([item class]);
-                if ([cls containsString:@"Transition"]) {
-                    [transitions addObject:item];
-                } else {
-                    [clips addObject:item];
-                }
-            }
-
-            // Validate order indices
-            if ((NSInteger)order.count != (NSInteger)clips.count) {
-                result = @{@"error": [NSString stringWithFormat:
-                    @"order has %lu elements but there are %lu clips",
-                    (unsigned long)order.count, (unsigned long)clips.count]};
-                return;
-            }
-
-            // Build the new clip order
-            NSMutableArray *newClips = [NSMutableArray arrayWithCapacity:clips.count];
-            NSMutableSet *usedIndices = [NSMutableSet set];
-            for (NSNumber *idx in order) {
-                NSInteger i = [idx integerValue];
-                if (i < 0 || i >= (NSInteger)clips.count) {
-                    result = @{@"error": [NSString stringWithFormat:
-                        @"Index %ld out of range (0-%ld)", (long)i, (long)clips.count - 1]};
-                    return;
-                }
-                if ([usedIndices containsObject:@(i)]) {
-                    result = @{@"error": [NSString stringWithFormat:
-                        @"Duplicate index %ld in order array", (long)i]};
-                    return;
-                }
-                [usedIndices addObject:@(i)];
-                [newClips addObject:clips[i]];
-            }
-
-            // Register undo with the library document's undo manager
-            NSUndoManager *um = (NSUndoManager *)SpliceKit_getUndoManager();
-            if (um) {
-                [um beginUndoGrouping];
-                [um setActionName:@"Shuffle Clips"];
-
-                // Capture spine, sequence, and both orders for undo/redo
-                id capturedSpine = spine;
-                id capturedSequence = sequence;
-                NSArray *capturedOriginal = originalItems;
-                NSArray *capturedNew = [newClips copy];
-                [um registerUndoWithTarget:(id)spine handler:^(id target) {
-                    // UNDO: restore original order
-                    SpliceKit_applySpineOrder(capturedSpine, capturedOriginal);
-                    SpliceKit_refreshTimeline(capturedSequence);
-                    // Register REDO: re-apply shuffled order
-                    [um registerUndoWithTarget:(id)capturedSpine handler:^(id target2) {
-                        SpliceKit_applySpineOrder(capturedSpine, capturedNew);
-                        SpliceKit_refreshTimeline(capturedSequence);
-                    }];
-                }];
-            }
-
-            // Apply the new order
-            SpliceKit_applySpineOrder(spine, newClips);
-            SpliceKit_refreshTimeline(sequence);
-
-            // Close the undo group
-            if (um) {
-                [um endUndoGrouping];
-            }
-
-            result = @{
-                @"status": @"ok",
-                @"clipsReordered": @(newClips.count),
-                @"transitionsRemoved": @(transitions.count)
-            };
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
+    __block NSDictionary *success = nil;
+    NSDictionary *failure = SpliceKit_editSpine(@"Shuffle Clips", ^NSString *(id spine, NSArray *items) {
+        Class transitionClass = objc_getClass("FFAnchoredTransition");
+        NSMutableArray *clips = [NSMutableArray arrayWithCapacity:items.count];
+        for (id item in items) {
+            if (![item isKindOfClass:transitionClass]) [clips addObject:item];
         }
+        if (order.count != clips.count) {
+            return [NSString stringWithFormat:@"order has %lu elements but there are %lu clips",
+                (unsigned long)order.count, (unsigned long)clips.count];
+        }
+
+        NSMutableArray *newClips = [NSMutableArray arrayWithCapacity:clips.count];
+        NSMutableIndexSet *used = [NSMutableIndexSet indexSet];
+        for (id value in order) {
+            NSNumber *number = SpliceKit_jsonNumber(value);
+            NSInteger index = number.integerValue;
+            if (!number) return @"'order' must contain only numbers";
+            if (index < 0 || index >= (NSInteger)clips.count) {
+                return [NSString stringWithFormat:@"Index %ld out of range (0-%ld)",
+                    (long)index, (long)clips.count - 1];
+            }
+            if ([used containsIndex:index]) {
+                return [NSString stringWithFormat:@"Duplicate index %ld in order array", (long)index];
+            }
+            [used addIndex:index];
+            [newClips addObject:clips[index]];
+        }
+
+        // Transitions belong to the edit points that the new order removes.
+        for (id item in items.reverseObjectEnumerator) {
+            if (!SpliceKit_removeSpineItem(spine, item)) {
+                return @"Final Cut Pro could not remove the storyline items for the new order";
+            }
+        }
+        [newClips enumerateObjectsUsingBlock:^(id clip, NSUInteger index, __unused BOOL *stop) {
+            SpliceKit_insertSpineItem(spine, clip, index);
+        }];
+        success = @{
+            @"status": @"ok",
+            @"clipsReordered": @(newClips.count),
+            @"transitionsRemoved": @(items.count - clips.count)
+        };
+        return nil;
     });
-    return result;
+    return failure ?: success;
 }
 
-// spine.removeItemAtIndex — remove a single item from the containedItems array.
-// Wraps in an editing transaction for undo support.
+// spine.removeItemAtIndex — remove a single item from the primary storyline.
 NSDictionary *SpliceKit_handleSpineRemoveItem(NSDictionary *params) {
-    NSNumber *indexNum = params[@"index"];
-    if (!indexNum) {
-        return @{@"error": @"'index' is required"};
-    }
+    NSNumber *indexNumber = SpliceKit_jsonNumber(params[@"index"]);
+    if (!indexNumber) return @{@"error": @"'index' must be a number"};
 
-    __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
-        @try {
-            id sequence = nil, spine = nil;
-            NSDictionary *err = nil;
-            if (!SpliceKit_getSequenceAndSpine(&sequence, &spine, &err)) {
-                result = err;
-                return;
-            }
-            id items = ((id (*)(id, SEL))objc_msgSend)(spine, @selector(containedItems));
-            NSInteger count = [(NSArray *)items count];
-            NSInteger idx = [indexNum integerValue];
-            if (idx < 0 || idx >= count) {
-                result = @{@"error": [NSString stringWithFormat:
-                    @"Index %ld out of range (0-%ld)", (long)idx, (long)count - 1]};
-                return;
-            }
-            SEL removeSel = NSSelectorFromString(@"removeObjectFromContainedItemsAtIndex:");
-            if ([spine respondsToSelector:removeSel]) {
-                ((void (*)(id, SEL, NSUInteger))objc_msgSend)(spine, removeSel, (NSUInteger)idx);
-            }
-            SEL informSel = NSSelectorFromString(@"informContainedItemsAddedRemovedOrPlayEnableChanged:");
-            if ([spine respondsToSelector:informSel]) {
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(spine, informSel, YES);
-            }
-            result = @{@"status": @"ok", @"removedIndex": @(idx), @"newCount": @(count - 1)};
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
+    __block NSDictionary *success = nil;
+    NSDictionary *failure = SpliceKit_editSpine(@"Remove Item", ^NSString *(id spine, NSArray *items) {
+        NSInteger index = indexNumber.integerValue;
+        if (index < 0 || index >= (NSInteger)items.count) {
+            return [NSString stringWithFormat:@"Index %ld out of range (0-%ld)",
+                (long)index, (long)items.count - 1];
         }
+        if (!SpliceKit_removeSpineItem(spine, items[index])) return @"Final Cut Pro could not remove the item";
+        success = @{@"status": @"ok", @"removedIndex": @(index), @"newCount": @(items.count - 1)};
+        return nil;
     });
-    return result;
+    return failure ?: success;
 }
 
 // spine.insertItem — insert a handle-referenced item at a specific index.
 NSDictionary *SpliceKit_handleSpineInsertItem(NSDictionary *params) {
-    NSString *handle = params[@"handle"];
-    NSNumber *indexNum = params[@"index"];
-    if (!handle || !indexNum) {
-        return @{@"error": @"'handle' and 'index' are required"};
-    }
+    NSString *handle = SpliceKit_jsonString(params[@"handle"]);
+    NSNumber *indexNumber = SpliceKit_jsonNumber(params[@"index"]);
+    if (!handle || !indexNumber) return @{@"error": @"'handle' and 'index' are required"};
+    id item = SpliceKit_resolveHandle(handle);
+    if (!item) return @{@"error": [NSString stringWithFormat:@"Handle '%@' not found", handle]};
 
-    __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
-        @try {
-            id sequence = nil, spine = nil;
-            NSDictionary *err = nil;
-            if (!SpliceKit_getSequenceAndSpine(&sequence, &spine, &err)) {
-                result = err;
-                return;
-            }
-            id item = SpliceKit_resolveHandle(handle);
-            if (!item) {
-                result = @{@"error": [NSString stringWithFormat:@"Handle '%@' not found", handle]};
-                return;
-            }
-            NSInteger idx = [indexNum integerValue];
-            SEL insertSel = NSSelectorFromString(@"insertObject:inContainedItemsAtIndex:");
-            if ([spine respondsToSelector:insertSel]) {
-                ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(spine, insertSel, item, (NSUInteger)idx);
-            }
-            SEL informSel = NSSelectorFromString(@"informContainedItemsAddedRemovedOrPlayEnableChanged:");
-            if ([spine respondsToSelector:informSel]) {
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(spine, informSel, YES);
-            }
-            result = @{@"status": @"ok", @"insertedAt": @(idx)};
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
+    __block NSDictionary *success = nil;
+    NSDictionary *failure = SpliceKit_editSpine(@"Insert Item", ^NSString *(id spine, NSArray *items) {
+        NSInteger index = indexNumber.integerValue;
+        if (index < 0 || index > (NSInteger)items.count) {
+            return [NSString stringWithFormat:@"Index %ld out of range (0-%lu)",
+                (long)index, (unsigned long)items.count];
         }
+        // Final Cut Pro does not check either condition, and a wrong item crashes it later.
+        if (![item isKindOfClass:objc_getClass("FFAnchoredObject")]) return @"The handle is not a timeline item";
+        // A project's own storyline has a parent but no container.
+        if (((id (*)(id, SEL))objc_msgSend)(item, @selector(parentItem))) {
+            return @"The item is already in a timeline. Remove it or insert a copy.";
+        }
+        SpliceKit_insertSpineItem(spine, item, index);
+        success = @{@"status": @"ok", @"insertedAt": @(index)};
+        return nil;
     });
-    return result;
+    return failure ?: success;
 }
 
-// timeline.beginEdit — begin an editing transaction on the sequence.
-// All spine mutations between beginEdit and endEdit are grouped as one undo step.
-NSDictionary *SpliceKit_handleTimelineBeginEdit(NSDictionary *params) {
-    NSString *name = params[@"name"] ?: @"Edit";
-    __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
-        @try {
-            id timeline = SpliceKit_getActiveTimelineModule();
-            if (!timeline) {
-                result = @{@"error": @"No active timeline module."};
-                return;
-            }
-            id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
-            if (!sequence) {
-                result = @{@"error": @"No sequence in timeline."};
-                return;
-            }
-            // Begin editing on the sequence
-            SEL beginSel = NSSelectorFromString(@"actionBeginEditing");
-            if ([sequence respondsToSelector:beginSel]) {
-                ((void (*)(id, SEL))objc_msgSend)(sequence, beginSel);
-            }
-            result = @{@"status": @"ok", @"name": name};
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
-        }
-    });
-    return result;
-}
-
-// timeline.endEdit — end the editing transaction, commit changes, and reload.
-// This triggers undo registration, timing recalculation, and UI refresh.
-NSDictionary *SpliceKit_handleTimelineEndEdit(NSDictionary *params) {
-    BOOL save = params[@"save"] ? [params[@"save"] boolValue] : YES;
-    __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
-        @try {
-            id timeline = SpliceKit_getActiveTimelineModule();
-            if (!timeline) {
-                result = @{@"error": @"No active timeline module."};
-                return;
-            }
-            id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
-            if (!sequence) {
-                result = @{@"error": @"No sequence in timeline."};
-                return;
-            }
-
-            // Force update to recalculate timing
-            SEL forceUpdateSel = NSSelectorFromString(@"forceUpdate");
-            if ([sequence respondsToSelector:forceUpdateSel]) {
-                ((void (*)(id, SEL))objc_msgSend)(sequence, forceUpdateSel);
-            }
-
-            // End editing transaction
-            SEL endSel = NSSelectorFromString(@"actionEndEditing:error:");
-            if ([sequence respondsToSelector:endSel]) {
-                ((BOOL (*)(id, SEL, BOOL, id *))objc_msgSend)(sequence, endSel, save, nil);
-            }
-
-            // Reload the timeline view
-            SEL reloadSel = NSSelectorFromString(@"reloadTimelineView:");
-            if ([timeline respondsToSelector:reloadSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(timeline, reloadSel, nil);
-            }
-
-            result = @{@"status": @"ok", @"saved": @(save)};
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
-        }
-    });
-    return result;
+// timeline.beginEdit and timeline.endEdit held the library lock between two requests. Rendering
+// waited for it, forever when the second request never came, and an extra end broke the lock.
+NSDictionary *SpliceKit_handleTimelineOpenEdit(__unused NSDictionary *params) {
+    return @{@"error": @"An edit cannot stay open between requests. "
+                       @"Use timeline.batchActions, timeline.batchClipEdit or spine.reorder instead."};
 }

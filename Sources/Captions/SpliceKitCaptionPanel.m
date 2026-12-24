@@ -7,70 +7,6 @@
 
 NSNotificationName const SpliceKitCaptionDidGenerateNotification = @"SpliceKitCaptionDidGenerate";
 
-// Swizzle LKTileView's draggingEntered: to log what FCP receives during drags
-static IMP sOrigLKTileViewDraggingEntered = NULL;
-
-static NSDragOperation SpliceKit_swizzled_LKTileView_draggingEntered(id self, SEL _cmd, id draggingInfo) {
-    // Log the dragging info
-    NSPasteboard *pb = [draggingInfo draggingPasteboard];
-    NSArray *types = [pb types];
-    id source = [draggingInfo draggingSource];
-    NSWindow *srcWin = [draggingInfo draggingDestinationWindow];
-    NSDragOperation srcMask = [draggingInfo draggingSourceOperationMask];
-    SpliceKit_log(@"[DragSpy] LKTileView draggingEntered:");
-    SpliceKit_log(@"[DragSpy]   pasteboard types: %@", types);
-    SpliceKit_log(@"[DragSpy]   source: %@ (class: %@)", source, [source class]);
-    SpliceKit_log(@"[DragSpy]   destWindow: %@", srcWin);
-    SpliceKit_log(@"[DragSpy]   sourceMask: %lu", (unsigned long)srcMask);
-    SpliceKit_log(@"[DragSpy]   draggingLocation: %@", NSStringFromPoint([draggingInfo draggingLocation]));
-
-    NSDragOperation result = ((NSDragOperation (*)(id, SEL, id))sOrigLKTileViewDraggingEntered)(self, _cmd, draggingInfo);
-    SpliceKit_log(@"[DragSpy]   → result: %lu (0=None,1=Copy)", (unsigned long)result);
-    return result;
-}
-
-static IMP sOrigTLKTimelineViewDraggingEntered = NULL;
-
-static NSDragOperation SpliceKit_swizzled_TLKTimelineView_draggingEntered(id self, SEL _cmd, id draggingInfo) {
-    NSPasteboard *pb = [draggingInfo draggingPasteboard];
-    NSArray *types = [pb types];
-    id source = [draggingInfo draggingSource];
-    NSDragOperation srcMask = [draggingInfo draggingSourceOperationMask];
-    SpliceKit_log(@"[DragSpy] TLKTimelineView draggingEntered:");
-    SpliceKit_log(@"[DragSpy]   pasteboard types: %@", types);
-    SpliceKit_log(@"[DragSpy]   source: %@ (class: %@)", source,
-                  source ? NSStringFromClass([source class]) : @"nil");
-    SpliceKit_log(@"[DragSpy]   sourceMask: %lu", (unsigned long)srcMask);
-
-    NSDragOperation result = ((NSDragOperation (*)(id, SEL, id))sOrigTLKTimelineViewDraggingEntered)(self, _cmd, draggingInfo);
-    SpliceKit_log(@"[DragSpy]   → returned: %lu (0=None,1=Copy)", (unsigned long)result);
-    return result;
-}
-
-__attribute__((constructor))
-static void SpliceKit_installDragSpy(void) {
-    // Swizzle TLKTimelineView (the actual timeline drop target)
-    Class cls = objc_getClass("TLKTimelineView");
-    if (cls) {
-        Method m = class_getInstanceMethod(cls, @selector(draggingEntered:));
-        if (m) {
-            sOrigTLKTimelineViewDraggingEntered = method_getImplementation(m);
-            method_setImplementation(m, (IMP)SpliceKit_swizzled_TLKTimelineView_draggingEntered);
-            SpliceKit_log(@"[DragSpy] Installed TLKTimelineView draggingEntered: swizzle");
-        }
-    }
-    // Also swizzle LKTileView
-    cls = objc_getClass("LKTileView");
-    if (cls) {
-        Method m = class_getInstanceMethod(cls, @selector(draggingEntered:));
-        if (m) {
-            sOrigLKTileViewDraggingEntered = method_getImplementation(m);
-            method_setImplementation(m, (IMP)SpliceKit_swizzled_LKTileView_draggingEntered);
-            SpliceKit_log(@"[DragSpy] Installed LKTileView draggingEntered: swizzle");
-        }
-    }
-}
-
 @implementation SpliceKitCaptionPanel
 
 + (instancetype)sharedPanel {
@@ -78,10 +14,7 @@ static void SpliceKit_installDragSpy(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         instance = [[SpliceKitCaptionPanel alloc] init];
-        // Arm headless persistence restore so caption positions snap back to
-        // their saved offset (e.g. lower-third) on FCP relaunch without
-        // requiring the user to open the captions panel.
-        [instance enableAutomaticRestore];
+        SpliceKit_executeOnMainThreadAsync(^{ [instance enableAutomaticRestore]; });
     });
     return instance;
 }
@@ -89,9 +22,9 @@ static void SpliceKit_installDragSpy(void) {
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _style = [[SpliceKitCaptionStyle builtInPresets] firstObject];
-        _mutableWords = [NSMutableArray array];
-        _mutableSegments = [NSMutableArray array];
+        _style = [[[SpliceKitCaptionStyle builtInPresets] firstObject] copy];
+        _captionWords = @[];
+        _captionSegments = @[];
         _status = SpliceKitCaptionStatusIdle;
         _groupingMode = SpliceKitCaptionGroupingByWordCount;
         _maxWordsPerSegment = 3;
@@ -139,11 +72,7 @@ static void SpliceKit_installDragSpy(void) {
 #pragma mark - Style Management
 - (void)setStyle:(SpliceKitCaptionStyle *)style {
     _style = [style copy];
-    if (self.panel) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self syncUIFromStyle];
-        });
-    }
+    if (self.panel) [self syncUIFromStyle];
     if (!self.suppressPersistenceWrites) {
         [self persistCaptionDraftStateForCurrentSequence];
     }
@@ -154,8 +83,8 @@ static void SpliceKit_installDragSpy(void) {
 }
 
 #pragma mark - Accessors
-- (NSArray<SpliceKitCaptionSegment *> *)segments { return [self.mutableSegments copy]; }
+- (NSArray<SpliceKitCaptionSegment *> *)segments { return self.captionSegments; }
 
-- (NSArray<SpliceKitTranscriptWord *> *)words { return [self.mutableWords copy]; }
+- (NSArray<SpliceKitTranscriptWord *> *)words { return self.captionWords; }
 
 @end

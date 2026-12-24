@@ -14,6 +14,7 @@ BOOL SpliceKit_setChannelValue(id channel, double value);
 
 // SpliceKitInspector.m
 id SpliceKit_getSelectedClipEffectStack(id timeline, id *outClip);
+BOOL SpliceKit_inspectorContainsChannel(id root, id channel);
 
 #pragma GCC visibility pop
 

@@ -196,9 +196,7 @@ static NSDictionary *SpliceKitURLImportFFprobeJSONForPath(NSString *path, NSStri
         return nil;
     }
 
-    NSTask *task = [[NSTask alloc] init];
-    task.executableURL = [NSURL fileURLWithPath:ffprobe];
-    task.arguments = @[
+    NSArray *arguments = @[
         @"-v", @"error",
         @"-show_streams",
         @"-show_format",
@@ -206,36 +204,15 @@ static NSDictionary *SpliceKitURLImportFFprobeJSONForPath(NSString *path, NSStri
         path,
     ];
 
-    NSPipe *pipe = [NSPipe pipe];
-    task.standardOutput = pipe;
-    task.standardError = pipe;
-
-    NSError *launchError = nil;
-    if (![task launchAndReturnError:&launchError]) {
-        if (outError) {
-            *outError = launchError.localizedDescription ?: @"Could not launch ffprobe to inspect the source media.";
-        }
-        return nil;
-    }
-
-    NSData *data = [[pipe fileHandleForReading] readDataToEndOfFile];
-    [task waitUntilExit];
-    NSString *output = SpliceKitURLImportTrimmedString(SpliceKitURLImportStringFromData(data));
-    if (task.terminationStatus != 0) {
-        if (outError) {
-            *outError = output.length > 0 ? output : @"ffprobe failed while inspecting the source media.";
-        }
-        return nil;
-    }
-
-    if (output.length == 0) {
+    NSData *data = SpliceKitURLImportRunTool(ffprobe, arguments, 30, NO, nil, nil, outError);
+    if (!data) return nil;
+    if (data.length == 0) {
         if (outError) *outError = @"ffprobe returned no metadata for the source media.";
         return nil;
     }
 
-    NSData *jsonData = [output dataUsingEncoding:NSUTF8StringEncoding];
     NSError *jsonError = nil;
-    id object = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:&jsonError];
+    id object = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
     if (![object isKindOfClass:[NSDictionary class]]) {
         if (outError) {
             *outError = jsonError.localizedDescription ?: @"ffprobe returned malformed JSON.";
@@ -247,7 +224,7 @@ static NSDictionary *SpliceKitURLImportFFprobeJSONForPath(NSString *path, NSStri
 
 @implementation SpliceKitURLImportService (NormalizationInspection)
 
-- (NSDictionary *)inspectMediaAtPath:(NSString *)path {
+- (NSDictionary *)inspectMediaAtPath:(NSString *)path useFFprobe:(BOOL)useFFprobe {
     NSString *safePath = SpliceKitURLImportTrimmedString(path);
     if (safePath.length == 0) {
         SpliceKit_log(@"[URLImport] inspectMediaAtPath received an empty path");
@@ -264,8 +241,8 @@ static NSDictionary *SpliceKitURLImportFFprobeJSONForPath(NSString *path, NSStri
 
     NSString *ext = [[safePath pathExtension] lowercaseString];
     BOOL isMP4Family = [@[@"mp4", @"mov", @"m4v"] containsObject:ext];
-    BOOL isMatroskaFamily = [@[@"mkv", @"webm"] containsObject:ext];
-    if (isMatroskaFamily) {
+    BOOL isMatroskaFamily = [@[@"mkv", @"webm", @"mk3d", @"mka"] containsObject:ext];
+    if (isMatroskaFamily || useFFprobe) {
         NSString *probeError = nil;
         NSDictionary *probe = SpliceKitURLImportFFprobeJSONForPath(safePath, &probeError);
         if (![probe isKindOfClass:[NSDictionary class]]) {
@@ -338,7 +315,22 @@ static NSDictionary *SpliceKitURLImportFFprobeJSONForPath(NSString *path, NSStri
         info[@"canStreamCopyToMP4"] = @(canStreamCopyToMP4);
         info[@"audioCanStreamCopy"] = @(audioCanStreamCopy);
 
-        if (canStreamCopyToMP4) {
+        if (isMP4Family) {
+            NSString *tag = SpliceKitURLImportTrimmedString(videoStream[@"codec_tag_string"]).lowercaseString;
+            BOOL retag = [tag isEqualToString:@"hev1"];
+            double timeBase = SpliceKitURLImportParseFractionString(videoStream[@"time_base"]);
+            double frameStep = (hasCanonicalTiming && timeBase > 0)
+                ? (double)canonicalFrameTicks / canonicalTimescale / timeBase : 0;
+            BOOL isVPx = [videoCodecName isEqualToString:@"vp9"] || [videoCodecName isEqualToString:@"vp8"];
+            BOOL rewrite = hasCanonicalTiming && isVPx &&
+                (!frameTimingLooksCanonical || frameStep <= 0 || fabs(frameStep - round(frameStep)) > 0.00001);
+            info[@"requiresNormalization"] = retag || rewrite ? @YES : @NO;
+            info[@"normalizationMode"] = retag ? @"remux_copy" : (rewrite ? @"rewrite_timestamps" : @"none");
+            if (retag) {
+                info[@"videoCodec"] = tag;
+                info[@"videoHasExtradata"] = @([videoStream[@"extradata_size"] intValue] > 0);
+            }
+        } else if (canStreamCopyToMP4) {
             info[@"requiresNormalization"] = @YES;
             BOOL rewriteTimestamps = hasCanonicalTiming &&
                 SpliceKitURLImportVideoCodecNeedsTimestampRewrite(videoCodecName);
@@ -437,12 +429,7 @@ static NSDictionary *SpliceKitURLImportFFprobeJSONForPath(NSString *path, NSStri
             frameTimingLooksCanonical = SpliceKitURLImportCMTimeMatchesRational(minFrameDuration,
                                                                                 canonicalFrameTicks,
                                                                                 canonicalTimescale);
-            if (isMatroskaFamily && canStreamCopyToMP4) {
-                requiresNormalization = YES;
-                normalizationMode = frameTimingLooksCanonical
-                    ? @"remux_copy"
-                    : @"remux_copy_rewrite_timestamps";
-            } else if (isMP4Family && !frameTimingLooksCanonical) {
+            if (isMP4Family && !frameTimingLooksCanonical) {
                 requiresNormalization = YES;
                 normalizationMode = @"rewrite_timestamps";
             }
@@ -460,12 +447,29 @@ static NSDictionary *SpliceKitURLImportFFprobeJSONForPath(NSString *path, NSStri
     info[@"requiresNormalization"] = @(requiresNormalization);
     info[@"normalizationMode"] = normalizationMode;
     if (videoCodec.length > 0) info[@"videoCodec"] = videoCodec;
+    if (videoIsHEV1Tagged) {
+        CMFormatDescriptionRef format = (__bridge CMFormatDescriptionRef)videoTrack.formatDescriptions.firstObject;
+        if (format) {
+            NSDictionary *atoms = (__bridge NSDictionary *)CMFormatDescriptionGetExtension(
+                format, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
+            NSData *config = atoms[@"hvcC"];
+            info[@"videoHasExtradata"] = @([config isKindOfClass:[NSData class]] && config.length > 0);
+        }
+    }
     if (audioCodec.length > 0) info[@"audioCodec"] = audioCodec;
     if (canonicalTimescale > 0) info[@"canonicalFrameTimescale"] = @(canonicalTimescale);
     if (canonicalFrameTicks > 0) info[@"canonicalFrameTicks"] = @(canonicalFrameTicks);
     info[@"frameTimingLooksCanonical"] = @(frameTimingLooksCanonical);
     info[@"canStreamCopyToMP4"] = @(canStreamCopyToMP4);
     return info;
+}
+
+- (NSDictionary *)inspectMediaAtPath:(NSString *)path {
+    return [self inspectMediaAtPath:path useFFprobe:NO];
+}
+
+- (NSDictionary *)inspectLocalMediaAtPath:(NSString *)path {
+    return [self inspectMediaAtPath:path useFFprobe:YES];
 }
 
 @end

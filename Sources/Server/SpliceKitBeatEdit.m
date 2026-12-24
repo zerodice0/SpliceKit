@@ -56,72 +56,35 @@ static NSDictionary *SpliceKit_parseBeatTrimOptions(NSDictionary *params, Splice
     return nil;
 }
 
-static NSUInteger SpliceKit_applyBeatTrims(id sequence, id timeline, NSArray<NSDictionary *> *plan,
-    NSUInteger planned, BOOL dryRun) {
-    NSUInteger applied = 0;
-    SEL trimSel = NSSelectorFromString(
-        @"operationTrimEdit:endEdits:edgeType:byDelta:trimCommand:trimFlags:temporalResolutionMode:animationHint:error:");
-    if (!dryRun && planned > 0 && [sequence respondsToSelector:trimSel]) {
-        if ([sequence respondsToSelector:@selector(beginEditing)]) {
-            ((void (*)(id, SEL))objc_msgSend)(sequence, @selector(beginEditing));
+static NSString *SpliceKit_applyBeatTrims(id plannedSequence, NSArray<NSDictionary *> *plan) {
+    SEL trimSel = @selector(operationTrimEdit:endEdits:edgeType:byDelta:trimCommand:trimFlags:temporalResolutionMode:animationHint:error:);
+    return SpliceKit_performTimelineEdit(@"Trim Clips to Beats", ^NSString *(id timeline, id sequence, __unused id root) {
+        if (sequence != plannedSequence) return @"The active sequence changed before trimming";
+        NSMethodSignature *signature = [sequence methodSignatureForSelector:trimSel];
+        const char *argumentTypes[] = {"@", "@", "i", @encode(SpliceKit_CMTime), "i", "i", "i", "@", "^@"};
+        if (signature.numberOfArguments != 2 + sizeof(argumentTypes) / sizeof(argumentTypes[0]) ||
+            (signature.methodReturnType[0] != 'B' && signature.methodReturnType[0] != 'c')) {
+            return @"Final Cut Pro cannot trim clips directly";
+        }
+        for (NSUInteger i = 2; i < signature.numberOfArguments; i++) {
+            if (strcmp([signature getArgumentTypeAtIndex:i], argumentTypes[i - 2])) {
+                return @"Final Cut Pro exposes an unsupported trim operation signature";
+            }
         }
 
-        NSMethodSignature *sig = [sequence methodSignatureForSelector:trimSel];
         for (NSMutableDictionary *entry in plan) {
             if (![entry[@"status"] isEqualToString:@"planned"]) continue;
 
-            id item = entry[@"item"];
-            NSArray *clipArray = @[item];
-            id nilValue = nil;
-            int edgeType = 0;
-            int trimCommand = 1;
-            int trimFlags = 2;
-            int temporalRes = 0;
-            id animHint = nil;
-            void *errorPtr = NULL;
-            double trimAmount = [entry[@"trimAmount"] doubleValue];
-            SpliceKit_CMTime delta = SpliceKit_buildCMTime(-trimAmount, timeline);
-
-            BOOL ok = NO;
-            @try {
-                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-                [inv setTarget:sequence];
-                [inv setSelector:trimSel];
-                [inv setArgument:&nilValue atIndex:2];
-                [inv setArgument:&clipArray atIndex:3];
-                [inv setArgument:&edgeType atIndex:4];
-                [inv setArgument:&delta atIndex:5];
-                [inv setArgument:&trimCommand atIndex:6];
-                [inv setArgument:&trimFlags atIndex:7];
-                [inv setArgument:&temporalRes atIndex:8];
-                [inv setArgument:&animHint atIndex:9];
-                [inv setArgument:&errorPtr atIndex:10];
-                [inv invoke];
-                [inv getReturnValue:&ok];
-            } @catch (NSException *e) {
-                entry[@"status"] = @"failed";
-                entry[@"reason"] = e.reason ?: @"trim invocation failed";
-            }
-
-            if (ok) {
-                entry[@"status"] = @"applied";
-                applied++;
-            } else if (!entry[@"reason"]) {
-                entry[@"status"] = @"failed";
-                entry[@"reason"] = @"operationTrimEdit returned NO";
-            }
-            [entry removeObjectForKey:@"item"];
+            SpliceKit_CMTime delta = SpliceKit_buildCMTime(-[entry[@"trimAmount"] doubleValue], timeline);
+            if (delta.timescale <= 0) return @"Invalid trim delta";
+            NSError *error = nil;
+            BOOL ok = ((BOOL (*)(id, SEL, id, id, int, SpliceKit_CMTime, int, int, int, id, NSError **))objc_msgSend)(
+                sequence, trimSel, nil, @[entry[@"item"]], 0, delta, 1, 2, 0, nil, &error);
+            if (!ok) return error.localizedDescription ?: @"Final Cut Pro could not trim a clip to the beat grid";
+            entry[@"status"] = @"applied";
         }
-
-        if ([sequence respondsToSelector:@selector(endEditing)]) {
-            ((void (*)(id, SEL))objc_msgSend)(sequence, @selector(endEditing));
-        }
-    } else {
-        for (NSMutableDictionary *entry in plan) {
-            [entry removeObjectForKey:@"item"];
-        }
-    }
-    return applied;
+        return nil;
+    });
 }
 
 static NSDictionary *SpliceKit_reportBeatTrims(const SpliceKit_BeatTrimOptions *options,
@@ -186,7 +149,13 @@ NSDictionary *SpliceKit_handleTrimClipsToBeats(NSDictionary *params) {
             NSUInteger planned = 0;
             NSMutableArray<NSDictionary *> *plan = SpliceKit_planBeatTrims(&options, &targets,
                 &effectiveMinTrimSeconds, &effectiveMinResultDuration, &planned);
-            NSUInteger applied = SpliceKit_applyBeatTrims(targets.sequence, targets.timeline, plan, planned, options.dryRun);
+            NSUInteger applied = 0;
+            if (!options.dryRun && planned > 0) {
+                NSString *failure = SpliceKit_applyBeatTrims(targets.sequence, plan);
+                if (failure) { result = @{@"error": failure}; return; }
+                applied = planned;
+            }
+            for (NSMutableDictionary *entry in plan) [entry removeObjectForKey:@"item"];
             result = SpliceKit_reportBeatTrims(&options, &targets, plan, planned, applied);
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};

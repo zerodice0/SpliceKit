@@ -192,7 +192,7 @@ static NSView *SKIPFindLargestPlayerView(void) {
     }
 
     SpliceKitImmersivePreviewPanel *backend = [SpliceKitImmersivePreviewPanel sharedPanel];
-    NSString *selectedPath = SKIPResolveFirstPathFromSelection();
+    NSString *selectedPath = SpliceKit_copyTimelineClipPathNearPlayhead();
     if (selectedPath.length == 0) {
         if (error) *error = SKIPImmersivePreviewError(-31, @"No immersive BRAW clip is selected near the playhead");
         return NO;

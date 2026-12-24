@@ -192,6 +192,12 @@ NSDictionary *SpliceKit_sendAppAction(NSString *selectorName) {
             id app = ((id (*)(id, SEL))objc_msgSend)(
                 objc_getClass("NSApplication"), @selector(sharedApplication));
             SEL sel = NSSelectorFromString(selectorName);
+            id target = ((id (*)(id, SEL, SEL))objc_msgSend)(app, @selector(targetForAction:), sel);
+            NSString *error = target ? SpliceKit_actionSignatureError(target, sel, NO) : nil;
+            if (error) {
+                result = @{@"error": error};
+                return;
+            }
             BOOL sent = ((BOOL (*)(id, SEL, SEL, id, id))objc_msgSend)(
                 app, @selector(sendAction:to:from:), sel, nil, nil);
             if (sent) {
@@ -224,6 +230,12 @@ static NSDictionary *SpliceKit_sendPlayerAction(NSString *selectorName) {
             if (![player respondsToSelector:sel]) {
                 result = @{@"error": [NSString stringWithFormat:
                     @"Player module does not respond to %@", selectorName]};
+                return;
+            }
+
+            NSString *error = SpliceKit_actionSignatureError(player, sel, NO);
+            if (error) {
+                result = @{@"error": error};
                 return;
             }
 
@@ -282,9 +294,13 @@ NSDictionary *SpliceKit_handlePlayback(NSDictionary *params) {
 
     NSString *selector = actionMap[action];
     if (!selector) {
-        selector = action;
-        if (![selector hasSuffix:@":"]) {
-            selector = [selector stringByAppendingString:@":"];
+        NSUInteger colon = [action rangeOfString:@":"].location;
+        if (colon == NSNotFound) {
+            selector = [action stringByAppendingString:@":"];
+        } else if (colon == 0 || colon != action.length - 1) {
+            return @{@"error": @"Playback action must have at most one trailing colon"};
+        } else {
+            selector = action;
         }
     }
 

@@ -4,6 +4,7 @@
 //
 
 #import "SpliceKitCaptionPanelInternal.h"
+#import <float.h>
 
 #pragma mark - NSColor RGBA Helpers
 NSString *SpliceKitCaption_colorToFCPXML(NSColor *color) {
@@ -14,15 +15,22 @@ NSString *SpliceKitCaption_colorToFCPXML(NSColor *color) {
             rgb.redComponent, rgb.greenComponent, rgb.blueComponent, rgb.alphaComponent];
 }
 
+NSNumber *SpliceKitCaption_number(id value) {
+    if (![value isKindOfClass:[NSString class]]) return SpliceKit_jsonNumber(value);
+    NSScanner *scanner = [NSScanner scannerWithString:value];
+    double number;
+    return [scanner scanDouble:&number] && scanner.isAtEnd && isfinite(number) ? @(number) : nil;
+}
+
 static NSColor *SpliceKitCaption_colorFromString(NSString *str) {
-    if (!str || str.length == 0) return [NSColor whiteColor];
-    NSArray *parts = [str componentsSeparatedByString:@" "];
-    if (parts.count < 3) return [NSColor whiteColor];
-    CGFloat r = [parts[0] doubleValue];
-    CGFloat g = [parts[1] doubleValue];
-    CGFloat b = [parts[2] doubleValue];
-    CGFloat a = parts.count >= 4 ? [parts[3] doubleValue] : 1.0;
-    return [NSColor colorWithRed:r green:g blue:b alpha:a];
+    if (!str) return nil;
+    NSScanner *scanner = [NSScanner scannerWithString:str];
+    double r, g, b, a = 1;
+    if (![scanner scanDouble:&r] || ![scanner scanDouble:&g] || ![scanner scanDouble:&b] ||
+        (!scanner.isAtEnd && ![scanner scanDouble:&a]) || !scanner.isAtEnd ||
+        !isfinite(r) || !isfinite(g) || !isfinite(b) || !isfinite(a)) return nil;
+    return [NSColor colorWithSRGBRed:MIN(MAX(r, 0), 1) green:MIN(MAX(g, 0), 1)
+                                blue:MIN(MAX(b, 0), 1) alpha:MIN(MAX(a, 0), 1)];
 }
 
 NSString *SpliceKitCaption_escapeXML(NSString *str) {
@@ -57,19 +65,19 @@ NSDictionary *SpliceKitCaption_transcriptWordToDictionary(SpliceKitTranscriptWor
 SpliceKitTranscriptWord *SpliceKitCaption_transcriptWordFromDictionary(NSDictionary *dict) {
     if (![dict isKindOfClass:[NSDictionary class]]) return nil;
     SpliceKitTranscriptWord *word = [[SpliceKitTranscriptWord alloc] init];
-    word.text = dict[@"text"] ?: @"";
-    word.startTime = [dict[@"startTime"] doubleValue];
-    word.duration = [dict[@"duration"] doubleValue];
-    word.endTime = [dict[@"endTime"] doubleValue];
-    if (word.endTime <= word.startTime) word.endTime = word.startTime + word.duration;
-    word.confidence = [dict[@"confidence"] doubleValue];
-    word.wordIndex = [dict[@"index"] unsignedIntegerValue];
-    word.speaker = dict[@"speaker"] ?: @"Unknown";
-    word.clipHandle = dict[@"clipHandle"];
-    word.clipTimelineStart = [dict[@"clipTimelineStart"] doubleValue];
-    word.sourceMediaOffset = [dict[@"sourceMediaOffset"] doubleValue];
-    word.sourceMediaTime = [dict[@"sourceMediaTime"] doubleValue];
-    word.sourceMediaPath = dict[@"sourceMediaPath"];
+    word.text = SpliceKit_jsonString(dict[@"text"]) ?: SpliceKit_jsonString(dict[@"word"]) ?: @"";
+    word.startTime = SpliceKitCaption_number(dict[@"startTime"]).doubleValue;
+    word.duration = SpliceKitCaption_number(dict[@"duration"]).doubleValue;
+    NSNumber *end = SpliceKitCaption_number(dict[@"endTime"]);
+    word.endTime = end && end.doubleValue > word.startTime ? end.doubleValue : word.startTime + word.duration;
+    word.confidence = SpliceKitCaption_number(dict[@"confidence"]).doubleValue;
+    word.wordIndex = SpliceKitCaption_number(dict[@"index"]).unsignedIntegerValue;
+    word.speaker = SpliceKit_jsonString(dict[@"speaker"]) ?: @"Unknown";
+    word.clipHandle = SpliceKit_jsonString(dict[@"clipHandle"]);
+    word.clipTimelineStart = SpliceKitCaption_number(dict[@"clipTimelineStart"]).doubleValue;
+    word.sourceMediaOffset = SpliceKitCaption_number(dict[@"sourceMediaOffset"]).doubleValue;
+    word.sourceMediaTime = SpliceKitCaption_number(dict[@"sourceMediaTime"]).doubleValue;
+    word.sourceMediaPath = SpliceKit_jsonString(dict[@"sourceMediaPath"]);
     return word;
 }
 
@@ -195,31 +203,42 @@ static SpliceKitCaptionAnimation SpliceKitCaption_animationFromName(NSString *na
     return d;
 }
 
-+ (instancetype)fromDictionary:(NSDictionary *)dict {
++ (instancetype)fromDictionary:(NSDictionary *)dict error:(NSString **)error {
     SpliceKitCaptionStyle *s = [[SpliceKitCaptionStyle alloc] init];
-    if (dict[@"name"]) s.name = dict[@"name"];
-    if (dict[@"presetID"]) s.presetID = dict[@"presetID"];
-    if (dict[@"font"]) s.font = dict[@"font"];
-    if (dict[@"fontSize"]) s.fontSize = [dict[@"fontSize"] doubleValue];
-    if (dict[@"fontFace"]) s.fontFace = dict[@"fontFace"];
-    if (dict[@"textColor"]) s.textColor = SpliceKitCaption_colorFromString(dict[@"textColor"]);
-    if (dict[@"highlightColor"] && dict[@"highlightColor"] != [NSNull null])
-        s.highlightColor = SpliceKitCaption_colorFromString(dict[@"highlightColor"]);
-    if (dict[@"outlineColor"]) s.outlineColor = SpliceKitCaption_colorFromString(dict[@"outlineColor"]);
-    if (dict[@"outlineWidth"]) s.outlineWidth = [dict[@"outlineWidth"] doubleValue];
-    if (dict[@"shadowColor"]) s.shadowColor = SpliceKitCaption_colorFromString(dict[@"shadowColor"]);
-    if (dict[@"shadowBlurRadius"]) s.shadowBlurRadius = [dict[@"shadowBlurRadius"] doubleValue];
-    if (dict[@"shadowOffsetX"]) s.shadowOffsetX = [dict[@"shadowOffsetX"] doubleValue];
-    if (dict[@"shadowOffsetY"]) s.shadowOffsetY = [dict[@"shadowOffsetY"] doubleValue];
-    if (dict[@"backgroundColor"] && dict[@"backgroundColor"] != [NSNull null])
-        s.backgroundColor = SpliceKitCaption_colorFromString(dict[@"backgroundColor"]);
-    if (dict[@"backgroundPadding"]) s.backgroundPadding = [dict[@"backgroundPadding"] doubleValue];
-    if (dict[@"position"]) s.position = SpliceKitCaption_positionFromName(dict[@"position"]);
-    if (dict[@"customYOffset"]) s.customYOffset = [dict[@"customYOffset"] doubleValue];
-    if (dict[@"animation"]) s.animation = SpliceKitCaption_animationFromName(dict[@"animation"]);
-    if (dict[@"animationDuration"]) s.animationDuration = [dict[@"animationDuration"] doubleValue];
-    if (dict[@"allCaps"]) s.allCaps = [dict[@"allCaps"] boolValue];
-    if (dict[@"wordByWordHighlight"]) s.wordByWordHighlight = [dict[@"wordByWordHighlight"] boolValue];
+    for (NSString *key in @[@"name", @"presetID", @"font", @"fontFace", @"position", @"animation"]) {
+        if (!dict[key]) continue;
+        NSString *value = SpliceKit_jsonString(dict[key]);
+        if (!value) {
+            if (error) { *error = [key stringByAppendingString:@" must be a string"]; return nil; }
+        } else if ([key isEqualToString:@"position"]) s.position = SpliceKitCaption_positionFromName(value);
+        else if ([key isEqualToString:@"animation"]) s.animation = SpliceKitCaption_animationFromName(value);
+        else [s setValue:value forKey:key];
+    }
+    for (NSString *key in @[@"fontSize", @"outlineWidth", @"shadowBlurRadius", @"shadowOffsetX", @"shadowOffsetY",
+                            @"backgroundPadding", @"customYOffset", @"animationDuration"]) {
+        if (!dict[key]) continue;
+        NSNumber *value = SpliceKitCaption_number(dict[key]);
+        BOOL validSize = ![key isEqualToString:@"fontSize"] || (value.doubleValue > 0 && value.doubleValue <= INT_MAX);
+        if (value && fabs(value.doubleValue) <= FLT_MAX && validSize) [s setValue:value forKey:key];
+        else if (error) { *error = [key stringByAppendingString:@" must be a valid finite number"]; return nil; }
+    }
+    for (NSString *key in @[@"textColor", @"highlightColor", @"outlineColor", @"shadowColor", @"backgroundColor"]) {
+        id value = dict[key];
+        if (!value) continue;
+        if (value == [NSNull null] && ([key isEqualToString:@"highlightColor"] || [key isEqualToString:@"backgroundColor"])) {
+            [s setValue:nil forKey:key];
+            continue;
+        }
+        NSColor *color = SpliceKitCaption_colorFromString(SpliceKit_jsonString(value));
+        if (color) [s setValue:color forKey:key];
+        else if (error) { *error = [key stringByAppendingString:@" must be an RGB or RGBA string"]; return nil; }
+    }
+    for (NSString *key in @[@"allCaps", @"wordByWordHighlight"]) {
+        id value = dict[key];
+        if (!value) continue;
+        if (SpliceKit_jsonNumber(value) || SpliceKit_jsonString(value)) [s setValue:@([value boolValue]) forKey:key];
+        else if (error) { *error = [key stringByAppendingString:@" must be a boolean"]; return nil; }
+    }
     return s;
 }
 

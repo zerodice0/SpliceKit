@@ -10,25 +10,34 @@ PORT = 9876
 _id = 0
 
 
-def rpc(method, params=None, timeout=10):
-    """Send a JSON-RPC request and return the parsed response."""
+def connect(timeout=10):
+    return socket.create_connection((HOST, PORT), timeout=timeout)
+
+
+def rpc(method, params=None, timeout=10, sock=None):
+    """Send a JSON-RPC request, on its own connection unless `sock` is given."""
     global _id
     _id += 1
     req = {"jsonrpc": "2.0", "method": method, "id": _id}
     if params:
         req["params"] = params
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(timeout)
-    s.connect((HOST, PORT))
-    s.sendall((json.dumps(req) + "\n").encode())
-    data = b""
-    while b"\n" not in data:
-        chunk = s.recv(65536)
-        if not chunk:
-            break
-        data += chunk
-    s.close()
-    return json.loads(data.decode().strip())
+    s = sock or connect(timeout)
+    try:
+        s.sendall((json.dumps(req) + "\n").encode())
+        data = b""
+        while True:
+            while b"\n" in data:
+                line, data = data.split(b"\n", 1)
+                reply = json.loads(line)
+                if reply.get("id") == _id:  # events have no id
+                    return reply
+            chunk = s.recv(65536)
+            if not chunk:
+                raise ConnectionError(f"{method}: connection closed without a reply")
+            data += chunk
+    finally:
+        if not sock:
+            s.close()
 
 
 # ── Test helpers ────────────────────────────────────────────

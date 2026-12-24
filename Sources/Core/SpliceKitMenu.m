@@ -80,12 +80,11 @@
 
 - (void)toggleImmersiveViewer:(id)sender {
     SpliceKitImmersivePreviewPanel *panel = [SpliceKitImmersivePreviewPanel sharedPanel];
-
-    NSError *error = nil;
-    if (![panel showInViewerForCurrentSelection:&error]) {
+    [panel showInViewerForCurrentSelectionWithCompletion:^(BOOL shown, NSError *error) {
+        if (shown) return;
         SpliceKit_log(@"[ImmersiveViewer] native FCP viewer show failed: %@", error.localizedDescription ?: @"unknown error");
         NSBeep();
-    }
+    }];
 }
 
 - (void)toggleVisionProPanel:(id)sender {

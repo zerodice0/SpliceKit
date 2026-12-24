@@ -331,7 +331,7 @@
 
 #pragma mark - Refresh
 - (void)stateDidChange:(NSNotification *)note {
-    dispatch_async(dispatch_get_main_queue(), ^{ [self refreshFromModel]; });
+    [self refreshFromModel];
 }
 
 #pragma mark - Window delegate

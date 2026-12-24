@@ -109,20 +109,17 @@
                     @"        if isinstance(item, otio.schema.Timeline):\n"
                     @"            timeline = item\n"
                     @"            break\n"
-                    @"otio.adapters.write_to_file(timeline, dst_path)\n"
-                    @"print('OK')\n";
+                    @"otio.adapters.write_to_file(timeline, dst_path)\n";
 
                 NSTask *task = [[NSTask alloc] init];
                 task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/env"];
                 task.arguments = @[@"python3", @"-c", pyScript, tmpFcpxml, outPath];
-                NSPipe *outPipe = [NSPipe pipe];
-                NSPipe *errPipe = [NSPipe pipe];
-                task.standardOutput = outPipe;
-                task.standardError = errPipe;
+                NSPipe *output = [NSPipe pipe];
+                task.standardOutput = output;
+                task.standardError = output;
 
                 NSError *err = nil;
-                [task launchAndReturnError:&err];
-                if (err) {
+                if (![task launchAndReturnError:&err]) {
                     SpliceKit_log(@"[OTIO] Export launch error: %@", err);
                     [[NSFileManager defaultManager] removeItemAtPath:tmpFcpxml error:nil];
                     dispatch_async(dispatch_get_main_queue(), ^{
@@ -134,19 +131,17 @@
                     });
                     return;
                 }
+                NSData *data = [output.fileHandleForReading readDataToEndOfFileAndReturnError:nil];
                 [task waitUntilExit];
-
-                NSString *stdoutStr = [[NSString alloc] initWithData:[outPipe.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding];
-                NSString *stderrStr = [[NSString alloc] initWithData:[errPipe.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding];
-
                 [[NSFileManager defaultManager] removeItemAtPath:tmpFcpxml error:nil];
 
-                if (task.terminationStatus != 0 || ![stdoutStr containsString:@"OK"]) {
-                    SpliceKit_log(@"[OTIO] Export error: %@", stderrStr);
+                if (task.terminationStatus != 0) {
+                    NSString *message = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+                    SpliceKit_log(@"[OTIO] Export error: %@", message);
                     dispatch_async(dispatch_get_main_queue(), ^{
                         NSAlert *alert = [[NSAlert alloc] init];
                         alert.messageText = @"Export Failed";
-                        alert.informativeText = stderrStr.length > 0 ? stderrStr : @"Unknown error during OTIO conversion";
+                        alert.informativeText = message.length > 0 ? message : @"Unknown error during OTIO conversion";
                         alert.alertStyle = NSAlertStyleWarning;
                         [alert addButtonWithTitle:@"OK"];
                         [alert runModal];
@@ -270,20 +265,17 @@
                 @"            break\n"
                 @"xml = otio.adapters.write_to_string(timeline, pick_fcpx_adapter())\n"
                 @"with open(dst_path, 'w', encoding='utf-8') as fh:\n"
-                @"    fh.write(xml)\n"
-                @"print('OK')\n";
+                @"    fh.write(xml)\n";
 
             NSTask *task = [[NSTask alloc] init];
             task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/env"];
             task.arguments = @[@"python3", @"-c", pyScript, inPath, tmpPath];
-            NSPipe *outPipe = [NSPipe pipe];
-            NSPipe *errPipe = [NSPipe pipe];
-            task.standardOutput = outPipe;
-            task.standardError = errPipe;
+            NSPipe *output = [NSPipe pipe];
+            task.standardOutput = output;
+            task.standardError = output;
 
             NSError *launchErr = nil;
-            [task launchAndReturnError:&launchErr];
-            if (launchErr) {
+            if (![task launchAndReturnError:&launchErr]) {
                 SpliceKit_log(@"[OTIO] Import launch error: %@", launchErr.localizedDescription);
                 dispatch_async(dispatch_get_main_queue(), ^{
                     NSAlert *alert = [[NSAlert alloc] init];
@@ -296,17 +288,16 @@
                 return;
             }
 
+            NSData *data = [output.fileHandleForReading readDataToEndOfFileAndReturnError:nil];
             [task waitUntilExit];
-            NSString *stdoutStr = [[NSString alloc] initWithData:[outPipe.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding];
-            NSString *stderrStr = [[NSString alloc] initWithData:[errPipe.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding];
-
-            if (task.terminationStatus != 0 || ![stdoutStr containsString:@"OK"]) {
+            if (task.terminationStatus != 0) {
+                NSString *message = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
                 [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
-                SpliceKit_log(@"[OTIO] Import conversion error: %@", stderrStr);
+                SpliceKit_log(@"[OTIO] Import conversion error: %@", message);
                 dispatch_async(dispatch_get_main_queue(), ^{
                     NSAlert *alert = [[NSAlert alloc] init];
                     alert.messageText = @"Import Failed";
-                    alert.informativeText = stderrStr.length > 0 ? stderrStr : @"Unknown error during OTIO conversion";
+                    alert.informativeText = message.length > 0 ? message : @"Unknown error during OTIO conversion";
                     alert.alertStyle = NSAlertStyleWarning;
                     [alert addButtonWithTitle:@"OK"];
                     [alert runModal];

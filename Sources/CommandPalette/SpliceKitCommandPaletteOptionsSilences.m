@@ -37,7 +37,7 @@
 }
 
 - (void)showSilenceOptionsPanel {
-    dispatch_async(dispatch_get_main_queue(), ^{
+    SpliceKit_executeOnMainThreadAsync(^{
         // Build options panel
         NSPanel *opts = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 380, 320)
             styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
@@ -146,11 +146,11 @@
 - (void)performRemoveSilencesWithThreshold:(NSString *)threshold minDuration:(double)minDuration padding:(double)padding {
     NSPanel *hud = [self showProcessingHUD:@"Analyzing audio for silences..."];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        @autoreleasepool {
+        @try {
             NSString *detector = [self findSilenceDetector];
             if (!detector) {
                 [self dismissProcessingHUD:hud];
-                dispatch_async(dispatch_get_main_queue(), ^{
+                SpliceKit_executeOnMainThreadAsync(^{
                     NSAlert *a = [[NSAlert alloc] init];
                     a.messageText = @"Silence Detector Not Found";
                     a.informativeText = @"Re-run the SpliceKit patcher to install tools, or build from source with 'make tools'.";
@@ -208,7 +208,7 @@
 
             if (!itemCount) {
                 [self dismissProcessingHUD:hud];
-                dispatch_async(dispatch_get_main_queue(), ^{
+                SpliceKit_executeOnMainThreadAsync(^{
                     NSAlert *a = [[NSAlert alloc] init];
                     a.messageText = @"No Clips in Timeline";
                     [a runModal];
@@ -267,7 +267,7 @@
 
             if (!silRanges.count) {
                 [self dismissProcessingHUD:hud];
-                dispatch_async(dispatch_get_main_queue(), ^{
+                SpliceKit_executeOnMainThreadAsync(^{
                     NSAlert *a = [[NSAlert alloc] init];
                     a.messageText = @"No Silences Found";
                     a.informativeText = [NSString stringWithFormat:
@@ -278,22 +278,26 @@
                 return;
             }
 
-            __block NSDictionary *edit = nil;
-            dispatch_sync(dispatch_get_main_queue(), ^{
-                id currentTimeline = SpliceKit_getActiveTimelineModule();
-                id currentRoot = ((id (*)(id, SEL))objc_msgSend)(currentTimeline, @selector(rootItem));
-                if (currentTimeline != timeline || currentRoot != root) {
-                    edit = @{@"error": @"The active storyline changed during silence analysis."};
-                    return;
+            __block NSDictionary *edit = @{@"error": @"Final Cut Pro is busy and did not start the edit."};
+            SpliceKit_executeOnMainThread(^{
+                @try {
+                    id currentTimeline = SpliceKit_getActiveTimelineModule();
+                    id currentRoot = ((id (*)(id, SEL))objc_msgSend)(currentTimeline, @selector(rootItem));
+                    if (currentTimeline != timeline || currentRoot != root) {
+                        edit = @{@"error": @"The active storyline changed during silence analysis."};
+                        return;
+                    }
+                    edit = SpliceKitTranscript_deleteTimelineSilenceRanges(timeline, silRanges);
+                } @catch (NSException *e) {
+                    edit = @{@"error": e.reason ?: e.name};
                 }
-                edit = SpliceKitTranscript_deleteTimelineSilenceRanges(timeline, silRanges);
             });
 
             [self dismissProcessingHUD:hud];
             NSInteger done = [edit[@"deletedCount"] integerValue], total = silRanges.count;
             double totSil = [edit[@"timeRemoved"] doubleValue];
             NSString *failure = edit[@"error"];
-            dispatch_async(dispatch_get_main_queue(), ^{
+            SpliceKit_executeOnMainThreadAsync(^{
                 NSAlert *a = [[NSAlert alloc] init];
                 a.messageText = totSil > 0 ? @"Silences Removed" : @"Silences Not Removed";
                 NSMutableString *message = [NSMutableString stringWithFormat:
@@ -305,6 +309,9 @@
                 a.alertStyle = failure ? NSAlertStyleWarning : NSAlertStyleInformational;
                 [a runModal];
             });
+        } @catch (NSException *e) {
+            [self dismissProcessingHUD:hud];
+            [self showSimpleAlertWithTitle:@"Silences Not Removed" message:e.reason ?: e.name];
         }
     });
 }

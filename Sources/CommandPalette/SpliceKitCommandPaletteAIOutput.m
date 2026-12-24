@@ -243,13 +243,17 @@
 
     NSMutableArray *result = [NSMutableArray array];
 
-    for (NSDictionary *act in actions) {
-        if (![act isKindOfClass:[NSDictionary class]]) continue;
+    for (NSDictionary *item in actions) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSMutableDictionary *act = [item mutableCopy];
+        [act removeObjectsForKeys:[act allKeysForObject:NSNull.null]];
 
-        NSMutableDictionary *fixed = [act mutableCopy];
-        NSString *type = fixed[@"type"];
-        NSString *action = fixed[@"action"];
-        NSString *name = fixed[@"name"];
+        NSString *type = SpliceKit_jsonString(act[@"type"] ?: @"timeline");
+        NSString *action = SpliceKit_jsonString(act[@"action"]);
+        NSString *name = SpliceKit_jsonString(act[@"name"]);
+        if (!type.length || (act[@"action"] && !action) || (act[@"name"] && !name)) continue;
+
+        NSMutableDictionary *fixed = act;
 
         // Fix 1: timeline action with "name" field that matches a transition name
         if ([type isEqualToString:@"timeline"] && [action isEqualToString:@"addTransition"] && name) {
@@ -285,7 +289,7 @@
             SpliceKit_log(@"[AppleAI-fix] timeline.%@ -> transition(%@)", action, transName);
         }
         // Fix 6: invalid action type (e.g. "audio" instead of "timeline")
-        else if (type && ![type isEqualToString:@"timeline"] && ![type isEqualToString:@"playback"]
+        else if (![type isEqualToString:@"timeline"] && ![type isEqualToString:@"playback"]
                  && ![type isEqualToString:@"seek"] && ![type isEqualToString:@"effect"]
                  && ![type isEqualToString:@"transition"] && ![type isEqualToString:@"repeat_pattern"]
                  && ![type isEqualToString:@"scene_detect"] && ![type isEqualToString:@"scene_markers"]) {
@@ -310,9 +314,11 @@
             SpliceKit_log(@"[AppleAI-fix] playback.%@ -> playback.playPause", action);
         }
 
+        if (!FCPPaletteActionIsValid(fixed)) continue;
+
         // Fix 8: drop invalid timeline actions (not in known set and not a hallucination we mapped)
-        if ([fixed[@"type"] isEqualToString:@"timeline"] && fixed[@"action"]
-            && ![validTimelineActions containsObject:fixed[@"action"]]) {
+        if ([(fixed[@"type"] ?: @"timeline") isEqualToString:@"timeline"] &&
+            ![validTimelineActions containsObject:fixed[@"action"]]) {
             SpliceKit_log(@"[AppleAI-fix] dropping invalid timeline.%@", fixed[@"action"]);
             continue; // skip this action entirely
         }

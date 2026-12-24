@@ -5,320 +5,145 @@
 
 #import "SpliceKitMixerBusRPCInternal.h"
 
-NSDictionary *SpliceKit_handleMixerSetBusEffectEnabled(NSDictionary *params) {
-    NSNumber *effectIndexNumber = [params[@"effectIndex"] isKindOfClass:[NSNumber class]] ? params[@"effectIndex"] : nil;
-    NSString *busEffectID = [params[@"busEffectID"] isKindOfClass:[NSString class]] ? params[@"busEffectID"] : @"";
-    if (!effectIndexNumber && busEffectID.length == 0) return @{@"error": @"effectIndex or busEffectID parameter required"};
-    if (!params[@"enabled"]) return @{@"error": @"enabled parameter required"};
-    NSInteger effectIndex = effectIndexNumber ? [effectIndexNumber integerValue] : NSNotFound;
-    BOOL enabled = [params[@"enabled"] boolValue];
-    BOOL allowObjectFallback = [params[@"allowObjectFallback"] boolValue];
+static NSMutableArray<NSDictionary *> *SpliceKit_mixerManagedEffectChanges(NSMutableDictionary *entry, id sequence) {
+    NSMutableArray *changes = [NSMutableArray array];
+    for (id object in SpliceKit_mixerTrackedBusObjects(entry)) {
+        if (!SpliceKit_mixerBusObjectIsOnSequence(object, sequence)) continue;
+        id stack = nil;
+        id effect = SpliceKit_mixerTrackedEffectForObject(entry, object, &stack, NULL);
+        if (effect) [changes addObject:@{@"object": object, @"effectStack": stack, @"effect": effect}];
+    }
+    return changes;
+}
+
+static NSDictionary *SpliceKit_mixerChangeBusEffect(NSDictionary *params, NSNumber *enabled) {
+    NSString *busEffectID = SpliceKit_jsonString(params[@"busEffectID"]);
+    NSString *effectHandle = SpliceKit_jsonString(params[@"effectHandle"]);
+    NSNumber *effectIndexNumber = SpliceKit_jsonNumber(params[@"effectIndex"]);
+    if ((params[@"busEffectID"] && !busEffectID.length) || (params[@"effectHandle"] && !effectHandle.length) ||
+        (params[@"effectIndex"] && (!effectIndexNumber || effectIndexNumber.doubleValue < 0 ||
+            effectIndexNumber.doubleValue >= (double)NSIntegerMax ||
+            effectIndexNumber.doubleValue != floor(effectIndexNumber.doubleValue)))) {
+        return @{@"error": @"Invalid bus effect ID, handle, or index"};
+    }
+    if (!effectIndexNumber && !effectHandle.length && !busEffectID.length) {
+        return @{@"error": @"effectIndex, effectHandle, or busEffectID parameter required"};
+    }
+    NSNumber *fallback = SpliceKit_jsonNumber(params[@"allowObjectFallback"]);
+    if (params[@"allowObjectFallback"] && !fallback) return @{@"error": @"allowObjectFallback must be a Boolean"};
+    NSInteger effectIndex = effectIndexNumber ? effectIndexNumber.integerValue : NSNotFound;
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
         @try {
+            id sequence = nil, root = nil;
+            NSMutableArray *allClips = nil;
+            NSMutableOrderedSet *roleOrder = nil;
+            NSString *error = nil;
+            if (!SpliceKit_mixerBuildRoleSnapshot(SpliceKit_getActiveTimelineModule(), &sequence, &root,
+                                                  &allClips, &roleOrder, &error)) {
+                result = @{@"error": error ?: @"Unable to inspect mixer roles"};
+                return;
+            }
+            NSString *scope = SpliceKit_mixerManagedBusScopeKey(sequence, root);
+            SpliceKit_mixerAddManagedBusRolesToRoleOrder(roleOrder, scope);
             NSString *role = nil;
             NSInteger index = NSNotFound;
-            NSArray<NSDictionary *> *busTargets = nil;
-            NSString *error = nil;
-            id handleEffect = nil;
-            id handleStack = nil;
-            NSInteger handleEffectIndex = NSNotFound;
+            NSUInteger managedIndex = NSNotFound;
+            NSMutableDictionary *entry = nil;
+            id effect = nil, stack = nil;
+            NSInteger resolvedIndex = NSNotFound;
             if (busEffectID.length > 0) {
-                NSString *managedRole = nil;
-                NSUInteger managedIndex = NSNotFound;
-                NSMutableDictionary *entry = SpliceKit_mixerManagedBusEntryForID(busEffectID, &managedRole, &managedIndex);
+                entry = SpliceKit_mixerManagedBusEntryForID(busEffectID, &role, &managedIndex);
                 if (!entry) {
                     result = @{@"error": @"Managed bus effect not found", @"busEffectID": busEffectID};
                     return;
                 }
-
-                entry[@"enabled"] = @(enabled);
-                NSMutableArray *updated = [NSMutableArray array];
-                NSString *managedTargetError = nil;
-                NSArray<NSDictionary *> *managedTargets = SpliceKit_mixerCurrentBusTargetsForManagedEntry(
-                    entry, managedRole, allowObjectFallback, &managedTargetError);
-                if (!managedTargets) {
-                    result = @{@"error": managedTargetError ?: @"Unable to resolve managed bus targets"};
-                    return;
-                }
-
-                for (NSDictionary *target in managedTargets) {
-                    id object = target[@"object"];
-                    id stack = nil;
-                    NSInteger trackedIndex = NSNotFound;
-                    id effect = SpliceKit_mixerTrackedEffectForObject(entry, object, &stack, &trackedIndex);
-                    if (!effect || !stack) continue;
-                    if (SpliceKit_mixerSetEffectEnabledInStack(effect, stack, enabled)) {
-                        [updated addObject:SpliceKit_mixerBusTargetSummary(object, stack)];
-                    }
-                }
-
-                result = @{
-                    @"ok": @YES,
-                    @"role": managedRole ?: @"",
-                    @"index": managedIndex == NSNotFound ? @(-1) : @(managedIndex),
-                    @"busEffectID": busEffectID,
-                    @"enabled": @(enabled),
-                    @"busObjectCount": @(updated.count),
-                    @"targets": updated,
-                };
-                return;
-            }
-
-            if (SpliceKit_mixerResolveEffectHandleParams(params, &handleEffect, &handleStack, &handleEffectIndex, &error)) {
-                if (!handleEffect || !handleStack) {
+            } else if (SpliceKit_mixerResolveEffectHandleParams(params, &effect, &stack, &resolvedIndex, &error)) {
+                if (!effect || !stack) {
                     result = @{@"error": error ?: @"Unable to resolve mixer bus effect handle"};
                     return;
                 }
-
-                if (!SpliceKit_mixerSetEffectEnabledInStack(handleEffect, handleStack, enabled)) {
-                    result = @{@"error": @"Resolved effect does not support enabling/disabling"};
+            } else {
+                role = SpliceKit_mixerRoleFromParams(params, roleOrder, &index);
+                if (!role.length) {
+                    result = @{@"error": @"role or index parameter required"};
                     return;
                 }
-
-                result = @{
-                    @"ok": @YES,
-                    @"effectIndex": @(handleEffectIndex),
-                    @"enabled": @(enabled),
-                    @"busObjectCount": @1,
-                    @"effect": SpliceKit_mixerEffectSummary(handleEffect,
-                                                            handleEffectIndex == NSNotFound ? 0 : (NSUInteger)handleEffectIndex),
-                    @"targets": @[SpliceKit_mixerBusTargetSummary(nil, handleStack)],
-                };
-                return;
+                entry = SpliceKit_mixerManagedBusEntryForRoleDisplayIndex(role, effectIndex, &managedIndex);
             }
 
-            if (!SpliceKit_mixerBusTargetsFromParams(params, allowObjectFallback, &role, &index, &busTargets, &error)) {
-                result = @{@"error": error ?: @"Unable to resolve mixer bus"};
-                return;
-            }
-
-            NSUInteger managedIndex = NSNotFound;
-            NSMutableDictionary *managedEntry = SpliceKit_mixerManagedBusEntryForRoleDisplayIndex(role, effectIndex, &managedIndex);
-            if (managedEntry) {
-                managedEntry[@"enabled"] = @(enabled);
-                NSMutableArray *updated = [NSMutableArray array];
-                NSString *managedTargetError = nil;
-                NSArray<NSDictionary *> *managedTargets = SpliceKit_mixerCurrentBusTargetsForManagedEntry(
-                    managedEntry, role, allowObjectFallback, &managedTargetError);
-                if (!managedTargets) {
-                    result = @{@"error": managedTargetError ?: @"Unable to resolve managed bus targets"};
+            NSArray<NSDictionary *> *changes = nil;
+            if (entry) {
+                if (![entry[@"scopeKey"] isEqualToString:scope]) {
+                    result = @{@"error": @"Managed bus effect belongs to a different timeline"};
                     return;
                 }
-
-                for (NSDictionary *target in managedTargets) {
-                    id object = target[@"object"];
-                    id stack = nil;
-                    NSInteger trackedIndex = NSNotFound;
-                    id effect = SpliceKit_mixerTrackedEffectForObject(managedEntry, object, &stack, &trackedIndex);
-                    if (!effect || !stack) continue;
-                    if (SpliceKit_mixerSetEffectEnabledInStack(effect, stack, enabled)) {
-                        [updated addObject:SpliceKit_mixerBusTargetSummary(object, stack)];
-                    }
+                changes = SpliceKit_mixerManagedEffectChanges(entry, sequence);
+            } else if (effect) {
+                changes = @[@{@"effect": effect, @"effectStack": stack}];
+            } else {
+                NSArray *objects = SpliceKit_mixerObjectsForRole(allClips, role);
+                NSMutableArray *indexed = [NSMutableArray array];
+                for (NSDictionary *target in SpliceKit_mixerBusTargetsForRoleObjects(objects, fallback.boolValue)) {
+                    id targetStack = target[@"effectStack"];
+                    id targetEffect = SpliceKit_mixerEffectAtIndex(targetStack, effectIndex);
+                    if (targetEffect) [indexed addObject:@{@"effect": targetEffect, @"effectStack": targetStack,
+                                                          @"object": target[@"object"]}];
                 }
-
-                result = @{
-                    @"ok": @YES,
-                    @"role": role ?: @"",
-                    @"index": managedIndex == NSNotFound ? @(-1) : @(managedIndex),
-                    @"busEffectID": [managedEntry[@"busEffectID"] isKindOfClass:[NSString class]] ? managedEntry[@"busEffectID"] : @"",
-                    @"enabled": @(enabled),
-                    @"busObjectCount": @(updated.count),
-                    @"targets": updated,
-                };
-                return;
+                if (indexed.count == 0) {
+                    result = @{@"error": @"No bus effect found at that index", @"effectIndex": @(effectIndex)};
+                    return;
+                }
+                changes = indexed;
             }
 
-            NSMutableArray *updated = [NSMutableArray array];
-            for (NSDictionary *target in busTargets) {
-                id stack = target[@"effectStack"];
-                id effect = SpliceKit_mixerEffectAtIndex(stack, effectIndex);
-                if (!stack || !effect) continue;
-
-                if (SpliceKit_mixerSetEffectEnabledInStack(effect, stack, enabled)) {
-                    [updated addObject:SpliceKit_mixerBusTargetSummary(target[@"object"], stack)];
+            error = SpliceKit_mixerMutateBusEffects(changes, enabled);
+            if (error) { result = @{@"error": error}; return; }
+            if (entry) {
+                if (enabled) {
+                    entry[@"enabled"] = enabled;
+                } else {
+                    [SpliceKit_mixerManagedBusEntriesForRole(role, NO) removeObjectIdenticalTo:entry];
+                    SpliceKit_mixerPruneManagedBusRole(role);
                 }
             }
+            SpliceKit_mixerReconcileManagedBusEffects(allClips, sequence, root);
+            if (entry && enabled) changes = SpliceKit_mixerManagedEffectChanges(entry, sequence);
 
-            if (updated.count == 0) {
-                result = @{@"error": @"No bus effect found at that index", @"effectIndex": @(effectIndex)};
-                return;
+            NSMutableArray *summaries = [NSMutableArray arrayWithCapacity:changes.count];
+            for (NSDictionary *change in changes) {
+                [summaries addObject:SpliceKit_mixerBusTargetSummary(change[@"object"], change[@"effectStack"])];
             }
-
-            result = @{
-                @"ok": @YES,
-                @"role": role,
-                @"index": @(index),
-                @"effectIndex": @(effectIndex),
-                @"enabled": @(enabled),
-                @"busObjectCount": @(updated.count),
-                @"targets": updated,
-            };
+            NSMutableDictionary *response = [@{@"ok": @YES, @"busObjectCount": @(summaries.count),
+                                               @"targets": summaries} mutableCopy];
+            if (enabled) response[@"enabled"] = enabled;
+            if (entry) {
+                response[@"role"] = role;
+                response[@"index"] = managedIndex == NSNotFound ? @(-1) : @(managedIndex);
+                response[@"busEffectID"] = entry[@"busEffectID"];
+            } else if (effect) {
+                response[@"effectIndex"] = @(resolvedIndex);
+                if (enabled) response[@"effect"] = SpliceKit_mixerEffectSummary(effect, (NSUInteger)resolvedIndex);
+            } else {
+                response[@"role"] = role;
+                response[@"index"] = @(index);
+                response[@"effectIndex"] = @(effectIndex);
+            }
+            result = response;
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
         }
     });
-    return result ?: @{@"error": @"Failed to set mixer bus effect enabled state"};
+    return result ?: @{@"error": @"Final Cut Pro did not change the mixer bus effect"};
+}
+
+NSDictionary *SpliceKit_handleMixerSetBusEffectEnabled(NSDictionary *params) {
+    NSNumber *enabled = SpliceKit_jsonNumber(params[@"enabled"]);
+    if (!enabled) return @{@"error": @"enabled parameter required (Boolean)"};
+    return SpliceKit_mixerChangeBusEffect(params, @(enabled.boolValue));
 }
 
 NSDictionary *SpliceKit_handleMixerRemoveBusEffect(NSDictionary *params) {
-    NSNumber *effectIndexNumber = [params[@"effectIndex"] isKindOfClass:[NSNumber class]] ? params[@"effectIndex"] : nil;
-    NSString *busEffectID = [params[@"busEffectID"] isKindOfClass:[NSString class]] ? params[@"busEffectID"] : @"";
-    if (!effectIndexNumber && busEffectID.length == 0) return @{@"error": @"effectIndex or busEffectID parameter required"};
-    NSInteger effectIndex = effectIndexNumber ? [effectIndexNumber integerValue] : NSNotFound;
-    BOOL allowObjectFallback = [params[@"allowObjectFallback"] boolValue];
-
-    __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
-        @try {
-            NSString *role = nil;
-            NSInteger index = NSNotFound;
-            NSArray<NSDictionary *> *busTargets = nil;
-            NSString *error = nil;
-            id handleEffect = nil;
-            id handleStack = nil;
-            NSInteger handleEffectIndex = NSNotFound;
-            if (busEffectID.length > 0) {
-                NSString *managedRole = nil;
-                NSUInteger managedIndex = NSNotFound;
-                NSMutableDictionary *entry = SpliceKit_mixerManagedBusEntryForID(busEffectID, &managedRole, &managedIndex);
-                if (!entry) {
-                    result = @{@"error": @"Managed bus effect not found", @"busEffectID": busEffectID};
-                    return;
-                }
-
-                NSMutableArray *updated = [NSMutableArray array];
-                NSString *managedTargetError = nil;
-                NSArray<NSDictionary *> *managedTargets = SpliceKit_mixerCurrentBusTargetsForManagedEntry(
-                    entry, managedRole, allowObjectFallback, &managedTargetError);
-                if (!managedTargets) {
-                    result = @{@"error": managedTargetError ?: @"Unable to resolve managed bus targets"};
-                    return;
-                }
-
-                for (NSDictionary *target in managedTargets) {
-                    id object = target[@"object"];
-                    id stack = nil;
-                    NSInteger trackedIndex = NSNotFound;
-                    id effect = SpliceKit_mixerTrackedEffectForObject(entry, object, &stack, &trackedIndex);
-                    if (stack && effect && trackedIndex != NSNotFound &&
-                        SpliceKit_mixerRemoveEffectFromStackAtIndex(stack, trackedIndex)) {
-                        [updated addObject:SpliceKit_mixerBusTargetSummary(object, stack)];
-                    }
-                    SpliceKit_mixerUpdateObjectAfterBusEffectMutation(object);
-                }
-
-                NSMutableArray *entries = SpliceKit_mixerManagedBusEntriesForRole(managedRole, NO);
-                [entries removeObject:entry];
-                SpliceKit_mixerPruneManagedBusRole(managedRole);
-
-                result = @{
-                    @"ok": @YES,
-                    @"role": managedRole ?: @"",
-                    @"index": managedIndex == NSNotFound ? @(-1) : @(managedIndex),
-                    @"busEffectID": busEffectID,
-                    @"busObjectCount": @(updated.count),
-                    @"targets": updated,
-                };
-                return;
-            }
-
-            if (SpliceKit_mixerResolveEffectHandleParams(params, &handleEffect, &handleStack, &handleEffectIndex, &error)) {
-                if (!handleEffect || !handleStack) {
-                    result = @{@"error": error ?: @"Unable to resolve mixer bus effect handle"};
-                    return;
-                }
-                if (handleEffectIndex == NSNotFound) {
-                    result = @{@"error": @"Unable to locate effect in its stack"};
-                    return;
-                }
-
-                if (!SpliceKit_mixerRemoveEffectFromStackAtIndex(handleStack, handleEffectIndex)) {
-                    result = @{@"error": @"Failed to remove resolved mixer bus effect"};
-                    return;
-                }
-
-                result = @{
-                    @"ok": @YES,
-                    @"effectIndex": @(handleEffectIndex),
-                    @"busObjectCount": @1,
-                    @"targets": @[SpliceKit_mixerBusTargetSummary(nil, handleStack)],
-                };
-                return;
-            }
-
-            if (!SpliceKit_mixerBusTargetsFromParams(params, allowObjectFallback, &role, &index, &busTargets, &error)) {
-                result = @{@"error": error ?: @"Unable to resolve mixer bus"};
-                return;
-            }
-
-            NSUInteger managedIndex = NSNotFound;
-            NSMutableDictionary *managedEntry = SpliceKit_mixerManagedBusEntryForRoleDisplayIndex(role, effectIndex, &managedIndex);
-            if (managedEntry) {
-                NSMutableArray *updated = [NSMutableArray array];
-                NSString *managedTargetError = nil;
-                NSArray<NSDictionary *> *managedTargets = SpliceKit_mixerCurrentBusTargetsForManagedEntry(
-                    managedEntry, role, allowObjectFallback, &managedTargetError);
-                if (!managedTargets) {
-                    result = @{@"error": managedTargetError ?: @"Unable to resolve managed bus targets"};
-                    return;
-                }
-
-                for (NSDictionary *target in managedTargets) {
-                    id object = target[@"object"];
-                    id stack = nil;
-                    NSInteger trackedIndex = NSNotFound;
-                    id effect = SpliceKit_mixerTrackedEffectForObject(managedEntry, object, &stack, &trackedIndex);
-                    if (stack && effect && trackedIndex != NSNotFound &&
-                        SpliceKit_mixerRemoveEffectFromStackAtIndex(stack, trackedIndex)) {
-                        [updated addObject:SpliceKit_mixerBusTargetSummary(object, stack)];
-                    }
-                    SpliceKit_mixerUpdateObjectAfterBusEffectMutation(object);
-                }
-
-                NSMutableArray *entries = SpliceKit_mixerManagedBusEntriesForRole(role, NO);
-                [entries removeObject:managedEntry];
-                SpliceKit_mixerPruneManagedBusRole(role);
-
-                result = @{
-                    @"ok": @YES,
-                    @"role": role ?: @"",
-                    @"index": managedIndex == NSNotFound ? @(-1) : @(managedIndex),
-                    @"busEffectID": [managedEntry[@"busEffectID"] isKindOfClass:[NSString class]] ? managedEntry[@"busEffectID"] : @"",
-                    @"busObjectCount": @(updated.count),
-                    @"targets": updated,
-                };
-                return;
-            }
-
-            NSMutableArray *updated = [NSMutableArray array];
-            for (NSDictionary *target in busTargets) {
-                id stack = target[@"effectStack"];
-                id effect = SpliceKit_mixerEffectAtIndex(stack, effectIndex);
-                if (!stack || !effect) continue;
-
-                if (SpliceKit_mixerRemoveEffectFromStackAtIndex(stack, effectIndex)) {
-                    [updated addObject:SpliceKit_mixerBusTargetSummary(target[@"object"], stack)];
-                }
-            }
-
-            if (updated.count == 0) {
-                result = @{@"error": @"No bus effect found at that index", @"effectIndex": @(effectIndex)};
-                return;
-            }
-
-            result = @{
-                @"ok": @YES,
-                @"role": role,
-                @"index": @(index),
-                @"effectIndex": @(effectIndex),
-                @"busObjectCount": @(updated.count),
-                @"targets": updated,
-            };
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
-        }
-    });
-    return result ?: @{@"error": @"Failed to remove mixer bus effect"};
+    return SpliceKit_mixerChangeBusEffect(params, nil);
 }

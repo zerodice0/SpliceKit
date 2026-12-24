@@ -3,76 +3,157 @@
 //  Sets mixer levels and manages fader undo transactions.
 //
 
-#import "SpliceKitServerInternal.h"
+#import "SpliceKitMixerRPCInternal.h"
 
-// mixer.setVolume — set volume on a specific channel handle
-NSDictionary *SpliceKit_handleMixerSetVolume(NSDictionary *params) {
-    NSString *handle = params[@"handle"];
-    if (!handle) return @{@"error": @"handle parameter required (volumeChannelHandle from mixer.getState)"};
+@interface SpliceKitMixerVolumeDrag : NSObject
+@property(nonatomic, copy) NSString *stackHandle;
+@property(nonatomic, strong) id channel;
+@property(nonatomic) double linear;
+@property(nonatomic) double lastCommittedLinear;
+@property(nonatomic, strong) NSTimer *timer;
+@property(nonatomic) NSTimeInterval timerDue;
+@property(nonatomic) NSTimeInterval expiresAt;
+@property(nonatomic) NSTimeInterval lastChange;
+@property(nonatomic) NSTimeInterval lastCommit;
+@end
 
-    // Accept either dB or linear
-    NSNumber *dbVal = params[@"volumeDB"];
-    NSNumber *linearVal = params[@"volumeLinear"];
-    if (!dbVal && !linearVal) return @{@"error": @"volumeDB or volumeLinear parameter required"};
+@implementation SpliceKitMixerVolumeDrag
+@end
 
-    double linear;
-    if (linearVal) {
-        linear = [linearVal doubleValue];
-    } else {
-        double db = [dbVal doubleValue];
-        linear = (db <= -144.0) ? 0.0 : pow(10.0, db / 20.0);
+// Main-thread state only. No native edit survives an RPC.
+static NSMutableDictionary<NSString *, SpliceKitMixerVolumeDrag *> *sMixerVolumeDrags;
+static const NSTimeInterval kMixerDragIdleSeconds = 3.0;
+static const NSTimeInterval kMixerDragLifetime = 10.0 * 60.0;
+const NSTimeInterval SpliceKit_mixerLiveVolumeInterval = 0.1;
+static NSString * const kMixerInvalidVolume = @"volumeDB or volumeLinear must be a finite number";
+static NSString * const kMixerStaleChannel = @"Volume channel is not on the active timeline. Call mixer.getState to refresh.";
+
+static double SpliceKit_mixerRequestedVolume(id params, double floorDB, double maximum) {
+    if (![params isKindOfClass:[NSDictionary class]]) return NAN;
+    id rawLinear = params[@"volumeLinear"];
+    NSNumber *number = SpliceKit_jsonNumber(rawLinear ?: params[@"volumeDB"]);
+    if (!number) return NAN;
+    double value = number.doubleValue;
+    if (!rawLinear) value = value <= floorDB ? 0.0 : pow(10.0, value / 20.0);
+    return fmin(maximum, fmax(0.0, value));
+}
+
+static NSDictionary *SpliceKit_mixerVolumeResult(double linear) {
+    if (!isfinite(linear)) linear = 0;
+    return @{@"ok": @YES, @"volumeLinear": @(linear),
+             @"volumeDB": SpliceKit_mixerJSONDBNumberFromLinear(linear, -96.0)};
+}
+
+static NSString *SpliceKit_commitMixerVolume(id channel, double linear) {
+    return SpliceKit_performTimelineEdit(@"Adjust Volume", ^NSString *(id timeline, id sequence, id root) {
+        if (!SpliceKit_mixerVolumeClipForChannel(channel, sequence)) return kMixerStaleChannel;
+        return SpliceKit_mixerSetStaticChannelValue(channel, linear) ? nil : @"Failed to set channel value";
+    });
+}
+
+static NSString *SpliceKit_commitPendingMixerVolumeDrag(SpliceKitMixerVolumeDrag *drag) {
+    double linear = drag.linear;
+    if (isnan(linear) || linear == drag.lastCommittedLinear) return nil;
+    NSString *error = SpliceKit_commitMixerVolume(drag.channel, linear);
+    if (!error) {
+        drag.lastCommittedLinear = linear;
+        drag.lastCommit = NSProcessInfo.processInfo.systemUptime;
     }
+    return error;
+}
 
-    // Clamp to FCP's valid range (0.0 to ~12 dB = ~3.98)
-    if (linear < 0.0) linear = 0.0;
-    if (linear > 3.98) linear = 3.98;
+static NSString *SpliceKit_finishMixerVolumeDrag(SpliceKitMixerVolumeDrag *drag) {
+    [drag.timer invalidate];
+    [sMixerVolumeDrags removeObjectForKey:drag.stackHandle];
+    return SpliceKit_commitPendingMixerVolumeDrag(drag);
+}
+
+static void SpliceKit_armMixerVolumeDragTimer(SpliceKitMixerVolumeDrag *drag, NSTimeInterval deadline) {
+    if (drag.timer && drag.timerDue <= deadline) return;
+    [drag.timer invalidate];
+    drag.timerDue = deadline;
+    NSTimeInterval delay = MAX(0.001, deadline - NSProcessInfo.processInfo.systemUptime);
+    __weak SpliceKitMixerVolumeDrag *weakDrag = drag;
+    drag.timer = [NSTimer timerWithTimeInterval:delay repeats:NO block:^(NSTimer *timer) {
+        SpliceKitMixerVolumeDrag *active = weakDrag;
+        if (!active || active.timer != timer) return;
+        active.timer = nil;
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        NSTimeInterval idleDeadline = active.lastChange + kMixerDragIdleSeconds;
+        @try {
+            if (now >= active.expiresAt) {
+                NSString *error = SpliceKit_finishMixerVolumeDrag(active);
+                if (error) SpliceKit_log(@"[Mixer] Could not commit expired fader drag: %@", error);
+                return;
+            }
+            BOOL pending = !isnan(active.linear) && active.linear != active.lastCommittedLinear;
+            if (pending && now >= idleDeadline) {
+                NSString *error = SpliceKit_commitPendingMixerVolumeDrag(active);
+                if (error) SpliceKit_log(@"[Mixer] Could not commit idle fader drag: %@", error);
+            }
+            SpliceKit_armMixerVolumeDragTimer(active, pending && now < idleDeadline
+                ? MIN(active.expiresAt, idleDeadline) : active.expiresAt);
+        } @catch (NSException *e) {
+            SpliceKit_log(@"[Mixer] Could not commit timed-out fader drag: %@", e.reason);
+            if (now < active.expiresAt) SpliceKit_armMixerVolumeDragTimer(active, active.expiresAt);
+        }
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:drag.timer forMode:NSRunLoopCommonModes];
+}
+
+static id SpliceKit_mixerSequenceForTimeline(id timeline) {
+    return [timeline respondsToSelector:@selector(sequence)]
+        ? ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence)) : nil;
+}
+
+static SpliceKitMixerVolumeDrag *SpliceKit_mixerDragForChannel(id channel) {
+    if (!channel) return nil;
+    for (SpliceKitMixerVolumeDrag *drag in sMixerVolumeDrags.objectEnumerator) {
+        if (drag.channel == channel) return drag;
+    }
+    return nil;
+}
+
+NSDictionary *SpliceKit_handleMixerSetVolume(NSDictionary *params) {
+    NSString *handle = SpliceKit_jsonString(params[@"handle"]);
+    if (handle.length == 0) return @{@"error": @"handle parameter required (volumeChannelHandle from mixer.getState)"};
+    double linear = SpliceKit_mixerRequestedVolume(params, -144, 3.98);
+    if (isnan(linear)) return @{@"error": kMixerInvalidVolume};
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
-        @try {
-            id channel = SpliceKit_resolveHandle(handle);
-            if (!channel) {
-                result = @{@"error": @"Handle not found — clip may have changed. Call mixer.getState to refresh."};
+        id channel = SpliceKit_resolveHandle(handle);
+        if (!channel) { result = @{@"error": kMixerStaleChannel}; return; }
+        SpliceKitMixerVolumeDrag *drag = SpliceKit_mixerDragForChannel(channel);
+        if (drag) {
+            id timeline = SpliceKit_getActiveTimelineModule();
+            if (!SpliceKit_mixerVolumeClipForChannel(channel, SpliceKit_mixerSequenceForTimeline(timeline))) {
+                result = @{@"error": kMixerStaleChannel};
                 return;
             }
-
-            SpliceKit_removeChannelKeyframes(channel);
-
-            BOOL ok = SpliceKit_mixerSetStaticChannelValue(channel, linear);
-            if (ok) {
-                double readback = SpliceKit_channelValue(channel);
-                result = @{
-                    @"ok": @YES,
-                    @"volumeLinear": @(readback),
-                    @"volumeDB": SpliceKit_mixerJSONDBNumberFromLinear(readback, -96.0)
-                };
-            } else {
-                result = @{@"error": @"Failed to set channel value"};
+            drag.linear = linear;
+            drag.lastChange = NSProcessInfo.processInfo.systemUptime;
+            NSString *error = nil;
+            if (drag.lastChange - drag.lastCommit >= SpliceKit_mixerLiveVolumeInterval &&
+                SpliceKit_mixerTransportIsPlaying(timeline)) {
+                error = SpliceKit_commitPendingMixerVolumeDrag(drag);
             }
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
+            if (linear != drag.lastCommittedLinear) {
+                SpliceKit_armMixerVolumeDragTimer(drag, MIN(drag.expiresAt, drag.lastChange + kMixerDragIdleSeconds));
+            }
+            result = error ? @{@"error": error} : SpliceKit_mixerVolumeResult(linear);
+            return;
         }
+        NSString *error = SpliceKit_commitMixerVolume(channel, linear);
+        result = error ? @{@"error": error} : SpliceKit_mixerVolumeResult(SpliceKit_channelValue(channel));
     });
-    return result;
+    return result ?: @{@"error": @"Final Cut Pro did not set the volume"};
 }
 
 // mixer.setMasterVolume — set the playback/output master level
 NSDictionary *SpliceKit_handleMixerSetMasterVolume(NSDictionary *params) {
-    NSNumber *dbVal = params[@"volumeDB"];
-    NSNumber *linearVal = params[@"volumeLinear"];
-    if (!dbVal && !linearVal) return @{@"error": @"volumeDB or volumeLinear parameter required"};
-
-    double linear;
-    if (linearVal) {
-        linear = [linearVal doubleValue];
-    } else {
-        double db = [dbVal doubleValue];
-        linear = (db <= -96.0) ? 0.0 : pow(10.0, db / 20.0);
-    }
-
-    if (!isfinite(linear)) linear = 0.0;
-    if (linear < 0.0) linear = 0.0;
-    if (linear > 1.0) linear = 1.0;
+    double linear = SpliceKit_mixerRequestedVolume(params, -96, 1.0);
+    if (isnan(linear)) return @{@"error": kMixerInvalidVolume};
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
@@ -114,125 +195,87 @@ NSDictionary *SpliceKit_handleMixerSetMasterVolume(NSDictionary *params) {
     return result;
 }
 
-// Active undo transactions for mixer fader drags
-static NSMutableDictionary *sMixerUndoTransactions = nil;
+static NSString *SpliceKit_mixerVolumeStackHandle(NSDictionary *params) {
+    return SpliceKit_jsonString(params[@"effectStackHandle"] ?: params[@"audioEffectStackHandle"]);
+}
 
-// mixer.volumeBegin — open undo transaction for a fader drag
 NSDictionary *SpliceKit_handleMixerVolumeBegin(NSDictionary *params) {
-    NSString *effectStackHandle = params[@"effectStackHandle"];
-    // Also accept audioEffectStackHandle (preferred for mixer)
-    if (!effectStackHandle) effectStackHandle = params[@"audioEffectStackHandle"];
-    if (!effectStackHandle) return @{@"error": @"effectStackHandle or audioEffectStackHandle parameter required"};
+    NSString *handle = SpliceKit_mixerVolumeStackHandle(params);
+    if (handle.length == 0) return @{@"error": @"effectStackHandle or audioEffectStackHandle parameter required"};
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
-        @try {
-            id effectStack = SpliceKit_resolveHandle(effectStackHandle);
-            if (!effectStack) {
-                result = @{@"error": @"effectStackHandle not found"};
-                return;
-            }
-
-            // Open undo transaction
-            SEL beginSel = NSSelectorFromString(@"actionBegin:animationHint:deferUpdates:");
-            if ([effectStack respondsToSelector:beginSel]) {
-                ((void (*)(id, SEL, id, id, BOOL))objc_msgSend)(
-                    effectStack, beginSel, @"Adjust Volume", nil, YES);
-            }
-
-            // Track this transaction
-            if (!sMixerUndoTransactions) sMixerUndoTransactions = [NSMutableDictionary dictionary];
-            sMixerUndoTransactions[effectStackHandle] = @YES;
-
-            result = @{@"ok": @YES, @"effectStackHandle": effectStackHandle};
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
+        id channel = SpliceKit_mixerVolumeChannelForDragStack(SpliceKit_resolveHandle(handle));
+        if (!SpliceKit_mixerVolumeClipForChannel(channel, SpliceKit_mixerSequenceForTimeline(SpliceKit_getActiveTimelineModule()))) {
+            result = @{@"error": kMixerStaleChannel};
+            return;
         }
+        SpliceKitMixerVolumeDrag *prior = sMixerVolumeDrags[handle] ?: SpliceKit_mixerDragForChannel(channel);
+        if (prior) {
+            NSString *error = SpliceKit_finishMixerVolumeDrag(prior);
+            if (error) { result = @{@"error": error}; return; }
+        }
+        SpliceKitMixerVolumeDrag *drag = [SpliceKitMixerVolumeDrag new];
+        drag.stackHandle = handle;
+        drag.channel = channel;
+        drag.linear = NAN;
+        drag.lastCommittedLinear = NAN;
+        drag.lastCommit = -INFINITY;
+        drag.lastChange = NSProcessInfo.processInfo.systemUptime;
+        drag.expiresAt = drag.lastChange + kMixerDragLifetime;
+        if (!sMixerVolumeDrags) sMixerVolumeDrags = [NSMutableDictionary dictionary];
+        sMixerVolumeDrags[handle] = drag;
+        SpliceKit_armMixerVolumeDragTimer(drag, drag.expiresAt);
+        result = @{@"ok": @YES, @"effectStackHandle": handle};
     });
-    return result;
+    return result ?: @{@"error": @"Final Cut Pro did not start the fader drag"};
 }
 
-// mixer.volumeEnd — close undo transaction for a fader drag
 NSDictionary *SpliceKit_handleMixerVolumeEnd(NSDictionary *params) {
-    NSString *effectStackHandle = params[@"effectStackHandle"];
-    if (!effectStackHandle) effectStackHandle = params[@"audioEffectStackHandle"];
-    if (!effectStackHandle) return @{@"error": @"effectStackHandle or audioEffectStackHandle parameter required"};
+    NSString *handle = SpliceKit_mixerVolumeStackHandle(params);
+    if (handle.length == 0) return @{@"error": @"effectStackHandle or audioEffectStackHandle parameter required"};
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
-        @try {
-            id effectStack = SpliceKit_resolveHandle(effectStackHandle);
-            if (!effectStack) {
-                result = @{@"error": @"effectStackHandle not found"};
-                return;
-            }
-
-            // Close undo transaction
-            SEL endSel = NSSelectorFromString(@"actionEnd:save:error:");
-            if ([effectStack respondsToSelector:endSel]) {
-                ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
-                    effectStack, endSel, @"Adjust Volume", YES, nil);
-            }
-
-            // Remove from tracking
-            [sMixerUndoTransactions removeObjectForKey:effectStackHandle];
-
-            result = @{@"ok": @YES};
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
-        }
+        SpliceKitMixerVolumeDrag *drag = sMixerVolumeDrags[handle] ?:
+            SpliceKit_mixerDragForChannel(SpliceKit_mixerVolumeChannelForDragStack(SpliceKit_resolveHandle(handle)));
+        if (!drag) { result = @{@"error": @"No active fader drag for this effect stack"}; return; }
+        NSString *error = SpliceKit_finishMixerVolumeDrag(drag);
+        result = error ? @{@"error": error} : @{@"ok": @YES};
     });
-    return result;
+    return result ?: @{@"error": @"Final Cut Pro did not finish the fader drag"};
 }
 
-// mixer.setAllVolumes — batch set multiple fader volumes in one undo transaction
 NSDictionary *SpliceKit_handleMixerSetAllVolumes(NSDictionary *params) {
-    NSArray *volumes = params[@"volumes"]; // [{handle, volumeDB or volumeLinear}, ...]
-    if (!volumes || ![volumes isKindOfClass:[NSArray class]] || volumes.count == 0) {
+    NSArray *volumes = params[@"volumes"];
+    if (![volumes isKindOfClass:[NSArray class]] || volumes.count == 0) {
         return @{@"error": @"volumes array required: [{handle, volumeDB or volumeLinear}, ...]"};
     }
 
-    __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
-        @try {
-            NSMutableArray *results = [NSMutableArray array];
-            for (NSDictionary *entry in volumes) {
-                NSString *handle = entry[@"handle"];
-                if (!handle) { [results addObject:@{@"error": @"missing handle"}]; continue; }
-
-                id channel = SpliceKit_resolveHandle(handle);
-                if (!channel) { [results addObject:@{@"error": @"handle not found"}]; continue; }
-
-                NSNumber *dbVal = entry[@"volumeDB"];
-                NSNumber *linearVal = entry[@"volumeLinear"];
-                double linear;
-                if (linearVal) {
-                    linear = [linearVal doubleValue];
-                } else if (dbVal) {
-                    double db = [dbVal doubleValue];
-                    linear = (db <= -144.0) ? 0.0 : pow(10.0, db / 20.0);
-                } else {
-                    [results addObject:@{@"error": @"volumeDB or volumeLinear required"}];
-                    continue;
-                }
-
-                if (linear < 0.0) linear = 0.0;
-                if (linear > 3.98) linear = 3.98;
-
-                SpliceKit_removeChannelKeyframes(channel);
-                BOOL ok = SpliceKit_mixerSetStaticChannelValue(channel, linear);
-                double readback = ok ? SpliceKit_channelValue(channel) : 0;
-                [results addObject:@{
-                    @"handle": handle,
-                    @"ok": @(ok),
-                    @"volumeLinear": @(readback),
-                    @"volumeDB": SpliceKit_mixerJSONDBNumberFromLinear(readback, -96.0)
-                }];
+    NSMutableArray *results = [NSMutableArray arrayWithCapacity:volumes.count];
+    NSString *error = SpliceKit_performTimelineEdit(@"Adjust Volumes", ^NSString *(id timeline, id sequence, id root) {
+        for (id entry in volumes) {
+            NSString *handle = [entry isKindOfClass:[NSDictionary class]] ? SpliceKit_jsonString(entry[@"handle"]) : nil;
+            double linear = SpliceKit_mixerRequestedVolume(entry, -144, 3.98);
+            if (handle.length == 0 || isnan(linear)) {
+                [results addObject:@{@"error": handle.length == 0 ? @"missing handle" : kMixerInvalidVolume}];
+                continue;
             }
-            result = @{@"ok": @YES, @"results": results};
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
+            id channel = SpliceKit_resolveHandle(handle);
+            if (!SpliceKit_mixerVolumeClipForChannel(channel, sequence)) {
+                [results addObject:@{@"error": kMixerStaleChannel}];
+                continue;
+            }
+            if (SpliceKit_mixerDragForChannel(channel)) {
+                [results addObject:@{@"error": @"Volume channel already has an active fader drag"}];
+                continue;
+            }
+            if (!SpliceKit_mixerSetStaticChannelValue(channel, linear)) return @"Failed to set channel value";
+            NSMutableDictionary *entryResult = [SpliceKit_mixerVolumeResult(SpliceKit_channelValue(channel)) mutableCopy];
+            entryResult[@"handle"] = handle;
+            [results addObject:entryResult];
         }
+        return nil;
     });
-    return result;
+    return error ? @{@"error": error} : @{@"ok": @YES, @"results": results};
 }

@@ -115,10 +115,12 @@ static void PO_seedObservationFromView(NSView *view) {
     @try {
         PO_CMTime t = ((PO_CMTime (*)(id, SEL))PO_STRET)(view, phSel);
         if (t.timescale <= 0) return;
+        double rate = PO_currentRate();
+        CFTimeInterval wallTime = CACurrentMediaTime();
         os_unfair_lock_lock(&sObservedLock);
         sObservedTime = t;
-        sObservedWall = CACurrentMediaTime();
-        sObservedRate = PO_currentRate();
+        sObservedWall = wallTime;
+        sObservedRate = rate;
         os_unfair_lock_unlock(&sObservedLock);
     } @catch (...) {}
 }
@@ -128,6 +130,7 @@ static void SpliceKit_swizzled_setPlayheadTimeNoKVO(id self_, SEL _cmd,
                                                      PO_CMTime time, BOOL animate) {
     // Call original FIRST so the real UI updates as normal. Then capture.
     ((void (*)(id, SEL, PO_CMTime, BOOL))sOrigSetPlayheadTimeNoKVO)(self_, _cmd, time, animate);
+    if (![NSThread isMainThread] || !sOverlayInstalled) return;
 
     // While a playback session is active, ignore updates belonging to a
     // different timeline/player. Global PEPlayer notifications can cover the
@@ -377,8 +380,8 @@ void SpliceKit_installTimelinePlayheadOverlay(void) {
         SpliceKit_log(@"[PlayheadOverlay] _setPlayheadTime_NoKVO:animate: not found — overlay will not track playback");
         return;
     }
-    sOrigSetPlayheadTimeNoKVO = method_setImplementation(
-        m, (IMP)SpliceKit_swizzled_setPlayheadTimeNoKVO);
+    if (!sOrigSetPlayheadTimeNoKVO) sOrigSetPlayheadTimeNoKVO = method_getImplementation(m);
+    method_setImplementation(m, (IMP)SpliceKit_swizzled_setPlayheadTimeNoKVO);
     SpliceKit_log(@"[PlayheadOverlay] Swizzled -[TLKTimelineView _setPlayheadTime_NoKVO:animate:]");
 
     PO_registerObservers();
@@ -405,7 +408,7 @@ void SpliceKit_removeTimelinePlayheadOverlay(void) {
     if (tlvCls && sOrigSetPlayheadTimeNoKVO) {
         Method m = class_getInstanceMethod(tlvCls, @selector(_setPlayheadTime_NoKVO:animate:));
         if (m) method_setImplementation(m, sOrigSetPlayheadTimeNoKVO);
-        sOrigSetPlayheadTimeNoKVO = NULL;
+        // A call already routed to the hook may still need the original.
     }
 
     sOverlayInstalled = NO;
@@ -413,12 +416,14 @@ void SpliceKit_removeTimelinePlayheadOverlay(void) {
 }
 
 void SpliceKit_setTimelinePlayheadOverlayEnabled(BOOL enabled) {
-    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kDefTimelinePlayheadOverlay];
-    if (enabled) {
-        SpliceKit_installTimelinePlayheadOverlay();
-    } else {
-        SpliceKit_removeTimelinePlayheadOverlay();
-    }
+    SpliceKit_executeOnMainThread(^{
+        [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kDefTimelinePlayheadOverlay];
+        if (enabled) {
+            SpliceKit_installTimelinePlayheadOverlay();
+        } else {
+            SpliceKit_removeTimelinePlayheadOverlay();
+        }
+    });
 }
 
 BOOL SpliceKit_isTimelinePlayheadOverlayEnabled(void) {

@@ -124,8 +124,8 @@ static BOOL SpliceKitMKV_installUTTypeConformanceHook(void) {
         SpliceKit_log(@"[MKVHost] UTType conformsToType: not found — conformance hook skipped");
         return NO;
     }
-    sSpliceKitMKVOriginalUTTypeConformsToIMP =
-        method_setImplementation(m, (IMP)SpliceKitMKVUTTypeConformsToOverride);
+    sSpliceKitMKVOriginalUTTypeConformsToIMP = method_getImplementation(m);
+    method_setImplementation(m, (IMP)SpliceKitMKVUTTypeConformsToOverride);
     SpliceKit_log(@"[MKVHost] installed -[UTType conformsToType:] swizzle");
     return sSpliceKitMKVOriginalUTTypeConformsToIMP != NULL;
 }
@@ -134,7 +134,8 @@ static BOOL SpliceKitMKV_installUTTypeConformanceHook(void) {
 // AVURLAsset initWithURL:options: + +URLAssetWithURL:options: overrides
 // -----------------------------------------------------------------------
 
-static IMP sSpliceKitMKVOriginalAVURLAssetInitIMP = NULL;
+typedef NS_RETURNS_RETAINED id (*SpliceKitMKVAssetInit)(NS_RELEASES_ARGUMENT id, SEL, NSURL *, NSDictionary *);
+static SpliceKitMKVAssetInit sSpliceKitMKVOriginalAVURLAssetInitIMP;
 static IMP sSpliceKitMKVOriginalAVURLAssetClassMethodIMP = NULL;
 
 static NSDictionary *SpliceKitMKVOptionsWithMIMEOverride(NSURL *url, NSDictionary *options) {
@@ -151,72 +152,13 @@ static NSDictionary *SpliceKitMKVOptionsWithMIMEOverride(NSURL *url, NSDictionar
     return modified;
 }
 
-// -----------------------------------------------------------------------
-// Shadow URL cache + substitution
-// -----------------------------------------------------------------------
-//
-// AVFoundation refuses to parse Matroska bytes even with every registration
-// and MIME override in place. Fallback: substitute the URL AVURLAsset opens
-// with a previously-remuxed shadow MP4. That gives FCP's Media Import
-// browser correct Start/End/Duration/ProjectionMode columns and enables
-// viewer preview, since the shadow is a valid ISO BMFF file.
-//
-// The cache ensures we only run the ~500ms remux once per source path per
-// launch. Subsequent AVURLAsset opens return from the cache instantly.
-
-static NSMutableDictionary<NSString *, NSURL *> *sSpliceKitMKVShadowCache;
-static NSLock *sSpliceKitMKVShadowLock;
-
-static void SpliceKitMKV_ensureShadowCache(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        sSpliceKitMKVShadowCache = [NSMutableDictionary dictionary];
-        sSpliceKitMKVShadowLock = [[NSLock alloc] init];
-    });
-}
-
-static NSURL *SpliceKitMKV_CopyShadowForURL(NSURL *fileURL) {
-    if (!fileURL || !fileURL.isFileURL) return nil;
-    SpliceKitMKV_ensureShadowCache();
-
-    NSString *key = fileURL.path.stringByStandardizingPath ?: @"";
-    if (key.length == 0) return nil;
-
-    [sSpliceKitMKVShadowLock lock];
-    NSURL *cached = sSpliceKitMKVShadowCache[key];
-    [sSpliceKitMKVShadowLock unlock];
-    if (cached) {
-        // Validate still on disk — user may have cleaned the shadow dir.
-        if ([[NSFileManager defaultManager] fileExistsAtPath:cached.path]) {
-            return cached;
-        }
-        [sSpliceKitMKVShadowLock lock];
-        [sSpliceKitMKVShadowCache removeObjectForKey:key];
-        [sSpliceKitMKVShadowLock unlock];
-    }
-
-    NSString *err = nil;
-    NSURL *shadow = SpliceKitURLImport_CopyShadowURL(fileURL, &err);
-    if (!shadow || [shadow isEqual:fileURL]) {
-        if (err.length > 0) {
-            SpliceKit_log(@"[MKVHost] shadow remux failed for %@: %@", fileURL.path, err);
-        }
-        return nil;
-    }
-
-    [sSpliceKitMKVShadowLock lock];
-    sSpliceKitMKVShadowCache[key] = shadow;
-    [sSpliceKitMKVShadowLock unlock];
-    SpliceKit_log(@"[MKVHost] shadow cached: %@ -> %@", fileURL.lastPathComponent, shadow.lastPathComponent);
-    return shadow;
-}
-
-static id SpliceKitMKVAVURLAssetInitOverride(id self, SEL _cmd, NSURL *url, NSDictionary *options) {
+static NS_RETURNS_RETAINED id SpliceKitMKVAVURLAssetInitOverride(
+    NS_RELEASES_ARGUMENT id self, SEL _cmd, NSURL *url, NSDictionary *options) {
     NSURL *effectiveURL = url;
     NSDictionary *effectiveOptions = options;
     @try {
         if (SpliceKitMKVIsMatroskaURL(url)) {
-            NSURL *shadow = SpliceKitMKV_CopyShadowForURL(url);
+            NSURL *shadow = SpliceKitURLImport_CachedLocalURL(url, YES);
             if (shadow && ![shadow isEqual:url]) {
                 effectiveURL = shadow;
             } else {
@@ -230,11 +172,7 @@ static id SpliceKitMKVAVURLAssetInitOverride(id self, SEL _cmd, NSURL *url, NSDi
         effectiveOptions = options;
     }
 
-    if (sSpliceKitMKVOriginalAVURLAssetInitIMP) {
-        return ((id (*)(id, SEL, NSURL *, NSDictionary *))sSpliceKitMKVOriginalAVURLAssetInitIMP)(
-            self, _cmd, effectiveURL, effectiveOptions);
-    }
-    return self;
+    return sSpliceKitMKVOriginalAVURLAssetInitIMP(self, _cmd, effectiveURL, effectiveOptions);
 }
 
 static id SpliceKitMKVAVURLAssetClassMethodOverride(id self, SEL _cmd, NSURL *url, NSDictionary *options) {
@@ -242,7 +180,7 @@ static id SpliceKitMKVAVURLAssetClassMethodOverride(id self, SEL _cmd, NSURL *ur
     NSDictionary *effectiveOptions = options;
     @try {
         if (SpliceKitMKVIsMatroskaURL(url)) {
-            NSURL *shadow = SpliceKitMKV_CopyShadowForURL(url);
+            NSURL *shadow = SpliceKitURLImport_CachedLocalURL(url, YES);
             if (shadow && ![shadow isEqual:url]) {
                 effectiveURL = shadow;
             } else {
@@ -310,8 +248,8 @@ static BOOL SpliceKitMKV_installNodeDataValidityHook(void) {
         SpliceKit_log(@"[MKVHost] FFImportFileSystemNodeData.isValid not found");
         return NO;
     }
-    sSpliceKitMKVOriginalIsValidIMP =
-        method_setImplementation(m, (IMP)SpliceKitMKVNodeDataIsValidOverride);
+    sSpliceKitMKVOriginalIsValidIMP = method_getImplementation(m);
+    method_setImplementation(m, (IMP)SpliceKitMKVNodeDataIsValidOverride);
     SpliceKit_log(@"[MKVHost] installed -[FFImportFileSystemNodeData isValid] swizzle");
     return sSpliceKitMKVOriginalIsValidIMP != NULL;
 }
@@ -326,8 +264,8 @@ static BOOL SpliceKitMKV_installAVURLAssetMIMEHook(void) {
     if (!sSpliceKitMKVOriginalAVURLAssetInitIMP) {
         Method m = class_getInstanceMethod(cls, @selector(initWithURL:options:));
         if (m) {
-            sSpliceKitMKVOriginalAVURLAssetInitIMP =
-                method_setImplementation(m, (IMP)SpliceKitMKVAVURLAssetInitOverride);
+            sSpliceKitMKVOriginalAVURLAssetInitIMP = (SpliceKitMKVAssetInit)method_getImplementation(m);
+            method_setImplementation(m, (IMP)SpliceKitMKVAVURLAssetInitOverride);
             SpliceKit_log(@"[MKVHost] installed -[AVURLAsset initWithURL:options:] swizzle");
         }
     }
@@ -335,8 +273,8 @@ static BOOL SpliceKitMKV_installAVURLAssetMIMEHook(void) {
     if (!sSpliceKitMKVOriginalAVURLAssetClassMethodIMP) {
         Method m = class_getClassMethod(cls, @selector(URLAssetWithURL:options:));
         if (m) {
-            sSpliceKitMKVOriginalAVURLAssetClassMethodIMP =
-                method_setImplementation(m, (IMP)SpliceKitMKVAVURLAssetClassMethodOverride);
+            sSpliceKitMKVOriginalAVURLAssetClassMethodIMP = method_getImplementation(m);
+            method_setImplementation(m, (IMP)SpliceKitMKVAVURLAssetClassMethodOverride);
             SpliceKit_log(@"[MKVHost] installed +[AVURLAsset URLAssetWithURL:options:] swizzle");
         }
     }

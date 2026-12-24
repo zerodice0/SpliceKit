@@ -76,22 +76,36 @@ static NSUInteger SpliceKitTranscript_wordLowerBound(const double *times, NSUInt
     [task launch];
 
     NSMutableData *stderrData = [NSMutableData data];
+    __block NSException *readerException = nil;
     dispatch_group_t readers = dispatch_group_create();
     dispatch_group_async(readers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSFileHandle *handle = errors.fileHandleForReading;
-        for (;;) {
-            @autoreleasepool {
-                NSData *chunk = handle.availableData;
-                if (chunk.length == 0) break;
-                [stderrData appendData:chunk];
-                onDiagnostic(chunk);
+        @try {
+            for (;;) {
+                @autoreleasepool {
+                    NSData *chunk = handle.availableData;
+                    if (chunk.length == 0) break;
+                    [stderrData appendData:chunk];
+                    // A diagnostic callback must not stop draining the pipe.
+                    if (!readerException) {
+                        @try {
+                            onDiagnostic(chunk);
+                        } @catch (NSException *e) {
+                            readerException = e;
+                        }
+                    }
+                }
             }
+        } @catch (NSException *e) {
+            readerException = e;
+            [handle closeAndReturnError:nil];
         }
     });
 
     NSData *stdoutData = [output.fileHandleForReading readDataToEndOfFile];
     [task waitUntilExit];
     dispatch_group_wait(readers, DISPATCH_TIME_FOREVER);
+    if (readerException) @throw readerException;
     *standardError = stderrData;
     return stdoutData;
 }
@@ -185,7 +199,7 @@ static NSUInteger SpliceKitTranscript_wordLowerBound(const double *times, NSUInt
                 if (!(start >= lower && start < upper)) continue;
 
                 SpliceKitTranscriptWord *word = [[SpliceKitTranscriptWord alloc] init];
-                word.text = raw[@"word"];
+                word.text = SpliceKit_jsonString(raw[@"word"]) ?: @"";
                 word.startTime = timelineStart + (start - lower);
                 word.duration = MIN([raw[@"endTime"] doubleValue] - start, upper - start);
                 word.confidence = [raw[@"confidence"] doubleValue];
@@ -195,7 +209,7 @@ static NSUInteger SpliceKitTranscript_wordLowerBound(const double *times, NSUInt
                 word.sourceMediaTime = start + mediaOrigin;
                 word.sourceMediaPath = path;
                 if (forTranscript) {
-                    NSString *speaker = raw[@"speaker"] ?: @"Unknown";
+                    NSString *speaker = SpliceKit_jsonString(raw[@"speaker"]) ?: @"Unknown";
                     if (speaker.length <= 3 && [speaker hasPrefix:@"S"]) {
                         speaker = [NSString stringWithFormat:@"Speaker %@", [speaker substringFromIndex:1]];
                     }
@@ -281,23 +295,21 @@ NSDictionary *SpliceKitTranscript_wordToDictionary(SpliceKitTranscriptWord *word
 SpliceKitTranscriptWord *SpliceKitTranscript_wordFromDictionary(NSDictionary *dict) {
     if (![dict isKindOfClass:[NSDictionary class]]) return nil;
     SpliceKitTranscriptWord *word = [[SpliceKitTranscriptWord alloc] init];
-    word.text = dict[@"text"] ?: @"";
-    word.startTime = [dict[@"startTime"] doubleValue];
-    word.duration = [dict[@"duration"] doubleValue];
-    word.endTime = [dict[@"endTime"] doubleValue];
-    if (word.endTime <= word.startTime) word.endTime = word.startTime + word.duration;
-    word.confidence = [dict[@"confidence"] doubleValue];
-    word.wordIndex = [dict[@"index"] unsignedIntegerValue];
-    NSString *spk = dict[@"speaker"] ?: @"Unknown";
+    word.text = SpliceKit_jsonString(dict[@"text"]) ?: @"";
+    word.startTime = [SpliceKit_jsonNumber(dict[@"startTime"]) doubleValue];
+    word.duration = [SpliceKit_jsonNumber(dict[@"duration"]) doubleValue];
+    word.confidence = [SpliceKit_jsonNumber(dict[@"confidence"]) doubleValue];
+    word.wordIndex = [SpliceKit_jsonNumber(dict[@"index"]) unsignedIntegerValue];
+    NSString *spk = SpliceKit_jsonString(dict[@"speaker"]) ?: @"Unknown";
     if (spk.length <= 3 && [spk hasPrefix:@"S"]) {
         spk = [NSString stringWithFormat:@"Speaker %@", [spk substringFromIndex:1]];
     }
     word.speaker = spk;
-    word.clipHandle = dict[@"clipHandle"];
-    word.clipTimelineStart = [dict[@"clipTimelineStart"] doubleValue];
-    word.sourceMediaOffset = [dict[@"sourceMediaOffset"] doubleValue];
-    word.sourceMediaTime = [dict[@"sourceMediaTime"] doubleValue];
-    word.sourceMediaPath = dict[@"sourceMediaPath"];
+    word.clipHandle = SpliceKit_jsonString(dict[@"clipHandle"]);
+    word.clipTimelineStart = [SpliceKit_jsonNumber(dict[@"clipTimelineStart"]) doubleValue];
+    word.sourceMediaOffset = [SpliceKit_jsonNumber(dict[@"sourceMediaOffset"]) doubleValue];
+    word.sourceMediaTime = [SpliceKit_jsonNumber(dict[@"sourceMediaTime"]) doubleValue];
+    word.sourceMediaPath = SpliceKit_jsonString(dict[@"sourceMediaPath"]);
     return word;
 }
 
@@ -314,9 +326,9 @@ NSDictionary *SpliceKitTranscript_silenceToDictionary(SpliceKitTranscriptSilence
 SpliceKitTranscriptSilence *SpliceKitTranscript_silenceFromDictionary(NSDictionary *dict) {
     if (![dict isKindOfClass:[NSDictionary class]]) return nil;
     SpliceKitTranscriptSilence *silence = [[SpliceKitTranscriptSilence alloc] init];
-    silence.startTime = [dict[@"startTime"] doubleValue];
-    silence.endTime = [dict[@"endTime"] doubleValue];
-    silence.duration = [dict[@"duration"] doubleValue];
-    silence.afterWordIndex = [dict[@"afterWordIndex"] unsignedIntegerValue];
+    silence.startTime = [SpliceKit_jsonNumber(dict[@"startTime"]) doubleValue];
+    silence.endTime = [SpliceKit_jsonNumber(dict[@"endTime"]) doubleValue];
+    silence.duration = [SpliceKit_jsonNumber(dict[@"duration"]) doubleValue];
+    silence.afterWordIndex = [SpliceKit_jsonNumber(dict[@"afterWordIndex"]) unsignedIntegerValue];
     return silence;
 }

@@ -18,10 +18,8 @@
 
 - (NSDictionary *)captionTranscriptPersistenceSection {
     NSMutableArray *wordDicts = [NSMutableArray array];
-    @synchronized (self.mutableWords) {
-        for (SpliceKitTranscriptWord *word in self.mutableWords) {
-            [wordDicts addObject:SpliceKitCaption_transcriptWordToDictionary(word)];
-        }
+    for (SpliceKitTranscriptWord *word in self.captionWords) {
+        [wordDicts addObject:SpliceKitCaption_transcriptWordToDictionary(word)];
     }
     return @{
         @"status": @"ready",
@@ -35,7 +33,7 @@
         self.status == SpliceKitCaptionStatusGenerating) {
         return;
     }
-    if (self.mutableWords.count > 0) return;
+    if (self.captionWords.count > 0) return;
     [self restorePersistedStateForCurrentSequenceIfNeeded];
 }
 
@@ -52,7 +50,7 @@
     captions[@"draftStyle"] = [self.style toDictionary];
     captions[@"draftGrouping"] = [self captionDraftGroupingDictionary];
     state[@"captions"] = captions;
-    if (self.mutableWords.count > 0) {
+    if (self.captionWords.count > 0) {
         state[@"transcript"] = [self captionTranscriptPersistenceSection];
     }
 
@@ -60,6 +58,11 @@
     if (!SpliceKit_saveSequenceState(sequence, state, &error) && error) {
         SpliceKit_log(@"[Captions] Failed to persist draft state: %@", error.localizedDescription);
     }
+}
+
+void SpliceKitCaption_removeLegacyGeneratedState(NSMutableDictionary *captions) {
+    [captions removeObjectsForKeys:@[ @"generatedStyle", @"generatedRuntimeEntries",
+                                     @"generatedStorylineName", @"generatedAt" ]];
 }
 
 - (void)persistGeneratedCaptionState {
@@ -74,12 +77,9 @@
         : [NSMutableDictionary dictionary] mutableCopy];
     captions[@"draftStyle"] = [self.style toDictionary];
     captions[@"draftGrouping"] = [self captionDraftGroupingDictionary];
-    // Titles from earlier versions needed these to be repaired after a relaunch.
-    // Current titles keep their text and position in the project.
-    [captions removeObjectsForKeys:@[ @"generatedStyle", @"generatedRuntimeEntries",
-                                      @"generatedStorylineName", @"generatedAt" ]];
+    SpliceKitCaption_removeLegacyGeneratedState(captions);
     state[@"captions"] = captions;
-    if (self.mutableWords.count > 0) {
+    if (self.captionWords.count > 0) {
         state[@"transcript"] = [self captionTranscriptPersistenceSection];
     }
 
@@ -87,8 +87,6 @@
     if (!SpliceKit_saveSequenceState(sequence, state, &error) && error) {
         SpliceKit_log(@"[Captions] Failed to persist generated caption state: %@", error.localizedDescription);
     }
-    self.lastHeadlessRestoredSequenceKey = nil;
-    self.lastHealedSequenceKey = nil;
 }
 
 id SpliceKitCaption_currentSequence(void) {
@@ -106,38 +104,42 @@ id SpliceKitCaption_currentSequence(void) {
         return;
     }
 
+    if (self.status == SpliceKitCaptionStatusGenerating || self.status == SpliceKitCaptionStatusTranscribing) return;
     id sequence = SpliceKitCaption_currentSequence();
     if (!sequence) return;
 
     NSString *sequenceKey = SpliceKit_sequenceIdentity(sequence)[@"cacheKey"];
     if (sequenceKey.length > 0 &&
         [self.lastRestoredSequenceKey isEqualToString:sequenceKey] &&
-        self.mutableWords.count > 0) return;
+        self.captionWords.count > 0) return;
 
     NSDictionary *state = SpliceKit_loadSequenceState(sequence);
     NSDictionary *captions = [state[@"captions"] isKindOfClass:[NSDictionary class]] ? state[@"captions"] : nil;
     NSDictionary *transcript = [state[@"transcript"] isKindOfClass:[NSDictionary class]] ? state[@"transcript"] : nil;
     if (!captions && !transcript) return;
 
-    self.suppressPersistenceWrites = YES;
-
     NSDictionary *draftStyle = [captions[@"draftStyle"] isKindOfClass:[NSDictionary class]] ? captions[@"draftStyle"] : nil;
     if (draftStyle) {
-        _style = [SpliceKitCaptionStyle fromDictionary:draftStyle];
+        _style = [SpliceKitCaptionStyle fromDictionary:draftStyle error:NULL];
     }
 
     NSDictionary *draftGrouping = [captions[@"draftGrouping"] isKindOfClass:[NSDictionary class]] ? captions[@"draftGrouping"] : nil;
     if (draftGrouping) {
-        NSString *mode = draftGrouping[@"mode"];
+        NSString *mode = SpliceKit_jsonString(draftGrouping[@"mode"]);
         if ([mode isEqualToString:@"sentence"]) self.groupingMode = SpliceKitCaptionGroupingBySentence;
         else if ([mode isEqualToString:@"time"]) self.groupingMode = SpliceKitCaptionGroupingByTime;
         else if ([mode isEqualToString:@"chars"]) self.groupingMode = SpliceKitCaptionGroupingByCharCount;
         else if ([mode isEqualToString:@"social"]) self.groupingMode = SpliceKitCaptionGroupingSocial;
         else self.groupingMode = SpliceKitCaptionGroupingByWordCount;
 
-        if (draftGrouping[@"maxWords"]) self.maxWordsPerSegment = [draftGrouping[@"maxWords"] unsignedIntegerValue];
-        if (draftGrouping[@"maxChars"]) self.maxCharsPerSegment = [draftGrouping[@"maxChars"] unsignedIntegerValue];
-        if (draftGrouping[@"maxSeconds"]) self.maxSecondsPerSegment = [draftGrouping[@"maxSeconds"] doubleValue];
+        NSNumber *maxWords = SpliceKitCaption_number(draftGrouping[@"maxWords"]);
+        NSNumber *maxChars = SpliceKitCaption_number(draftGrouping[@"maxChars"]);
+        NSNumber *maxSeconds = SpliceKitCaption_number(draftGrouping[@"maxSeconds"]);
+        if (maxWords.doubleValue > 0 && maxWords.doubleValue < (double)NSUIntegerMax)
+            self.maxWordsPerSegment = maxWords.unsignedIntegerValue;
+        if (maxChars.doubleValue > 0 && maxChars.doubleValue < (double)NSUIntegerMax)
+            self.maxCharsPerSegment = maxChars.unsignedIntegerValue;
+        if (maxSeconds.doubleValue > 0) self.maxSecondsPerSegment = maxSeconds.doubleValue;
     }
 
     NSArray *wordDicts = [transcript[@"words"] isKindOfClass:[NSArray class]] ? transcript[@"words"] : nil;
@@ -147,28 +149,27 @@ id SpliceKitCaption_currentSequence(void) {
             SpliceKitTranscriptWord *word = SpliceKitCaption_transcriptWordFromDictionary(wordDict);
             if (word) [restoredWords addObject:word];
         }
-        NSArray<SpliceKitTranscriptWord *> *normalizedWords =
-            [self normalizedCaptionWordsFromWords:restoredWords context:@"Restored caption words"];
-        @synchronized (self.mutableWords) {
-            [self.mutableWords removeAllObjects];
-            [self.mutableWords addObjectsFromArray:normalizedWords];
-        }
+        self.captionWords = [self normalizedCaptionWordsFromWords:restoredWords context:@"Restored caption words"];
         self.status = SpliceKitCaptionStatusReady;
         self.errorMessage = nil;
-        if (transcript[@"frameRate"]) self.frameRate = [transcript[@"frameRate"] doubleValue];
-        [self regroupSegments];
+        NSNumber *frameRate = SpliceKitCaption_number(transcript[@"frameRate"]);
+        if (frameRate.doubleValue > 0) self.frameRate = frameRate.doubleValue;
+        self.suppressPersistenceWrites = YES;
+        @try {
+            [self regroupSegments];
+        } @finally {
+            self.suppressPersistenceWrites = NO;
+        }
     }
 
     self.lastRestoredSequenceKey = sequenceKey;
     if (self.panel) {
         [self syncUIFromStyle];
-        if (self.mutableWords.count > 0) {
+        if (self.captionWords.count > 0) {
             self.statusLabel.stringValue = [NSString stringWithFormat:@"%lu words, %lu segments (restored)",
-                (unsigned long)self.mutableWords.count, (unsigned long)self.mutableSegments.count];
+                (unsigned long)self.captionWords.count, (unsigned long)self.captionSegments.count];
         }
     }
-
-    self.suppressPersistenceWrites = NO;
 }
 
 #pragma mark - State
@@ -185,8 +186,8 @@ id SpliceKitCaption_currentSequence(void) {
         case SpliceKitCaptionStatusError: state[@"status"] = @"error"; break;
     }
 
-    state[@"wordCount"] = @(self.mutableWords.count);
-    state[@"segmentCount"] = @(self.mutableSegments.count);
+    state[@"wordCount"] = @(self.captionWords.count);
+    state[@"segmentCount"] = @(self.captionSegments.count);
     state[@"style"] = [self.style toDictionary];
 
     if (self.errorMessage) state[@"error"] = self.errorMessage;
@@ -194,7 +195,7 @@ id SpliceKitCaption_currentSequence(void) {
 
     // Segments
     NSMutableArray *segDicts = [NSMutableArray array];
-    for (SpliceKitCaptionSegment *seg in self.mutableSegments) {
+    for (SpliceKitCaptionSegment *seg in self.captionSegments) {
         [segDicts addObject:[seg toDictionary]];
     }
     state[@"segments"] = segDicts;

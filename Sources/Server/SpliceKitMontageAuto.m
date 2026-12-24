@@ -4,6 +4,7 @@
 //
 
 #import "SpliceKitMontageInternal.h"
+#import "SpliceKitFlexMusicInternal.h"
 
 static NSDictionary *SpliceKit_collectAutomaticMontageClips(NSString *eventName,
     NSMutableArray *__strong *analyzedClipsOut) {
@@ -83,10 +84,6 @@ static NSDictionary *SpliceKit_collectAutomaticMontageClips(NSString *eventName,
         return @{@"error": @"No clips found in library/event for montage"};
     }
 
-    [analyzedClips sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-        return [b[@"score"] compare:a[@"score"]];
-    }];
-
     *analyzedClipsOut = analyzedClips;
     return nil;
 }
@@ -103,68 +100,22 @@ static NSDictionary *SpliceKit_fitAutomaticMontageMusic(SpliceKit_AutoMontage *m
     double montageDuration = MIN(totalClipDuration, 120.0);
     if (montageDuration < 5.0) montageDuration = 30.0;
 
-    // Step 2: Get timing from song
-    id song = nil;
-    if (songHandle) {
-        song = SpliceKit_resolveHandle(songHandle);
-    }
-    if (!song && songUID) {
-        id fmLibrary = SpliceKit_getFlexMusicLibrary();
-        if (fmLibrary) {
-            SEL forUIDSel = NSSelectorFromString(@"songForUID:");
-            if ([fmLibrary respondsToSelector:forUIDSel]) {
-                song = ((id (*)(id, SEL, id))objc_msgSend)(fmLibrary, forUIDSel, songUID);
-            }
-        }
-    }
-    if (!song) {
-        return @{@"error": @"Song not found for montage"};
-    }
+    NSString *durationError = SpliceKit_flexMusicDurationError(montageDuration);
+    if (durationError) return @{@"error": durationError};
+    id song = SpliceKit_resolveFlexMusicSong(songHandle, songUID);
+    if (!song) return @{@"error": @"Song not found for montage"};
 
-    SpliceKit_CMTime durTime = SpliceKit_cmtimeFromSeconds(montageDuration);
+    id rendition = SpliceKit_flexMusicRendition(song, montageDuration, @{});
+    if (!rendition) return @{@"error": @"Could not get song rendition for montage"};
 
-    id rendition = nil;
-    id options = @{};
-    Class ffFlexObj = objc_getClass("FFAnchoredFlexMusicObject");
-    if (ffFlexObj) {
-        SEL optSel = NSSelectorFromString(@"optionsForDuration:");
-        if ([ffFlexObj respondsToSelector:optSel]) {
-            options = ((id (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(
-                (id)ffFlexObj, optSel, durTime) ?: @{};
-        }
-    }
-    SEL rendSel = NSSelectorFromString(@"renditionForDuration:withOptions:");
-    if ([song respondsToSelector:rendSel]) {
-        rendition = ((id (*)(id, SEL, SpliceKit_CMTime, id))objc_msgSend)(
-            song, rendSel, durTime, options);
-    }
-    if (!rendition) {
-        SEL rendSel2 = NSSelectorFromString(@"renditionForDuration:");
-        if ([song respondsToSelector:rendSel2]) {
-            rendition = ((id (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(
-                song, rendSel2, durTime);
-        }
-    }
-    if (!rendition) {
-        return @{@"error": @"Could not get song rendition for montage"};
-    }
+    montageDuration = SpliceKit_flexMusicFittedSeconds(rendition, montageDuration);
 
-    // Get actual fitted duration
-    double fittedDuration = montageDuration;
-    SEL rendDurSel = NSSelectorFromString(@"duration");
-    if ([rendition respondsToSelector:rendDurSel]) {
-        SpliceKit_CMTime rd = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(rendition, rendDurSel);
-        fittedDuration = SpliceKit_cmtimeToSeconds(rd);
-        if (fittedDuration > 0) montageDuration = fittedDuration;
-    }
-
-    // Extract timing
-    NSString *barId = SpliceKit_flexMusicConstant("FMTimedMetadataIdentifierBar");
-    NSString *beatId = SpliceKit_flexMusicConstant("FMTimedMetadataIdentifierBeat");
+    NSString *identifier = SpliceKit_flexMusicConstant([style isEqualToString:@"beat"]
+        ? "FMTimedMetadataIdentifierBeat" : "FMTimedMetadataIdentifierBar");
     SEL timedMetaSel = NSSelectorFromString(@"timedMetadataItemsWithIdentifier:");
     BOOL hasTimedMeta = [rendition respondsToSelector:timedMetaSel];
 
-    NSArray *(^extractTimesAuto)(NSString *) = ^NSArray *(NSString *identifier) {
+    NSArray *(^extractTimesAuto)(void) = ^NSArray *{
         if (!identifier || !hasTimedMeta) return @[];
         id items = ((id (*)(id, SEL, id))objc_msgSend)(rendition, timedMetaSel, identifier);
         if (![items isKindOfClass:[NSArray class]]) return @[];
@@ -182,9 +133,7 @@ static NSDictionary *SpliceKit_fitAutomaticMontageMusic(SpliceKit_AutoMontage *m
         return times;
     };
 
-    NSArray *barTimes = extractTimesAuto(barId);
-    NSArray *beatTimes = extractTimesAuto(beatId);
-    NSArray *cutPoints = [style isEqualToString:@"beat"] ? beatTimes : barTimes;
+    NSArray *cutPoints = extractTimesAuto();
 
     // If we got no timing data, create evenly spaced cuts
     if (cutPoints.count < 2) {
@@ -220,7 +169,7 @@ static NSDictionary *SpliceKit_planAutomaticMontage(SpliceKit_AutoMontage *monta
 
     NSUInteger nextClipIndex = 0;
     NSUInteger reuseIndex = 0;
-    for (NSUInteger i = 0; i < sortedCuts.count - 1; i++) {
+    for (NSUInteger i = 0; i + 1 < sortedCuts.count; i++) {
         double segStart = [sortedCuts[i] doubleValue];
         double segEnd = [sortedCuts[i + 1] doubleValue];
         double segDuration = segEnd - segStart;
@@ -234,14 +183,14 @@ static NSDictionary *SpliceKit_planAutomaticMontage(SpliceKit_AutoMontage *monta
             inPt = (clipDur - segDuration) / 2.0;
         }
 
-        [editPlan addObject:@{
+        [editPlan addObject:[@{
             @"clipHandle": chosenClip[@"handle"] ?: @"",
             @"clipName": chosenClip[@"name"] ?: @"",
             @"inSeconds": @(inPt),
             @"outSeconds": @(inPt + MIN(clipDur, segDuration)),
             @"timelineStartSeconds": @(segStart),
             @"durationSeconds": @(segDuration)
-        }];
+        } mutableCopy]];
     }
 
     if (editPlan.count == 0) {
@@ -255,32 +204,24 @@ static NSDictionary *SpliceKit_planAutomaticMontage(SpliceKit_AutoMontage *monta
 
 // ---------- 9. montage.auto ----------
 NSDictionary *SpliceKit_handleMontageAuto(NSDictionary *params) {
-    NSString *songUID = params[@"songUID"];
-    NSString *songHandle = params[@"songHandle"];
-    NSString *eventName = params[@"eventName"];
-    NSString *style = params[@"style"] ?: @"bar";
-    NSString *projectName = params[@"projectName"] ?: @"Auto Montage";
+    NSString *songUID = SpliceKit_jsonString(params[@"songUID"]);
+    NSString *songHandle = SpliceKit_jsonString(params[@"songHandle"]);
+    NSString *eventName = SpliceKit_jsonString(params[@"eventName"] ?: @"");
+    NSString *style = SpliceKit_jsonString(params[@"style"] ?: @"bar");
+    NSString *projectName = SpliceKit_jsonString(params[@"projectName"] ?: @"Auto Montage");
 
-    if (!songUID && !songHandle) return @{@"error": @"songUID or songHandle parameter required"};
+    if (!songUID.length && !songHandle.length) return @{@"error": @"songUID or songHandle parameter required"};
+    if (!eventName || !style || !projectName) return @{@"error": @"eventName, style and projectName must be strings"};
+    if (NSThread.isMainThread) return @{@"error": @"Automatic montage must run off the main thread"};
 
-    __block NSDictionary *result = nil;
+    __block SpliceKit_AutoMontage montage = { .style = style, .projectName = projectName };
+    __block NSMutableArray *analyzedClips = nil;
+    __block NSDictionary *failure = @{@"error": @"Could not read clips and song timing"};
     SpliceKit_executeOnMainThread(^{
-        @try {
-            SpliceKit_AutoMontage montage = { .style = style, .projectName = projectName };
-            NSMutableArray *analyzedClips = nil;
-            result = SpliceKit_collectAutomaticMontageClips(eventName, &analyzedClips);
-            if (result) return;
-
-            result = SpliceKit_fitAutomaticMontageMusic(&montage, analyzedClips, songHandle, songUID);
-            if (result) return;
-
-            result = SpliceKit_planAutomaticMontage(&montage, analyzedClips);
-            if (result) return;
-
-            SpliceKit_writeAutomaticMontage(&montage, &result);
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
-        }
+        failure = SpliceKit_collectAutomaticMontageClips(eventName, &analyzedClips);
+        if (!failure) failure = SpliceKit_fitAutomaticMontageMusic(&montage, analyzedClips, songHandle, songUID);
     });
-    return result ?: @{@"error": @"Failed to create auto montage"};
+    if (failure) return failure;
+    failure = SpliceKit_planAutomaticMontage(&montage, analyzedClips);
+    return failure ?: SpliceKit_writeAutomaticMontage(&montage);
 }

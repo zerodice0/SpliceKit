@@ -24,13 +24,16 @@
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
         completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-            if (!err && [(NSHTTPURLResponse *)resp statusCode] == 200) {
+            if (!err && [resp isKindOfClass:[NSHTTPURLResponse class]] && [(NSHTTPURLResponse *)resp statusCode] == 200) {
                 available = YES;
             }
             dispatch_semaphore_signal(sem);
         }];
     [task resume];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC));
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) != 0) {
+        [task cancel];
+        return NO;
+    }
     return available;
 }
 
@@ -61,12 +64,12 @@
     which.arguments = @[@"-l", @"-c", @"which python3"];
     NSPipe *pipe = [NSPipe pipe];
     which.standardOutput = pipe;
-    which.standardError = [NSPipe pipe];
+    which.standardError = [NSFileHandle fileHandleWithNullDevice];
     @try {
         [which launch];
+        NSData *data = [pipe.fileHandleForReading readDataToEndOfFile];
         [which waitUntilExit];
         if (which.terminationStatus == 0) {
-            NSData *data = [pipe.fileHandleForReading readDataToEndOfFile];
             NSString *path = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
             path = [path stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
             if (path.length > 0 && [fm isExecutableFileAtPath:path]) return path;
@@ -82,8 +85,8 @@
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:pythonPath];
     task.arguments = @[@"-c", @"import mlx_lm"];
-    task.standardOutput = [NSPipe pipe];
-    task.standardError = [NSPipe pipe];
+    task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
     @try {
         [task launch];
         [task waitUntilExit];
@@ -108,19 +111,18 @@
         NSTask *task = [[NSTask alloc] init];
         task.executableURL = [NSURL fileURLWithPath:pythonPath];
         task.arguments = args;
-        NSPipe *outPipe = [NSPipe pipe];
         NSPipe *errPipe = [NSPipe pipe];
-        task.standardOutput = outPipe;
+        task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
         task.standardError = errPipe;
         @try {
             SpliceKit_log(@"[Gemma] Trying: %@ %@", pythonPath, [args componentsJoinedByString:@" "]);
             [task launch];
+            NSData *errData = [errPipe.fileHandleForReading readDataToEndOfFile];
             [task waitUntilExit];
             if (task.terminationStatus == 0) {
                 SpliceKit_log(@"[Gemma] pip install succeeded with: %@", [args componentsJoinedByString:@" "]);
                 return YES;
             }
-            NSData *errData = [errPipe.fileHandleForReading readDataToEndOfFile];
             NSString *errStr = [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding];
             SpliceKit_log(@"[Gemma] pip install failed (status %d): %@", task.terminationStatus, errStr);
 
@@ -171,8 +173,8 @@
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/pkill"];
     task.arguments = @[@"-f", @"mlx_lm.server"];
-    task.standardOutput = [NSPipe pipe];
-    task.standardError = [NSPipe pipe];
+    task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
     @try {
         [task launch];
         [task waitUntilExit];
@@ -235,14 +237,14 @@ static NSString *SpliceKit_tailLogFile(NSString *path, NSUInteger maxBytes) {
         verify.arguments = @[@"--version"];
         NSPipe *outPipe = [NSPipe pipe];
         verify.standardOutput = outPipe;
-        verify.standardError = [NSPipe pipe];
+        verify.standardError = outPipe;
         @try {
             [verify launch];
+            NSData *data = [outPipe.fileHandleForReading readDataToEndOfFile];
             [verify waitUntilExit];
             if (verify.terminationStatus != 0) {
                 return @"Python 3 found but not functional. Install via: brew install python3";
             }
-            NSData *data = [outPipe.fileHandleForReading readDataToEndOfFile];
             NSString *version = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
             SpliceKit_log(@"[Gemma] Python version: %@", [version stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]);
         } @catch (NSException *e) {
@@ -381,9 +383,10 @@ static NSString *SpliceKit_tailLogFile(NSString *path, NSUInteger maxBytes) {
     } mutableCopy];
     if (tools.count > 0) body[@"tools"] = tools;
 
+    if (![NSJSONSerialization isValidJSONObject:body]) return @{@"error": @"MLX request contains invalid JSON values"};
     NSError *jsonErr = nil;
     req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:&jsonErr];
-    if (jsonErr) return @{@"error": jsonErr.localizedDescription};
+    if (!req.HTTPBody) return @{@"error": jsonErr.localizedDescription ?: @"Could not encode MLX request"};
 
     NSUInteger bodySize = req.HTTPBody.length;
     SpliceKit_log(@"[Gemma] POST /v1/chat/completions (%lu bytes, %lu messages, %lu tools)",
@@ -395,14 +398,15 @@ static NSString *SpliceKit_tailLogFile(NSString *path, NSUInteger maxBytes) {
         completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
             if (err) {
                 result = @{@"error": err.localizedDescription, @"_connection_error": @YES};
+            } else if (![resp isKindOfClass:[NSHTTPURLResponse class]]) {
+                result = @{@"error": @"MLX server did not return an HTTP response"};
             } else if ([(NSHTTPURLResponse *)resp statusCode] != 200) {
-                NSString *body = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
+                NSString *body = data.length ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
                 result = @{@"error": [NSString stringWithFormat:@"HTTP %ld: %@",
                            (long)[(NSHTTPURLResponse *)resp statusCode], body]};
             } else {
-                NSError *parseErr = nil;
-                id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&parseErr];
-                if (parseErr || ![parsed isKindOfClass:[NSDictionary class]]) {
+                id parsed = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+                if (![parsed isKindOfClass:[NSDictionary class]]) {
                     result = @{@"error": @"Failed to parse MLX response"};
                 } else {
                     result = parsed;
@@ -411,8 +415,11 @@ static NSString *SpliceKit_tailLogFile(NSString *path, NSUInteger maxBytes) {
             dispatch_semaphore_signal(sem);
         }];
     [task resume];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 125 * NSEC_PER_SEC));
-    return result ?: @{@"error": @"MLX request timed out"};
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 125 * NSEC_PER_SEC)) != 0) {
+        [task cancel];
+        return @{@"error": @"MLX request timed out"};
+    }
+    return result;
 }
 
 - (NSDictionary *)gemmaCallMLX:(NSArray *)messages tools:(NSArray *)tools {
@@ -422,7 +429,7 @@ static NSString *SpliceKit_tailLogFile(NSString *path, NSUInteger maxBytes) {
 
     // Log token usage if available
     NSDictionary *usage = result[@"usage"];
-    if (usage) {
+    if ([usage isKindOfClass:[NSDictionary class]]) {
         SpliceKit_log(@"[Gemma] LLM response: %.1fs | prompt=%@ completion=%@ total=%@ tokens",
                       elapsed, usage[@"prompt_tokens"], usage[@"completion_tokens"], usage[@"total_tokens"]);
     }
@@ -456,7 +463,7 @@ static NSString *SpliceKit_tailLogFile(NSString *path, NSUInteger maxBytes) {
         }
 
         usage = result[@"usage"];
-        if (usage) {
+        if ([usage isKindOfClass:[NSDictionary class]]) {
             SpliceKit_log(@"[Gemma] LLM retry response: %.1fs | prompt=%@ completion=%@ total=%@ tokens",
                           elapsed, usage[@"prompt_tokens"], usage[@"completion_tokens"], usage[@"total_tokens"]);
         }

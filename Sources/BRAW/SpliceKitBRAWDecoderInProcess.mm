@@ -141,6 +141,7 @@ static CFStringRef copyDecoderDebugDescription(CMBaseObjectRef) {
 static OSStatus invalidateDecoder(CMBaseObjectRef object) {
     BRAWDecoderInstance *d = storage<BRAWDecoderInstance>(object);
     if (!d) return paramErr;
+    std::lock_guard<std::mutex> lock(d->decodeMutex);
     d->closeRuntime();
     return noErr;
 }
@@ -261,6 +262,8 @@ static Boolean canAcceptFormatDescription(VTVideoDecoderRef decoderRef,
     BRAWDecoderInstance *d = instanceFromRef(decoderRef);
     CFStringRef resolved = copyClipPathForFormatDescription(fd);
 
+    std::unique_lock<std::mutex> lock;
+    if (d) lock = std::unique_lock<std::mutex>(d->decodeMutex);
     if (d && d->currentPath) {
         Boolean same = resolved ? CFEqual(resolved, d->currentPath) : false;
         if (resolved) CFRelease(resolved);

@@ -19,11 +19,16 @@
 }
 
 - (void)ensurePersistedStateLoaded {
+    if (![NSThread isMainThread]) {
+        SpliceKit_executeOnMainThread(^{ [self ensurePersistedStateLoaded]; });
+        return;
+    }
     if (self.status == SpliceKitTranscriptStatusTranscribing) return;
 
     // Check if the current sequence matches what we have in memory.
     // If the sequence changed (project switch), we need to restore/clear even if words exist.
     id sequence = [self currentSequence];
+    if (self.status == SpliceKitTranscriptStatusError && sequence == self.transcriptionSequence) return;
 
     // No sequence (empty timeline or no project) — clear stale data
     if (!sequence && self.mutableWords.count > 0) {
@@ -45,7 +50,7 @@
     if (sequence) {
         NSDictionary *state = SpliceKit_loadSequenceState(sequence);
         NSString *currentKey = [state[@"sequenceIdentity"] isKindOfClass:[NSDictionary class]]
-            ? state[@"sequenceIdentity"][@"cacheKey"] : nil;
+            ? SpliceKit_jsonString(state[@"sequenceIdentity"][@"cacheKey"]) : nil;
 
         // If we have words in memory, check they belong to the current sequence.
         // After restart lastRestoredSequenceKey is nil — always validate in that case.
@@ -127,6 +132,7 @@
         });
         return;
     }
+    if (self.transcriptionJob) return;
 
     id sequence = [self currentSequence];
     if (!sequence) return;
@@ -140,7 +146,7 @@
 
     // Check if the sequence changed — if so, clear stale transcript from previous project
     NSString *sequenceKey = [state[@"sequenceIdentity"] isKindOfClass:[NSDictionary class]]
-        ? state[@"sequenceIdentity"][@"cacheKey"] : nil;
+        ? SpliceKit_jsonString(state[@"sequenceIdentity"][@"cacheKey"]) : nil;
     if (sequenceKey.length > 0 &&
         self.lastRestoredSequenceKey.length > 0 &&
         ![self.lastRestoredSequenceKey isEqualToString:sequenceKey]) {
@@ -228,9 +234,11 @@
     if ([transcript[@"parakeetModel"] isKindOfClass:[NSString class]]) {
         self.parakeetModelVersion = transcript[@"parakeetModel"];
     }
-    if (transcript[@"frameRate"]) self.frameRate = [transcript[@"frameRate"] doubleValue];
-    if (transcript[@"silenceThreshold"]) self.silenceThreshold = [transcript[@"silenceThreshold"] doubleValue];
-    self.speakerDetectionEnabled = [transcript[@"speakerDetectionEnabled"] boolValue];
+    double frameRate = [SpliceKit_jsonNumber(transcript[@"frameRate"]) doubleValue];
+    double threshold = [SpliceKit_jsonNumber(transcript[@"silenceThreshold"]) doubleValue];
+    if (frameRate > 0) self.frameRate = frameRate;
+    if (threshold > 0) self.silenceThreshold = threshold;
+    self.speakerDetectionEnabled = [SpliceKit_jsonNumber(transcript[@"speakerDetectionEnabled"]) boolValue];
     self.fullText = [transcript[@"text"] isKindOfClass:[NSString class]] ? transcript[@"text"] : nil;
     self.status = SpliceKitTranscriptStatusReady;
     self.errorMessage = nil;
@@ -270,6 +278,9 @@
     self.status = SpliceKitTranscriptStatusIdle;
     self.errorMessage = nil;
     self.lastRestoredSequenceKey = nil;
+    self.transcriptionJob = nil;
+    self.transcriptionSequence = nil;
+    [self stopTranscriptionProgress];
 
     // Remove persisted transcript for current sequence
     id sequence = [self currentSequence];
@@ -290,6 +301,11 @@
 }
 
 - (NSDictionary *)getState {
+    if (![NSThread isMainThread]) {
+        __block NSDictionary *state = nil;
+        SpliceKit_executeOnMainThread(^{ state = [self getState]; });
+        return state ?: @{@"error": @"Could not read transcript state"};
+    }
     [self ensurePersistedStateLoaded];
 
     NSMutableDictionary *state = [NSMutableDictionary dictionary];

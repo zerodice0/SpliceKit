@@ -3,14 +3,14 @@
 //  Installs and configures live audio-bus probes and records scoping window events.
 //
 
-#import "SpliceKitAudioBusDiagnosticsInternal.h"
+#import "SpliceKit.h"
 
 static IMP sOriginalAddScopingWindow = NULL;
 static IMP sOriginalEnumerateScopingWindows = NULL;
 static BOOL sAudioBusDiagnosticsInstalled = NO;
-static BOOL sAudioBusDiagnosticsEnabled = NO;
-BOOL sAudioBusDiagnosticsIncludeStacks = NO;
-BOOL sAudioBusDiagnosticsStoreHandles = NO;
+static _Atomic(BOOL) sAudioBusDiagnosticsEnabled = NO;
+static BOOL sAudioBusDiagnosticsIncludeStacks = NO;
+static NSUInteger sAudioBusDiagnosticsGeneration = 0;
 static NSUInteger sAudioBusDiagnosticsMaxEvents = 200;
 static NSUInteger sAudioBusDiagnosticsSequence = 0;
 static NSMutableArray<NSDictionary *> *sAudioBusDiagnosticsEvents = nil;
@@ -25,26 +25,38 @@ static NSObject *SpliceKitAudioBusDiagnosticsLock(void) {
     return lock;
 }
 
-static void SpliceKitAudioBusRecordScopingWindow(id list, void *window, NSString *kind) {
+static void SpliceKitAudioBusRecordScopingWindow(const void *list, const void *window, NSString *kind) {
     if (!sAudioBusDiagnosticsEnabled || !window) return;
 
-    @autoreleasepool {
-        NSDictionary *windowDescription = SpliceKitAudioBusDescribeScopingWindow(window);
-        NSMutableDictionary *event = windowDescription
-            ? [windowDescription mutableCopy]
-            : [NSMutableDictionary dictionary];
-        event[@"kind"] = kind ?: @"scopingWindow";
-        event[@"windowListPointer"] = SpliceKitAudioBusPointerString((__bridge const void *)list);
-        event[@"timestamp"] = @([[NSDate date] timeIntervalSince1970]);
-        event[@"thread"] = [NSThread currentThread].name.length > 0
-            ? [NSThread currentThread].name
-            : ([NSThread isMainThread] ? @"main" : @"background");
+    NSObject *lock = SpliceKitAudioBusDiagnosticsLock();
+    BOOL includeStacks;
+    NSUInteger generation;
+    @synchronized (lock) {
+        if (!sAudioBusDiagnosticsEnabled) return;
+        includeStacks = sAudioBusDiagnosticsIncludeStacks;
+        generation = sAudioBusDiagnosticsGeneration;
+    }
 
-        @synchronized (SpliceKitAudioBusDiagnosticsLock()) {
-            sAudioBusDiagnosticsSequence += 1;
-            event[@"sequence"] = @(sAudioBusDiagnosticsSequence);
+    @autoreleasepool {
+        NSMutableDictionary *event = [NSMutableDictionary dictionaryWithDictionary:@{
+            @"kind": kind,
+            @"windowListPointer": [NSString stringWithFormat:@"%p", list],
+            @"scopingWindowPointer": [NSString stringWithFormat:@"%p", window],
+            @"timestamp": @([[NSDate date] timeIntervalSince1970]),
+            @"thread": [NSThread currentThread].name ?: ([NSThread isMainThread] ? @"main" : @"background")
+        }];
+        if (includeStacks) {
+            NSArray *stack = [NSThread callStackSymbols];
+            if (stack.count > 0) {
+                event[@"callStack"] = [stack subarrayWithRange:NSMakeRange(0, MIN((NSUInteger)18, stack.count))];
+            }
+        }
+
+        @synchronized (lock) {
+            if (!sAudioBusDiagnosticsEnabled || generation != sAudioBusDiagnosticsGeneration) return;
+            event[@"sequence"] = @(++sAudioBusDiagnosticsSequence);
             [sAudioBusDiagnosticsEvents addObject:event];
-            while (sAudioBusDiagnosticsEvents.count > sAudioBusDiagnosticsMaxEvents) {
+            if (sAudioBusDiagnosticsEvents.count > sAudioBusDiagnosticsMaxEvents) {
                 [sAudioBusDiagnosticsEvents removeObjectAtIndex:0];
             }
         }
@@ -52,54 +64,48 @@ static void SpliceKitAudioBusRecordScopingWindow(id list, void *window, NSString
 }
 
 static void SpliceKitAudioBusDiagnostics_addScopingWindow(id self, SEL _cmd, void *window) {
-    if (sOriginalAddScopingWindow) {
-        ((void (*)(id, SEL, void *))sOriginalAddScopingWindow)(self, _cmd, window);
-    }
-    SpliceKitAudioBusRecordScopingWindow(self, window, @"addScopingWindow");
+    ((void (*)(id, SEL, void *))sOriginalAddScopingWindow)(self, _cmd, window);
+    SpliceKitAudioBusRecordScopingWindow((__bridge const void *)self, window, @"addScopingWindow");
 }
 
-static void SpliceKitAudioBusDiagnostics_enumerateScopingWindows(id self, SEL _cmd, id block) {
-    if (!sOriginalEnumerateScopingWindows) return;
-    if (!block) {
-        ((void (*)(id, SEL, id))sOriginalEnumerateScopingWindows)(self, _cmd, block);
+typedef void (^SKAudioEnumerateBlock)(void *, BOOL *);
+
+static void SpliceKitAudioBusDiagnostics_enumerateScopingWindows(id self, SEL _cmd, SKAudioEnumerateBlock block) {
+    void (*original)(id, SEL, SKAudioEnumerateBlock) = (void (*)(id, SEL, SKAudioEnumerateBlock))sOriginalEnumerateScopingWindows;
+    if (!block || !sAudioBusDiagnosticsEnabled) {
+        original(self, _cmd, block);
         return;
     }
 
-    void (^wrappedBlock)(void *, BOOL *) = ^(void *window, BOOL *stop) {
-        SpliceKitAudioBusRecordScopingWindow(self, window, @"enumerateScopingWindows");
-        ((void (^)(void *, BOOL *))block)(window, stop);
-    };
-    ((void (*)(id, SEL, id))sOriginalEnumerateScopingWindows)(self, _cmd, wrappedBlock);
+    const void *list = (__bridge const void *)self;
+    original(self, _cmd, ^(void *window, BOOL *stop) {
+        SpliceKitAudioBusRecordScopingWindow(list, window, @"enumerateScopingWindows");
+        block(window, stop);
+    });
 }
 
 static BOOL SpliceKitAudioBusDiagnosticsInstall(void) {
     @synchronized (SpliceKitAudioBusDiagnosticsLock()) {
         if (sAudioBusDiagnosticsInstalled) return YES;
-    }
 
-    Class cls = NSClassFromString(@"FFAudioDynamicScopingWindowList");
-    SEL addSelector = NSSelectorFromString(@"addScopingWindow:");
-    SEL enumerateSelector = NSSelectorFromString(@"enumerateScopingWindowsUsingBlock:");
-    if (!cls || !class_getInstanceMethod(cls, addSelector)) {
-        SpliceKit_log(@"[AudioBusDiagnostics] FFAudioDynamicScopingWindowList.addScopingWindow: not found");
-        return NO;
-    }
-    if (!class_getInstanceMethod(cls, enumerateSelector)) {
-        SpliceKit_log(@"[AudioBusDiagnostics] FFAudioDynamicScopingWindowList.enumerateScopingWindowsUsingBlock: not found");
-        return NO;
-    }
+        Class cls = NSClassFromString(@"FFAudioDynamicScopingWindowList");
+        Class superclass = class_getSuperclass(cls);
+        SEL addSel = @selector(addScopingWindow:);
+        SEL enumerateSel = @selector(enumerateScopingWindowsUsingBlock:);
+        Method add = class_getInstanceMethod(cls, addSel);
+        Method enumerate = class_getInstanceMethod(cls, enumerateSel);
+        if (!add || add == class_getInstanceMethod(superclass, addSel) ||
+            strcmp(method_getTypeEncoding(add), "v24@0:8^v16") != 0 ||
+            !enumerate || enumerate == class_getInstanceMethod(superclass, enumerateSel) ||
+            strcmp(method_getTypeEncoding(enumerate), "v24@0:8@?16") != 0) {
+            SpliceKit_log(@"[AudioBusDiagnostics] Unsupported scoping window methods");
+            return NO;
+        }
 
-    IMP originalAdd = SpliceKit_swizzleMethod(cls, addSelector, (IMP)SpliceKitAudioBusDiagnostics_addScopingWindow);
-    IMP originalEnumerate = SpliceKit_swizzleMethod(cls, enumerateSelector, (IMP)SpliceKitAudioBusDiagnostics_enumerateScopingWindows);
-    if (!originalAdd || !originalEnumerate) {
-        if (originalAdd) SpliceKit_unswizzleMethod(cls, addSelector);
-        if (originalEnumerate) SpliceKit_unswizzleMethod(cls, enumerateSelector);
-        return NO;
-    }
-
-    @synchronized (SpliceKitAudioBusDiagnosticsLock()) {
-        sOriginalAddScopingWindow = originalAdd;
-        sOriginalEnumerateScopingWindows = originalEnumerate;
+        sOriginalAddScopingWindow = method_getImplementation(add);
+        sOriginalEnumerateScopingWindows = method_getImplementation(enumerate);
+        method_setImplementation(add, (IMP)SpliceKitAudioBusDiagnostics_addScopingWindow);
+        method_setImplementation(enumerate, (IMP)SpliceKitAudioBusDiagnostics_enumerateScopingWindows);
         sAudioBusDiagnosticsInstalled = YES;
     }
 
@@ -123,30 +129,27 @@ NSDictionary *SpliceKit_handleAudioBusDiagnostics(NSString *method, NSDictionary
     }
 
     if ([action isEqualToString:@"start"]) {
-        BOOL installed = SpliceKitAudioBusDiagnosticsInstall();
-        if (!installed) return @{@"error": @"Could not install audio bus diagnostics"};
+        if ([SpliceKit_jsonNumber(params[@"storeHandles"]) boolValue]) {
+            return @{@"error": @"Audio bus diagnostics cannot safely retain scoping window objects"};
+        }
+        if (!SpliceKitAudioBusDiagnosticsInstall()) return @{@"error": @"Could not install audio bus diagnostics"};
 
-        NSNumber *maxEvents = [params[@"maxEvents"] isKindOfClass:[NSNumber class]] ? params[@"maxEvents"] : nil;
-        NSNumber *includeStacks = [params[@"includeStacks"] isKindOfClass:[NSNumber class]] ? params[@"includeStacks"] : nil;
-        NSNumber *storeHandles = [params[@"storeHandles"] isKindOfClass:[NSNumber class]] ? params[@"storeHandles"] : nil;
-
+        NSNumber *maxEventsParam = SpliceKit_jsonNumber(params[@"maxEvents"]);
+        NSUInteger maxEvents = maxEventsParam ? (NSUInteger)MIN(10000, MAX(1, maxEventsParam.doubleValue)) : 200;
+        BOOL includeStacks = [SpliceKit_jsonNumber(params[@"includeStacks"]) boolValue];
         @synchronized (SpliceKitAudioBusDiagnosticsLock()) {
             [sAudioBusDiagnosticsEvents removeAllObjects];
-            sAudioBusDiagnosticsMaxEvents = maxEvents ? MAX((NSUInteger)1, [maxEvents unsignedIntegerValue]) : 200;
-            sAudioBusDiagnosticsIncludeStacks = includeStacks ? [includeStacks boolValue] : NO;
-            sAudioBusDiagnosticsStoreHandles = storeHandles ? [storeHandles boolValue] : NO;
+            ++sAudioBusDiagnosticsGeneration;
+            sAudioBusDiagnosticsMaxEvents = maxEvents;
+            sAudioBusDiagnosticsIncludeStacks = includeStacks;
             sAudioBusDiagnosticsEnabled = YES;
         }
 
-        SpliceKit_log(@"[AudioBusDiagnostics] Started maxEvents=%lu includeStacks=%@ storeHandles=%@",
-                      (unsigned long)sAudioBusDiagnosticsMaxEvents,
-                      sAudioBusDiagnosticsIncludeStacks ? @"yes" : @"no",
-                      sAudioBusDiagnosticsStoreHandles ? @"yes" : @"no");
         return @{@"status": @"started",
                  @"installed": @YES,
-                 @"maxEvents": @(sAudioBusDiagnosticsMaxEvents),
-                 @"includeStacks": @(sAudioBusDiagnosticsIncludeStacks),
-                 @"storeHandles": @(sAudioBusDiagnosticsStoreHandles)};
+                 @"maxEvents": @(maxEvents),
+                 @"includeStacks": @(includeStacks),
+                 @"storeHandles": @NO};
     }
 
     if ([action isEqualToString:@"stop"]) {
@@ -158,6 +161,7 @@ NSDictionary *SpliceKit_handleAudioBusDiagnostics(NSString *method, NSDictionary
 
     if ([action isEqualToString:@"clear"]) {
         @synchronized (SpliceKitAudioBusDiagnosticsLock()) {
+            ++sAudioBusDiagnosticsGeneration;
             [sAudioBusDiagnosticsEvents removeAllObjects];
         }
         return @{@"status": @"cleared"};
@@ -168,7 +172,7 @@ NSDictionary *SpliceKit_handleAudioBusDiagnostics(NSString *method, NSDictionary
             return @{@"installed": @(sAudioBusDiagnosticsInstalled),
                      @"enabled": @(sAudioBusDiagnosticsEnabled),
                      @"includeStacks": @(sAudioBusDiagnosticsIncludeStacks),
-                     @"storeHandles": @(sAudioBusDiagnosticsStoreHandles),
+                     @"storeHandles": @NO,
                      @"maxEvents": @(sAudioBusDiagnosticsMaxEvents),
                      @"eventCount": @(sAudioBusDiagnosticsEvents.count),
                      @"events": [sAudioBusDiagnosticsEvents copy]};
@@ -176,7 +180,7 @@ NSDictionary *SpliceKit_handleAudioBusDiagnostics(NSString *method, NSDictionary
     }
 
     if ([action isEqualToString:@"mediatorState"]) {
-        return SpliceKitAudioBusMediatorState(params ?: @{});
+        return @{@"error": @"Final Cut Pro does not expose a safe snapshot of its live audio mediator"};
     }
 
     return @{@"error": [NSString stringWithFormat:@"Unknown audio bus diagnostics action: %@", action]};

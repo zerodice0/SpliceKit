@@ -13,12 +13,9 @@
 // Shows a floating message panel with an OK button. Non-blocking — returns
 // immediately. The panel stays visible until the user clicks OK.
 // This avoids all modal/semaphore/threading issues by never blocking.
-int sk_alert(lua_State *L) {
-    const char *title = luaL_checkstring(L, 1);
-    const char *message = luaL_optstring(L, 2, "");
-
-    NSString *nsTitle = @(title);
-    NSString *nsMessage = @(message);
+SK_LUA_BRIDGE(, sk_alert) {
+    NSString *nsTitle = SpliceKitLua_checkString(L, 1);
+    NSString *nsMessage = SpliceKitLua_optString(L, 2, @"");
 
     SpliceKit_executeOnMainThreadAsync(^{
         NSFont *msgFont = [NSFont systemFontOfSize:13];
@@ -90,14 +87,10 @@ int sk_alert(lua_State *L) {
 // sk.toast(message, [duration])
 // Shows a brief floating HUD notification that auto-dismisses.
 // Does not block script execution.
-int sk_toast(lua_State *L) {
-    const char *message = luaL_checkstring(L, 1);
-    double duration = luaL_optnumber(L, 2, 3.0);
-    if (duration < 0.5) duration = 0.5;
-    if (duration > 30.0) duration = 30.0;
-
-    NSString *nsMessage = @(message);
-    NSTimeInterval nsDuration = duration;
+SK_LUA_BRIDGE(, sk_toast) {
+    NSString *nsMessage = SpliceKitLua_checkString(L, 1);
+    double duration = lua_isnoneornil(L, 2) ? 3.0 : SpliceKitLua_checkNumber(L, 2);
+    NSTimeInterval nsDuration = isfinite(duration) ? fmin(fmax(duration, 0.5), 30.0) : 3.0;
 
     SpliceKit_executeOnMainThreadAsync(^{
         // Create a borderless floating window with rounded corners
@@ -187,14 +180,10 @@ int sk_toast(lua_State *L) {
 // Shows a floating panel with text input. Non-blocking — opens the panel and
 // returns immediately. The user's input is logged when they click OK.
 // For scripts that need the value, use sk.rpc("dialog.fill") patterns instead.
-int sk_prompt(lua_State *L) {
-    const char *title = luaL_checkstring(L, 1);
-    const char *message = luaL_optstring(L, 2, "");
-    const char *defaultVal = luaL_optstring(L, 3, "");
-
-    NSString *nsTitle = @(title);
-    NSString *nsMessage = @(message);
-    NSString *nsDefault = @(defaultVal);
+SK_LUA_BRIDGE(, sk_prompt) {
+    NSString *nsTitle = SpliceKitLua_checkString(L, 1);
+    NSString *nsMessage = SpliceKitLua_optString(L, 2, @"");
+    NSString *nsDefault = SpliceKitLua_optString(L, 3, @"");
 
     SpliceKit_executeOnMainThreadAsync(^{
         CGFloat panelWidth = 440.0;

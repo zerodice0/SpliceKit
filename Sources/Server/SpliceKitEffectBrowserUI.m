@@ -4,6 +4,7 @@
 //
 
 #import "SpliceKitEffectBrowserUIInternal.h"
+#import <stdatomic.h>
 
 #pragma mark - Effect Drag as Adjustment Clip
 
@@ -20,10 +21,9 @@ static IMP sOrigKeyWindowActiveModule = NULL;
 static NSString *sDraggedEffectID = nil;
 static NSString *sDraggedEffectName = nil;
 static NSString *sEffectDragKeyWindowSelectedEffectID = nil;
-static BOOL sEffectDragInstallRetryScheduled = NO;
+enum { EffectDragIdle, EffectDragPending, EffectDragInstalled };
+static atomic_int sEffectDragInstallState;
 static NSInteger sEffectDragInstallAttempts = 0;
-
-static void SpliceKit_scheduleEffectDragInstallRetry(void);
 
 @interface SpliceKitEffectDragModuleProxy : NSProxy {
     id _target;
@@ -209,15 +209,18 @@ static char SpliceKit_swizzled_TLKPerformDragOp(id self, SEL _cmd, id draggingIn
             SpliceKit_clearDraggedEffectState();
             goto fallback;
         }
-        if (effectID.length > 0) {
-            sEffectDragKeyWindowSelectedEffectID = [effectID copy];
+        NSString *previousEffectID = sEffectDragKeyWindowSelectedEffectID;
+        @try {
+            sEffectDragKeyWindowSelectedEffectID = effectID.length ? effectID : nil;
+            ((void (*)(id, SEL, id))objc_msgSend)(timelineModule, adjSel, nil);
+            return 1;
+        } @catch (NSException *e) {
+            SpliceKit_log(@"[EffectDrag] Could not create adjustment clip: %@", e.reason);
+            return 0;
+        } @finally {
+            sEffectDragKeyWindowSelectedEffectID = previousEffectID;
+            SpliceKit_clearDraggedEffectState();
         }
-        ((void (*)(id, SEL, id))objc_msgSend)(timelineModule, adjSel, nil);
-        sEffectDragKeyWindowSelectedEffectID = nil;
-
-        // FCP's native path should have applied the effect and set the clip name.
-        SpliceKit_clearDraggedEffectState();
-        return 1; // YES — drop handled
     }
 
 fallback:
@@ -227,107 +230,90 @@ fallback:
     return ((char (*)(id, SEL, id))sOrigTLKPerformDragOp)(self, _cmd, draggingInfo);
 }
 
-static void SpliceKit_scheduleEffectDragInstallRetry(void) {
-    if ((sOrigValidateEffectsDrop && sOrigTLKPerformDragOp) || sEffectDragInstallRetryScheduled) {
-        return;
-    }
+static BOOL SpliceKit_scheduleEffectDragInstallRetry(void) {
     if (sEffectDragInstallAttempts >= 30) {
         if (sEffectDragInstallAttempts == 30) {
             SpliceKit_log(@"[EffectDrag] Giving up on swizzle install after %ld attempts",
                           (long)sEffectDragInstallAttempts);
             sEffectDragInstallAttempts++;
         }
-        return;
+        return NO;
     }
 
-    sEffectDragInstallRetryScheduled = YES;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        sEffectDragInstallRetryScheduled = NO;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         sEffectDragInstallAttempts++;
+        atomic_store(&sEffectDragInstallState, EffectDragIdle);
         SpliceKit_installEffectDragSwizzlesNow();
     });
+    return YES;
 }
 
 void SpliceKit_installEffectDragSwizzlesNow(void) {
     // Use async dispatch to avoid deadlocking the bridge when the main thread
     // is busy (e.g., loading CompressorKit during startup). The swizzles will
     // be installed on the next main thread run loop iteration.
-    if (sOrigValidateEffectsDrop && sOrigTLKPerformDragOp) return; // Already installed
+    int expected = EffectDragIdle;
+    if (!atomic_compare_exchange_strong(&sEffectDragInstallState, &expected, EffectDragPending)) return;
     SpliceKit_executeOnMainThreadAsync(^{
-        // Wrap in safeInstall — the getActiveTimelineModule() call can crash on
-        // platforms where the editor container class layout has changed.
-        SpliceKit_safeInstall("EffectDragSwizzles", ^{
-            if (sOrigValidateEffectsDrop && sOrigTLKPerformDragOp) {
-                sEffectDragInstallRetryScheduled = NO;
-                return;
-            }
+        __block BOOL retryScheduled = NO;
+        __block BOOL installed = NO;
+        @try {
+            SpliceKit_safeInstall("EffectDragSwizzles", ^{
+                Class tlmClass = Nil;
+                Class tlkClass = Nil;
 
-            Class tlmClass = Nil;
-            Class tlkClass = Nil;
-
-            id activeModule = SpliceKit_getActiveTimelineModule();
-            if (activeModule) {
-                tlmClass = [activeModule class];
-                SEL tvSel = NSSelectorFromString(@"timelineView");
-                if ([activeModule respondsToSelector:tvSel]) {
-                    id timelineView = ((id (*)(id, SEL))objc_msgSend)(activeModule, tvSel);
-                    if (timelineView) {
+                id activeModule = SpliceKit_getActiveTimelineModule();
+                if (activeModule) {
+                    tlmClass = [activeModule class];
+                    SEL tvSel = NSSelectorFromString(@"timelineView");
+                    if ([activeModule respondsToSelector:tvSel]) {
+                        id timelineView = ((id (*)(id, SEL))objc_msgSend)(activeModule, tvSel);
                         tlkClass = [timelineView class];
                     }
                 }
-            }
 
-            if (!tlmClass) tlmClass = SpliceKit_findLoadedClassNamed("FFAnchoredTimelineModule");
-            if (!tlkClass) tlkClass = SpliceKit_findLoadedClassNamed("TLKTimelineView");
-
-            if (!tlmClass || !tlkClass) {
-                if (sEffectDragInstallAttempts == 0) {
-                    SpliceKit_log(@"[EffectDrag] Timeline classes not available yet; waiting to install swizzles");
+                if (!tlmClass) tlmClass = objc_lookUpClass("FFAnchoredTimelineModule");
+                if (!tlkClass) tlkClass = objc_lookUpClass("TLKTimelineView");
+                if (!tlmClass || !tlkClass) {
+                    retryScheduled = SpliceKit_scheduleEffectDragInstallRetry();
+                    return;
                 }
-                SpliceKit_scheduleEffectDragInstallRetry();
-                return;
-            }
 
-            SEL valSel = NSSelectorFromString(@"_validateEffectsDrop:onItem:atIndex:");
-            Method valMethod = class_getInstanceMethod(tlmClass, valSel);
-            if (!sOrigValidateEffectsDrop && valMethod) {
-                sOrigValidateEffectsDrop = method_setImplementation(
-                    valMethod, (IMP)SpliceKit_swizzled_validateEffectsDrop);
-                SpliceKit_log(@"[EffectDrag] Swizzled -[%@ _validateEffectsDrop:onItem:atIndex:]",
-                              NSStringFromClass(tlmClass));
-            }
+                SEL valSel = @selector(_validateEffectsDrop:onItem:atIndex:);
+                Method valMethod = class_getInstanceMethod(tlmClass, valSel);
+                if (!sOrigValidateEffectsDrop && valMethod) {
+                    sOrigValidateEffectsDrop = method_getImplementation(valMethod);
+                    method_setImplementation(valMethod, (IMP)SpliceKit_swizzled_validateEffectsDrop);
+                    SpliceKit_log(@"[EffectDrag] Swizzled -[%@ _validateEffectsDrop:onItem:atIndex:]",
+                                  NSStringFromClass(tlmClass));
+                }
 
-            SEL perfSel = @selector(performDragOperation:);
-            Method perfMethod = class_getInstanceMethod(tlkClass, perfSel);
-            if (!sOrigTLKPerformDragOp && perfMethod) {
-                sOrigTLKPerformDragOp = method_setImplementation(
-                    perfMethod, (IMP)SpliceKit_swizzled_TLKPerformDragOp);
-                SpliceKit_log(@"[EffectDrag] Swizzled -[%@ performDragOperation:]",
-                              NSStringFromClass(tlkClass));
-            }
+                Method perfMethod = class_getInstanceMethod(tlkClass, @selector(performDragOperation:));
+                if (!sOrigTLKPerformDragOp && perfMethod) {
+                    sOrigTLKPerformDragOp = method_getImplementation(perfMethod);
+                    method_setImplementation(perfMethod, (IMP)SpliceKit_swizzled_TLKPerformDragOp);
+                    SpliceKit_log(@"[EffectDrag] Swizzled -[%@ performDragOperation:]",
+                                  NSStringFromClass(tlkClass));
+                }
 
-            Class appClass = [NSApplication class];
-            SEL keyWindowActiveModuleSel = NSSelectorFromString(@"keyWindowActiveModule");
-            Method keyWindowActiveModuleMethod = class_getInstanceMethod(appClass, keyWindowActiveModuleSel);
-            if (!sOrigKeyWindowActiveModule && keyWindowActiveModuleMethod) {
-                sOrigKeyWindowActiveModule = method_setImplementation(
-                    keyWindowActiveModuleMethod, (IMP)SpliceKit_swizzled_keyWindowActiveModule);
-                SpliceKit_log(@"[EffectDrag] Swizzled -[NSApplication keyWindowActiveModule]");
-            }
+                Method keyWindowActiveModuleMethod =
+                    class_getInstanceMethod([NSApplication class], @selector(keyWindowActiveModule));
+                if (!sOrigKeyWindowActiveModule && keyWindowActiveModuleMethod) {
+                    sOrigKeyWindowActiveModule = method_getImplementation(keyWindowActiveModuleMethod);
+                    method_setImplementation(keyWindowActiveModuleMethod, (IMP)SpliceKit_swizzled_keyWindowActiveModule);
+                    SpliceKit_log(@"[EffectDrag] Swizzled -[NSApplication keyWindowActiveModule]");
+                }
 
-            if (!sOrigValidateEffectsDrop || !sOrigTLKPerformDragOp || !sOrigKeyWindowActiveModule) {
-                SpliceKit_log(@"[EffectDrag] Waiting for swizzles: validate=%@ perform=%@ keyWindowActiveModule=%@",
-                              sOrigValidateEffectsDrop ? @"ok" : @"missing",
-                              sOrigTLKPerformDragOp ? @"ok" : @"missing",
-                              sOrigKeyWindowActiveModule ? @"ok" : @"missing");
-                SpliceKit_scheduleEffectDragInstallRetry();
-                return;
-            }
-
-            sEffectDragInstallRetryScheduled = NO;
-            sEffectDragInstallAttempts = 0;
-        });
+                if (!sOrigValidateEffectsDrop || !sOrigTLKPerformDragOp || !sOrigKeyWindowActiveModule) {
+                    retryScheduled = SpliceKit_scheduleEffectDragInstallRetry();
+                } else {
+                    installed = YES;
+                    sEffectDragInstallAttempts = 0;
+                }
+            });
+        } @finally {
+            if (!retryScheduled) atomic_store(&sEffectDragInstallState, installed ? EffectDragInstalled : EffectDragIdle);
+        }
     });
 }
 
@@ -336,8 +322,5 @@ void SpliceKit_installEffectDragAsAdjustmentClip(void) {
         SpliceKit_log(@"[EffectDrag] Install skipped because option is disabled");
         return;
     }
-    SpliceKit_log(@"[EffectDrag] Scheduling install");
-    SpliceKit_executeOnMainThreadAsync(^{
-        SpliceKit_installEffectDragSwizzlesNow();
-    });
+    SpliceKit_installEffectDragSwizzlesNow();
 }

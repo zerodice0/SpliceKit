@@ -99,17 +99,29 @@ static NSPanel  *sOverviewPanel = nil;
 // here so uninstall actually takes effect and so re-enable after an off/on
 // cycle doesn't double-register.
 static NSMutableArray<id> *sOverviewObserverTokens = nil;
+static NSUInteger sOverviewObserverGeneration;
 
 static void OV_addObserver(NSString *name, id object, void (^block)(NSNotification *)) {
     if (!sOverviewObserverTokens) sOverviewObserverTokens = [NSMutableArray array];
+    NSUInteger generation = sOverviewObserverGeneration;
     id token = [[NSNotificationCenter defaultCenter] addObserverForName:name
                                                                  object:object
                                                                   queue:nil
-                                                             usingBlock:block];
+                                                             usingBlock:^(NSNotification *note) {
+        if ([NSThread isMainThread]) {
+            if (generation == sOverviewObserverGeneration) block(note);
+        } else {
+            // FCP can post while holding the lock that a main-thread refresh needs.
+            SpliceKit_executeOnMainThreadAsync(^{
+                if (generation == sOverviewObserverGeneration) block(note);
+            });
+        }
+    }];
     if (token) [sOverviewObserverTokens addObject:token];
 }
 
 static void OV_removeAllObservers(void) {
+    ++sOverviewObserverGeneration;
     if (!sOverviewObserverTokens) return;
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     for (id token in sOverviewObserverTokens) {

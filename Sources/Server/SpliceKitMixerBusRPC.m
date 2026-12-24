@@ -84,40 +84,62 @@ NSDictionary *SpliceKit_handleMixerApplyBusEffect(NSDictionary *params) {
                 return;
             }
 
-            NSString *scopeKey = SpliceKit_mixerManagedBusScopeKey(sequence, rootObject);
-            NSMutableDictionary *managedEntry = SpliceKit_mixerNewManagedBusEntry(role, scopeKey, effect);
-            NSMutableDictionary<NSString *, NSNumber *> *beforeCountsByObject = [NSMutableDictionary dictionary];
+            NSMutableArray *priorEffects = [NSMutableArray arrayWithCapacity:busTargets.count];
             for (NSDictionary *target in busTargets) {
-                id object = target[@"object"];
-                id stack = target[@"effectStack"];
-                NSString *objectKey = SpliceKit_handlePointerKey(object);
-                if (objectKey.length > 0) {
-                    beforeCountsByObject[objectKey] = @(SpliceKit_mixerEffectsInStack(stack).count);
-                }
+                [priorEffects addObject:[SpliceKit_mixerEffectsInStack(target[@"effectStack"]) copy]];
             }
 
-            NSString *applyError = nil;
-            BOOL ok = SpliceKit_mixerApplyAudioEffectIDToObjects(effect[@"effectID"], targetObjects, &applyError);
-            if (!ok) {
-                NSMutableArray *entries = SpliceKit_mixerManagedBusEntriesForRole(role, NO);
-                [entries removeObject:managedEntry];
-                result = @{
-                    @"error": applyError ?: [NSString stringWithFormat:@"Failed to apply audio bus effect '%@'",
-                                             effect[@"name"] ?: effect[@"effectID"]],
-                    @"role": role,
-                    @"effect": effect,
-                };
+            NSString *busy = SpliceKit_openEditError(sequence);
+            if (busy) { result = @{@"error": busy}; return; }
+            id undoHandler = [sequence respondsToSelector:@selector(undoHandler)]
+                ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(undoHandler)) : nil;
+            NSUndoManager *undo = [undoHandler respondsToSelector:@selector(undoManager)]
+                ? ((id (*)(id, SEL))objc_msgSend)(undoHandler, @selector(undoManager)) : nil;
+            if (!undo.isUndoRegistrationEnabled) {
+                result = @{@"error": @"Cannot group bus effect application into one undo step"};
                 return;
             }
 
-            NSMutableArray *afterSummaries = [NSMutableArray arrayWithCapacity:busTargets.count];
-            for (NSDictionary *target in busTargets) {
-                id object = target[@"object"];
-                NSString *objectKey = SpliceKit_handlePointerKey(object);
-                NSUInteger beforeCount = objectKey.length > 0 ? [beforeCountsByObject[objectKey] unsignedIntegerValue] : 0;
-                SpliceKit_mixerCaptureManagedInstanceAfterApply(managedEntry, object, beforeCount);
-                SpliceKit_mixerUpdateObjectAfterBusEffectMutation(object);
-                [afterSummaries addObject:SpliceKit_mixerBusTargetSummary(object, target[@"effectStack"])];
+            // The command takes its own library lock; only group the undo registrations here.
+            NSMutableDictionary *managedEntry = nil;
+            [undo beginUndoGrouping];
+            @try {
+                NSString *applyError = nil;
+                if (!SpliceKit_mixerApplyAudioEffectIDToObjects(effect[@"effectID"], targetObjects, &applyError)) {
+                    result = @{
+                        @"error": applyError ?: [NSString stringWithFormat:@"Failed to apply audio bus effect '%@'",
+                                                 effect[@"name"] ?: effect[@"effectID"]],
+                        @"role": role,
+                        @"effect": effect,
+                    };
+                    return;
+                }
+
+                NSString *scopeKey = SpliceKit_mixerManagedBusScopeKey(sequence, rootObject);
+                managedEntry = SpliceKit_mixerNewManagedBusEntry(role, scopeKey, effect);
+                managedEntry[@"allowObjectFallback"] = @(allowObjectFallback);
+                BOOL capturedAll = YES;
+                for (NSUInteger i = 0; i < targetObjects.count; i++) {
+                    if (!SpliceKit_mixerCaptureManagedInstanceAfterApply(managedEntry, targetObjects[i], priorEffects[i])) {
+                        capturedAll = NO;
+                        SpliceKit_log(@"[Mixer] Could not identify newly applied role bus effect %@", effect[@"effectID"]);
+                    }
+                }
+                @try {
+                    NSString *mixdownError = SpliceKit_mixerRefreshBusMixdown(targetObjects);
+                    if (mixdownError) SpliceKit_log(@"[Mixer] Could not refresh role bus routing: %@", mixdownError);
+                    if (capturedAll) SpliceKit_mixerReconcileManagedBusEffects(allClips, sequence, rootObject);
+                } @catch (NSException *e) {
+                    SpliceKit_log(@"[Mixer] Could not refresh applied bus effect: %@", e.reason);
+                }
+                [undo setActionName:@"Apply Audio Effect"];
+            } @finally {
+                [undo endUndoGrouping];
+            }
+
+            NSMutableArray *afterSummaries = [NSMutableArray arrayWithCapacity:targetObjects.count];
+            for (id object in targetObjects) {
+                [afterSummaries addObject:SpliceKit_mixerBusTargetSummary(object, SpliceKit_mixerBusEffectStackForObject(object))];
             }
 
             result = @{
@@ -190,18 +212,27 @@ BOOL SpliceKit_mixerResolveEffectHandleParams(NSDictionary *params,
         return YES;
     }
 
-    NSString *stackHandle = [params[@"effectStackHandle"] isKindOfClass:[NSString class]] ? params[@"effectStackHandle"] : @"";
-    id stack = stackHandle.length > 0 ? SpliceKit_resolveHandle(stackHandle) : nil;
-    if (!stack) stack = SpliceKit_mixerEffectStackForEffect(effect);
+    NSString *stackHandle = SpliceKit_jsonString(params[@"effectStackHandle"]);
+    if (params[@"effectStackHandle"] && !stackHandle.length) {
+        if (outError) *outError = @"effectStackHandle must be a nonempty string";
+        return YES;
+    }
+    id stack = stackHandle.length ? SpliceKit_resolveHandle(stackHandle) : SpliceKit_mixerEffectStackForEffect(effect);
     if (!stack) {
         if (outError) *outError = @"Unable to resolve effect stack for effect handle";
         return YES;
     }
 
-    NSInteger effectIndex = NSNotFound;
-    NSNumber *effectIndexNumber = [params[@"effectIndex"] isKindOfClass:[NSNumber class]] ? params[@"effectIndex"] : nil;
-    if (effectIndexNumber) effectIndex = [effectIndexNumber integerValue];
-    if (effectIndex == NSNotFound) effectIndex = SpliceKit_mixerIndexOfEffectInStack(stack, effect);
+    NSInteger effectIndex = SpliceKit_mixerIndexOfEffectInStack(stack, effect);
+    if (effectIndex == NSNotFound) {
+        NSArray *effects = [stack isKindOfClass:objc_getClass("FFEffectStack")]
+            ? ((id (*)(id, SEL))objc_msgSend)(stack, @selector(effects)) : nil;
+        if ([effects isKindOfClass:[NSArray class]]) effectIndex = (NSInteger)[effects indexOfObjectIdenticalTo:effect];
+    }
+    if (effectIndex == NSNotFound) {
+        if (outError) *outError = @"Resolved effect is not in the requested stack";
+        return YES;
+    }
 
     if (outEffect) *outEffect = effect;
     if (outStack) *outStack = stack;

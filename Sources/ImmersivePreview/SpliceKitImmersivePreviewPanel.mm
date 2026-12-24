@@ -4,6 +4,9 @@
 //
 
 #import "SpliceKitImmersivePreviewPanelInternal.h"
+#import "SpliceKitTimelineEdit.h"
+
+static char kSKIPNativeViewerModeContext;
 
 @implementation SpliceKitImmersivePreviewPanel
 
@@ -21,6 +24,10 @@
     _cachedPath = @"";
     _renderQueue = dispatch_queue_create("com.splicekit.immersivepreview.render", DISPATCH_QUEUE_SERIAL);
     _metadataQueue = dispatch_queue_create("com.splicekit.immersivepreview.metadata", DISPATCH_QUEUE_SERIAL);
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    [center addObserver:self selector:@selector(projectDidUnload:) name:@"FFTimelineEditorDidUnloadSequenceNotification" object:nil];
+    [center addObserver:self selector:@selector(projectDidUnload:) name:@"FFLibraryDocumentWillCloseNotification" object:nil];
+    [center addObserver:self selector:@selector(viewerWindowDidUpdate:) name:NSWindowDidUpdateNotification object:nil];
     [self resetPerformanceCounters];
     return self;
 }
@@ -28,10 +35,6 @@
 - (void)dealloc {
     SKIPSetNativeFCP360ProjectionPatchEnabled(NO);
     [self.timelineSyncTimer invalidate];
-    NSDictionary *restoreState = self.nativeViewerRestoreState;
-    if (restoreState) {
-        SKIPRestoreNativeFCP360State(restoreState, @"dealloc");
-    }
 }
 
 - (BOOL)isVisible {
@@ -69,78 +72,46 @@
     else [self showPanel];
 }
 
-- (BOOL)showInViewerForCurrentSelection:(NSError **)error {
-    if (![NSThread isMainThread]) {
-        __block BOOL ok = NO;
-        __block NSError *mainError = nil;
-        SpliceKit_executeOnMainThread(^{
-            ok = [self showInViewerForCurrentSelection:&mainError];
-        });
-        if (!ok && error) *error = mainError;
-        return ok;
-    }
-
-    __block NSString *selectedPath = nil;
-    selectedPath = SKIPResolveFirstPathFromSelection();
-
-    NSString *resolvedPath = selectedPath.length > 0
-        ? (SpliceKitBRAWResolveOriginalPathForPublic(selectedPath) ?: selectedPath)
-        : @"";
-    if (![[resolvedPath.pathExtension lowercaseString] isEqualToString:@"braw"]) {
-        if (error) {
-            *error = SKIPImmersivePreviewError(-31, @"No BRAW clip is selected near the playhead for FCP's native 360 viewer");
-        }
+- (BOOL)openNativeViewerForSequence:(id)sequence item:(id)item
+                       timelinePath:(NSString *)timelinePath resolvedPath:(NSString *)resolvedPath
+                               clip:(NSDictionary *)clip error:(NSError **)error {
+    if (SKIPObjectIfSupported(SKIPActiveTimelineModuleForPreview(), @"sequence") != sequence ||
+        SKIPTimelineClipNearPlayhead() != item ||
+        ![SKIPDirectMediaURLForClipObject(item).path isEqualToString:timelinePath]) {
+        if (error) *error = SKIPImmersivePreviewError(-35, @"The active project or BRAW clip changed while its metadata was loading");
         return NO;
     }
-
-    NSError *describeError = nil;
-    NSDictionary *clip = SKIPDescribeImmersiveClipAtPath(resolvedPath, &describeError);
-    if (!clip) {
-        if (error) *error = describeError ?: SKIPImmersivePreviewError(-32, @"Unable to describe the selected BRAW clip");
-        return NO;
-    }
-
     if (self.nativeViewerRestoreState) {
-        SKIPSetNativeFCP360ProjectionPatchEnabled(NO);
-        NSDictionary *restoreStatus = SKIPRestoreNativeFCP360State(self.nativeViewerRestoreState, @"replace");
-        NSMutableDictionary *priorStatus = [self.lastNativeViewerStatus mutableCopy] ?: [NSMutableDictionary dictionary];
-        priorStatus[@"restore"] = restoreStatus ?: @{};
-        self.lastNativeViewerStatus = [priorStatus copy];
-        self.nativeViewerRestoreState = nil;
-    }
-
-    NSError *captureError = nil;
-    NSDictionary *restoreState = SKIPCaptureNativeFCP360RestoreState(resolvedPath, &captureError);
-    if (!restoreState) {
-        if (error) *error = captureError ?: SKIPImmersivePreviewError(-38, @"Unable to capture FCP's current viewer projection state");
-        return NO;
+        NSDictionary *restored = [self restoreNativeViewerWithReason:@"replace"];
+        if (self.nativeViewerRestoreState) {
+            if (error) *error = SKIPImmersivePreviewError(-38, restored[@"error"] ?: @"Could not restore the previous project's projection");
+            return NO;
+        }
     }
 
     SKIPInstallNativeFCP360ProjectionPatch();
     BOOL frameProjectionPatchInstalled = SKIPNativeFCP360ProjectionPatchIsInstalled();
-    SKIPSetNativeFCP360ProjectionPatchEnabled(frameProjectionPatchInstalled);
+    NSDictionary *restoreState = nil;
+    NSDictionary *nativeStatus = SKIPPrepareNativeFCP360ForImmersiveBRAW(
+        sequence, item, timelinePath, resolvedPath, clip, &restoreState, error);
+    if (!nativeStatus) return NO;
 
-    NSError *prepareError = nil;
-    NSDictionary *nativeStatus = SKIPPrepareNativeFCP360ForImmersiveBRAW(resolvedPath, clip, &prepareError);
-    if (!nativeStatus) {
-        SKIPSetNativeFCP360ProjectionPatchEnabled(NO);
-        SKIPRestoreNativeFCP360State(restoreState, @"prepareFailed");
-        if (error) *error = prepareError ?: SKIPImmersivePreviewError(-34, @"Unable to prepare FCP's native 360 viewer for the selected BRAW clip");
+    SKIPSetNativeFCP360ProjectionPatchEnabled(frameProjectionPatchInstalled);
+    self.nativeViewerSequence = sequence;
+    self.nativeViewerLibrary = SKIPObjectIfSupported(sequence, @"library");
+    self.nativeViewerRestoreState = restoreState;
+    if (!SKIPOpenNativeFCP360Viewer(YES, error)) {
+        [self restoreNativeViewerWithReason:@"openFailed"];
+        return NO;
+    }
+    if (!self.nativeViewerRestoreState) {
+        if (error) *error = SKIPImmersivePreviewError(-35, @"The project closed while opening the immersive viewer");
         return NO;
     }
 
     self.selectedPath = resolvedPath;
     self.clipSummary = clip;
-    self.nativeViewerRestoreState = restoreState;
-    self.lastNativeViewerStatus = nativeStatus;
-
-    BOOL opened = SKIPOpenNativeFCP360Viewer(YES, error);
-    if (!opened) {
-        SKIPSetNativeFCP360ProjectionPatchEnabled(NO);
-        SKIPRestoreNativeFCP360State(restoreState, @"openFailed");
-        self.nativeViewerRestoreState = nil;
-        return NO;
-    }
+    [self observeNativeViewer:SKIPActivePlayerContainerModuleForPreview()];
 
     NSMutableDictionary *updatedStatus = [nativeStatus mutableCopy];
     updatedStatus[@"playerOverrides"] = SKIPNormalizeNativeFCP360PlayerModules(clip);
@@ -151,26 +122,156 @@
     return YES;
 }
 
-- (BOOL)showLoadedInViewer:(NSError **)error {
-    if (error) {
-        *error = SKIPImmersivePreviewError(-41, @"FCP's native 360 viewer requires a selected timeline/browser clip; loadPath is decode diagnostics only");
+- (void)showInViewerForCurrentSelectionWithCompletion:(void (^)(BOOL ok, NSError *error))completion {
+    CFTimeInterval deadline = SKIPNow() + 12.0;
+    dispatch_block_t begin = ^{
+        id sequence = SKIPObjectIfSupported(SKIPActiveTimelineModuleForPreview(), @"sequence");
+        id item = nil;
+        NSString *timelinePath = nil;
+        @try {
+            item = SKIPTimelineClipNearPlayhead();
+            timelinePath = SKIPDirectMediaURLForClipObject(item).path;
+        } @catch (NSException *exception) {
+            completion(NO, SKIPImmersivePreviewError(-31, exception.reason ?: exception.name));
+            return;
+        }
+        if (!sequence || !item || !timelinePath.length) {
+            completion(NO, SKIPImmersivePreviewError(-31, @"No BRAW clip is selected near the playhead"));
+            return;
+        }
+        CFTimeInterval remaining = deadline - SKIPNow();
+        if (remaining <= 0) {
+            completion(NO, SKIPImmersivePreviewError(-32, @"Immersive preview timed out"));
+            return;
+        }
+
+        NSUInteger generation = ++self.nativeViewerGeneration;
+        __weak id expectedSequence = sequence;
+        __weak id expectedItem = item;
+        __block void (^finish)(BOOL, NSError *) = completion;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(remaining * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (!finish) return;
+            void (^callback)(BOOL, NSError *) = finish;
+            finish = nil;
+            callback(NO, SKIPImmersivePreviewError(-32, @"Immersive preview timed out"));
+        });
+
+        [self describeClipAtPath:timelinePath completion:^(NSString *path, NSDictionary *clip, NSError *error) {
+            if (!finish) return;
+            void (^callback)(BOOL, NSError *) = finish;
+            finish = nil;
+            id sequence = expectedSequence;
+            id item = expectedItem;
+            BOOL ok = NO;
+            NSError *openError = error;
+            if (SKIPNow() >= deadline) {
+                openError = SKIPImmersivePreviewError(-32, @"Immersive preview timed out");
+            } else if (generation != self.nativeViewerGeneration || !sequence || !item) {
+                openError = SKIPImmersivePreviewError(-35, @"The immersive preview request is no longer current");
+            } else if (clip) {
+                @try {
+                    ok = [self openNativeViewerForSequence:sequence item:item timelinePath:timelinePath
+                                             resolvedPath:path clip:clip error:&openError];
+                } @catch (NSException *exception) {
+                    openError = SKIPImmersivePreviewError(-34, exception.reason ?: exception.name);
+                }
+            }
+            callback(ok, openError);
+        }];
+    };
+    SpliceKit_executeOnMainThread(begin);
+}
+
+- (NSDictionary *)restoreNativeViewerWithReason:(NSString *)reason {
+    SKIPSetNativeFCP360ProjectionPatchEnabled(NO);
+    NSDictionary *state = self.nativeViewerRestoreState;
+    if (!state) return @{};
+    self.nativeViewerRestoreState = nil;
+    NSDictionary *result = SKIPRestoreNativeFCP360State(state, reason);
+    if (![result[@"status"] isEqual:@"ok"] && self.nativeViewerSequence && self.nativeViewerLibrary) {
+        self.nativeViewerRestoreState = state;
+    } else {
+        self.nativeViewerSequence = nil;
+        self.nativeViewerLibrary = nil;
+        [self observeNativeViewer:nil];
     }
-    return NO;
+    NSMutableDictionary *status = [self.lastNativeViewerStatus mutableCopy] ?: [NSMutableDictionary dictionary];
+    status[@"restore"] = result;
+    status[@"visible"] = @(SKIPNativeFCP360ViewerIsVisible());
+    self.lastNativeViewerStatus = [status copy];
+    return result;
+}
+
+- (void)projectDidUnload:(NSNotification *)notification {
+    dispatch_block_t clear = ^{
+        BOOL libraryClosing = [notification.name isEqualToString:@"FFLibraryDocumentWillCloseNotification"];
+        id closingLibrary = libraryClosing ? (SKIPObjectIfSupported(notification.object, @"library") ?: notification.object) : nil;
+        id owner = self.nativeViewerLibrary;
+        if (closingLibrary && owner && closingLibrary != owner) return;
+
+        self.nativeViewerGeneration++;
+        // Switching roots unloads the timeline editor without closing its library.
+        if (!self.nativeViewerSequence || !owner || (libraryClosing && closingLibrary == owner)) {
+            self.nativeViewerRestoreState = nil;
+            self.nativeViewerSequence = nil;
+            self.nativeViewerLibrary = nil;
+            [self observeNativeViewer:nil];
+        }
+        self.timelinePathItem = nil;
+        self.timelinePathSource = nil;
+        self.resolvedTimelinePath = nil;
+        self.lastTimelineSyncSnapshot = nil;
+        SKIPSetNativeFCP360ProjectionPatchEnabled(NO);
+    };
+    if ([NSThread isMainThread]) clear();
+    else SpliceKit_executeOnMainThreadAsync(clear);
+}
+
+- (void)observeNativeViewer:(id)viewer {
+    id previous = self.observedNativeViewer;
+    if (previous == viewer) return;
+    if (previous) [previous removeObserver:self forKeyPath:@"mode" context:&kSKIPNativeViewerModeContext];
+    self.observedNativeViewer = nil;
+    if (!viewer) return;
+    @try {
+        [viewer addObserver:self forKeyPath:@"mode" options:0 context:&kSKIPNativeViewerModeContext];
+        self.observedNativeViewer = viewer;
+    } @catch (NSException *exception) {
+        SpliceKit_log(@"[ImmersivePreview] Native viewer mode observation failed: %@", exception.reason ?: exception.name);
+    }
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
+                        change:(NSDictionary *)change context:(void *)context {
+    if (context == &kSKIPNativeViewerModeContext) {
+        SpliceKit_executeOnMainThreadAsync(^{ [self restoreIfNativeViewerClosed]; });
+        return;
+    }
+    [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+}
+
+- (void)viewerWindowDidUpdate:(NSNotification *)notification {
+    if (!self.nativeViewerRestoreState || self.nativeViewerCloseQueued || SKIPNativeFCP360ViewerIsVisible()) return;
+    // Mode notifications may be absent on older builds, or when FCP unloads a viewer.
+    self.nativeViewerCloseQueued = YES;
+    SpliceKit_executeOnMainThreadAsync(^{
+        self.nativeViewerCloseQueued = NO;
+        [self restoreIfNativeViewerClosed];
+    });
+}
+
+- (void)restoreIfNativeViewerClosed {
+    if (!self.nativeViewerRestoreState || SKIPNativeFCP360ViewerIsVisible()) return;
+    if ([self.lastNativeViewerStatus[@"restore"][@"status"] isEqual:@"error"] ||
+        SpliceKit_openEditError(self.nativeViewerSequence)) return;
+    [self restoreNativeViewerWithReason:@"nativeViewerClosed"];
 }
 
 - (void)hideInViewer {
+    self.nativeViewerGeneration++;
     [[SKIPImmersiveViewerOverlayHost sharedHost] hide];
     SKIPCloseNativeFCP360Viewer();
-    SKIPSetNativeFCP360ProjectionPatchEnabled(NO);
-    NSDictionary *restoreState = self.nativeViewerRestoreState;
-    if (restoreState) {
-        NSDictionary *restoreStatus = SKIPRestoreNativeFCP360State(restoreState, @"hide");
-        NSMutableDictionary *updatedStatus = [self.lastNativeViewerStatus mutableCopy] ?: [NSMutableDictionary dictionary];
-        updatedStatus[@"restore"] = restoreStatus ?: @{};
-        updatedStatus[@"visible"] = @(SKIPNativeFCP360ViewerIsVisible());
-        self.lastNativeViewerStatus = [updatedStatus copy];
-        self.nativeViewerRestoreState = nil;
-    }
+    [self restoreNativeViewerWithReason:@"hide"];
     if (!self.isVisible) {
         [self invalidateDecodeCache];
     }
@@ -218,80 +319,40 @@
     return (uint32_t)MIN(MAX(value, 0), maxFrame);
 }
 
-- (BOOL)loadSelectedClipWithError:(NSError **)error {
-    SpliceKit_log(@"[ImmersivePreview] loadSelectedClipWithError enter");
-    NSString *path = SKIPResolveFirstPathFromSelection();
-    if (path.length == 0) {
-        if (error) {
-            *error = [NSError errorWithDomain:@"SpliceKitImmersivePreview" code:-20
-                                     userInfo:@{NSLocalizedDescriptionKey: @"No immersive BRAW clip is currently selected"}];
-        }
-        return NO;
-    }
-    return [self loadClipAtPath:path error:error];
-}
-
-- (BOOL)loadClipAtPath:(NSString *)path error:(NSError **)error {
-    NSString *standardizedPath = path.stringByStandardizingPath ?: @"";
-    SpliceKit_log(@"[ImmersivePreview] loadClipAtPath path=%@", standardizedPath ?: @"");
-    NSError *describeError = nil;
-    NSDictionary *clip = SKIPDescribeImmersiveClipAtPath(standardizedPath, &describeError);
-    if (!clip) {
-        SpliceKit_log(@"[ImmersivePreview] loadClipAtPath describe failed error=%@", describeError.localizedDescription ?: @"<none>");
-        if (error) *error = describeError;
-        return NO;
-    }
-
-    if ([NSThread isMainThread]) {
-        return [self applyLoadedClipSummary:clip forPath:standardizedPath error:error];
-    }
-
-    __block BOOL ok = NO;
-    __block NSError *applyError = nil;
-    dispatch_sync(dispatch_get_main_queue(), ^{
-        ok = [self applyLoadedClipSummary:clip forPath:standardizedPath error:&applyError];
-    });
-    if (!ok && error) *error = applyError;
-    return ok;
-}
-
-- (void)loadClipAtPathAsync:(NSString *)path
-                 completion:(void (^)(BOOL ok, NSError *error))completion {
-    NSString *pathCopy = [path.stringByStandardizingPath copy] ?: @"";
-    dispatch_queue_t queue = self.metadataQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-    __weak SpliceKitImmersivePreviewPanel *weakSelf = self;
-    dispatch_async(queue, ^{
+- (void)describeClipAtPath:(NSString *)path
+               completion:(void (^)(NSString *resolved, NSDictionary *clip, NSError *error))completion {
+    NSString *pathCopy = [path copy];
+    dispatch_async(self.metadataQueue, ^{
         @autoreleasepool {
             NSError *describeError = nil;
             NSDictionary *clip = nil;
+            NSString *resolvedPath = nil;
             @try {
-                clip = SKIPDescribeImmersiveClipAtPath(pathCopy, &describeError);
+                resolvedPath = SKIPNormalizeImmersiveMediaPath(pathCopy);
+                clip = SKIPDescribeImmersiveClipAtPath(resolvedPath, &describeError);
             } @catch (NSException *exception) {
                 describeError = SKIPImmersivePreviewError(-28,
                                                           [NSString stringWithFormat:@"Immersive describe failed: %@",
                                                            exception.reason ?: exception.name]);
             }
-            dispatch_async(dispatch_get_main_queue(), ^{
-                SpliceKitImmersivePreviewPanel *strongSelf = weakSelf;
-                if (!strongSelf) {
-                    if (completion) completion(NO, SKIPImmersivePreviewError(-26, @"Immersive preview panel was released before load completed"));
-                    return;
-                }
-                NSError *applyError = describeError;
-                BOOL ok = NO;
-                if (clip) {
-                    @try {
-                        ok = [strongSelf applyLoadedClipSummary:clip forPath:pathCopy error:&applyError];
-                    } @catch (NSException *exception) {
-                        applyError = SKIPImmersivePreviewError(-27,
-                                                               [NSString stringWithFormat:@"Immersive load failed: %@",
-                                                                exception.reason ?: exception.name]);
-                    }
-                }
-                if (completion) completion(ok, applyError);
-            });
+            SpliceKit_executeOnMainThreadAsync(^{ completion(resolvedPath, clip, describeError); });
         }
     });
+}
+
+- (void)loadClipAtPathAsync:(NSString *)path completion:(void (^)(BOOL ok, NSError *error))completion {
+    [self describeClipAtPath:path completion:^(NSString *resolved, NSDictionary *clip, NSError *error) {
+        NSError *applyError = error;
+        BOOL ok = NO;
+        if (clip) {
+            @try {
+                ok = [self applyLoadedClipSummary:clip forPath:resolved error:&applyError];
+            } @catch (NSException *exception) {
+                applyError = SKIPImmersivePreviewError(-27, exception.reason ?: exception.name);
+            }
+        }
+        if (completion) completion(ok, applyError);
+    }];
 }
 
 - (BOOL)applyLoadedClipSummary:(NSDictionary *)clipSummary

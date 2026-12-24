@@ -32,6 +32,7 @@ static const CGFloat kSpliceKitMixerFaderWidth = 92.0;
         return;
     }
     [self stopPolling];
+    [self finishFaderTracking];
     [self.panel orderOut:nil];
 }
 
@@ -41,6 +42,12 @@ static const CGFloat kSpliceKitMixerFaderWidth = 92.0;
 
 - (void)windowWillClose:(NSNotification *)notification {
     [self stopPolling];
+    [self finishFaderTracking];
+}
+
+- (void)finishFaderTracking {
+    [self.masterFaderView finishTracking];
+    for (SpliceKitFaderView *fv in self.faderViews) [fv finishTracking];
 }
 
 #pragma mark - Panel Setup

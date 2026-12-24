@@ -66,17 +66,22 @@ BOOL SpliceKit_sendTimelineSimpleAction(id timeline, NSString *selectorName) {
 BOOL SpliceKit_transitionGetItemBounds(id item, double *outStart, double *outEnd) {
     if (!item || !outStart || !outEnd) return NO;
 
-    SEL startSel = @selector(timelineStartTime);
-    SEL durSel = @selector(duration);
-    if (![item respondsToSelector:startSel] || ![item respondsToSelector:durSel]) return NO;
+    SEL rangeSel = @selector(timelineRange);
+    CMTimeRange range;
+    if ([item respondsToSelector:rangeSel]) {
+        range = ((CMTimeRange (*)(id, SEL))STRET_MSG)(item, rangeSel);
+    } else {
+        SEL startSel = @selector(timelineStartTime);
+        SEL durSel = @selector(duration);
+        if (![item respondsToSelector:startSel] || ![item respondsToSelector:durSel]) return NO;
+        range.start = ((CMTime (*)(id, SEL))STRET_MSG)(item, startSel);
+        range.duration = ((CMTime (*)(id, SEL))STRET_MSG)(item, durSel);
+    }
+    if (!CMTIME_IS_NUMERIC(range.start) || !CMTIME_IS_NUMERIC(range.duration) || range.duration.value <= 0) return NO;
 
-    SpliceKit_CMTime start = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, startSel);
-    SpliceKit_CMTime duration = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, durSel);
-    if (start.timescale <= 0 || duration.timescale <= 0) return NO;
-
-    *outStart = (double)start.value / (double)start.timescale;
-    *outEnd = *outStart + ((double)duration.value / (double)duration.timescale);
-    return YES;
+    *outStart = CMTimeGetSeconds(range.start);
+    *outEnd = CMTimeGetSeconds(CMTimeRangeGetEnd(range));
+    return isfinite(*outEnd);
 }
 
 BOOL SpliceKit_transitionGetItemBoundsInContext(id context, id item,

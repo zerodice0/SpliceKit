@@ -69,8 +69,8 @@ void SpliceKitTranscriptDiag_logBinaryInfo(NSString *binaryPath) {
     csTask.standardError = csPipe;
     @try {
         [csTask launch];
-        [csTask waitUntilExit];
         NSData *csOut = [csPipe.fileHandleForReading readDataToEndOfFile];
+        [csTask waitUntilExit];
         NSString *csStr = [[NSString alloc] initWithData:csOut encoding:NSUTF8StringEncoding];
         if (csTask.terminationStatus == 0) {
             SpliceKit_log(@"[TranscriptDiag]   Codesign: valid");

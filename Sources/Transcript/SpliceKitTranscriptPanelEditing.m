@@ -248,18 +248,4 @@
     return response;
 }
 
-- (void)scheduleRetranscribe {
-    SpliceKit_log(@"[Transcript] Scheduling re-transcribe after edit...");
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self updateStatusUI:@"Refreshing transcript..."];
-        self.spinner.hidden = NO;
-        [self.spinner startAnimation:nil];
-    });
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        [self performTimelineTranscription];
-    });
-}
-
 @end

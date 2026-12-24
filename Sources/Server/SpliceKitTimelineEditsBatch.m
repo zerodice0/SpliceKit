@@ -5,6 +5,36 @@
 
 #import "SpliceKitServerInternal.h"
 
+// The time limit equals the longest time the MCP client waits for a batch.
+enum { SpliceKit_batchWorkLimit = 10000, SpliceKit_batchTimeLimit = 300 };
+
+static NSString *SpliceKit_batchLimitsError(NSArray *actions) {
+    if (actions.count > SpliceKit_batchWorkLimit) return @"Batch limit is 10000 actions including repeats";
+    NSUInteger work = actions.count;
+    for (id entry in actions) {
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *action = entry;
+        id type = action[@"type"] ?: @"timeline";
+        if ([type isEqual:@"wait"]) {
+            NSNumber *seconds = SpliceKit_jsonNumber(action[@"seconds"] ?: @0);
+            if (!seconds || seconds.doubleValue > SpliceKit_batchTimeLimit) {
+                return @"Each batch wait must be finite and at most 300 seconds";
+            }
+        } else if ([type isEqual:@"timeline"] || [type isEqual:@"playback"]) {
+            NSNumber *repeat = SpliceKit_jsonNumber(action[@"repeat"] ?: @1);
+            if (!repeat || floor(repeat.doubleValue) != repeat.doubleValue) {
+                return @"Batch repeat must be a finite integer";
+            }
+            double count = MAX(1.0, repeat.doubleValue);
+            if (count > SpliceKit_batchWorkLimit - work + 1) {
+                return @"Batch limit is 10000 actions including repeats";
+            }
+            work += (NSUInteger)count - 1;
+        }
+    }
+    return nil;
+}
+
 // Batch timeline/playback actions executed server-side (no per-action round-trip)
 NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
     NSArray *actions = params[@"actions"];
@@ -12,12 +42,22 @@ NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
         return @{@"error": @"actions array required"};
     }
 
+    NSString *limitsError = SpliceKit_batchLimitsError(actions);
+    if (limitsError) return @{@"error": limitsError};
     BOOL onMain = [NSThread isMainThread];
+    NSTimeInterval budget = onMain ? 17.5 : SpliceKit_batchTimeLimit;
+    NSProcessInfo *clock = NSProcessInfo.processInfo;
+    NSTimeInterval batchDeadline = clock.systemUptime + budget;
+    NSString *stopReason = [NSString stringWithFormat:@"Batch stopped after %.1f seconds", budget];
+    BOOL budgetReached = NO;
+    NSUInteger stoppedAt = 0;
     NSMutableArray *results = [NSMutableArray arrayWithCapacity:actions.count];
     NSMutableArray *errors = [NSMutableArray array];
     NSUInteger executed = 0;
 
     for (id entry in actions) {
+        stoppedAt = results.count;
+        if (clock.systemUptime >= batchDeadline) { budgetReached = YES; break; }
         NSString *summary = @"invalid action";
         NSString *type = @"";
         NSString *actionName = @"";
@@ -36,16 +76,17 @@ NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
                     double secs = [act[@"seconds"] doubleValue];
                     if (secs <= 0) secs = 0.5;
                     summary = [NSString stringWithFormat:@"wait %.2fs", secs];
-                    if (!isfinite(secs)) {
-                        failure = @"Wait duration must be finite";
+                    NSTimeInterval timeLeft = batchDeadline - clock.systemUptime;
+                    if (secs > timeLeft) {
+                        budgetReached = YES;
+                        failure = stopReason;
                     } else if (onMain) {
-                        SpliceKit_spinUntil(secs, ^BOOL{ return NO; });
+                        SpliceKit_spinUntil(secs, ^BOOL{ return clock.systemUptime >= batchDeadline; });
                     } else {
                         [NSThread sleepForTimeInterval:secs];
                     }
                 } else if (playback || [type isEqualToString:@"timeline"]) {
-                    NSInteger repeat = [act[@"repeat"] integerValue];
-                    repeat = MAX(1, repeat);
+                    NSInteger repeat = (NSInteger)MAX(1.0, [act[@"repeat"] doubleValue]);
                     summary = [NSString stringWithFormat:@"%@.%@%@", type, actionName,
                                repeat > 1 ? [NSString stringWithFormat:@" x%ld", (long)repeat] : @""];
                     if (actionName.length == 0) {
@@ -53,16 +94,21 @@ NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
                     } else {
                         NSDictionary *actionParams = @{@"action": actionName};
                         while (completedRepeats < repeat) {
+                            if (clock.systemUptime >= batchDeadline) {
+                                budgetReached = YES;
+                                failure = stopReason;
+                                break;
+                            }
                             NSInteger remaining = repeat - completedRepeats;
                             __block NSInteger finished = 0;
                             __block NSString *chunkFailure = nil;
                             SpliceKit_executeOnMainThread(^{
+                                if (clock.systemUptime >= batchDeadline) return;
                                 if (playback && SpliceKit_tryStepFrames(actionName, remaining)) {
                                     finished = remaining;
                                     return;
                                 }
-                                NSProcessInfo *clock = [NSProcessInfo processInfo];
-                                NSTimeInterval deadline = clock.systemUptime + 0.25;
+                                NSTimeInterval deadline = MIN(batchDeadline, clock.systemUptime + 0.25);
                                 do {
                                     @autoreleasepool {
                                         @try {
@@ -86,14 +132,33 @@ NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
                                 failure = chunkFailure;
                                 break;
                             }
+                            if (finished == 0) {
+                                budgetReached = YES;
+                                failure = stopReason;
+                                break;
+                            }
                         }
                     }
                 } else if ([type isEqualToString:@"seek"]) {
-                    double secs = [act[@"seconds"] doubleValue];
-                    summary = [NSString stringWithFormat:@"seek %.2fs", secs];
-                    // The seek handler dispatches to the main thread once.
-                    NSDictionary *response = SpliceKit_handlePlaybackSeek(@{@"seconds": @(secs)});
-                    failure = response ? response[@"error"] : @"Seek did not return a result";
+                    NSNumber *seconds = SpliceKit_jsonNumber(act[@"seconds"]);
+                    if (!seconds) {
+                        failure = @"Seek requires finite seconds";
+                    } else {
+                        summary = [NSString stringWithFormat:@"seek %.2fs", seconds.doubleValue];
+                        __block NSDictionary *response = nil;
+                        __block BOOL started = NO;
+                        SpliceKit_executeOnMainThread(^{
+                            if (clock.systemUptime >= batchDeadline) return;
+                            started = YES;
+                            response = SpliceKit_handlePlaybackSeek(@{@"seconds": seconds});
+                        });
+                        if (!started) {
+                            budgetReached = YES;
+                            failure = stopReason;
+                        } else {
+                            failure = response ? response[@"error"] : @"Seek did not return a result";
+                        }
+                    }
                 } else {
                     summary = [NSString stringWithFormat:@"unknown type: %@", type];
                     failure = summary;
@@ -125,15 +190,17 @@ NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
                 @"results": results, @"stoppedAt": @(index),
             }}};
         }
+        if (budgetReached) break;
     }
 
-    return @{
-        @"status": @"ok",
-        @"executed": @(executed),
-        @"failed": @(errors.count),
-        @"errors": errors,
-        @"results": results,
-    };
+    if (budgetReached) {
+        return @{@"status": @"partial", @"executed": @(executed), @"failed": @(errors.count),
+                 @"errors": errors, @"results": results, @"stopReason": stopReason,
+                 @"actionLimit": @(SpliceKit_batchWorkLimit),
+                 @"timeBudgetSeconds": @(budget), @"stoppedAt": @(stoppedAt)};
+    }
+    return @{@"status": @"ok", @"executed": @(executed), @"failed": @(errors.count),
+             @"errors": errors, @"results": results};
 }
 
 static NSUInteger SpliceKit_batchClipEffectCount(id clip, BOOL audio) {

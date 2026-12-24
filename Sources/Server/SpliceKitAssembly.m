@@ -89,11 +89,13 @@ static NSDictionary *SpliceKit_parseAssemblyOptions(NSDictionary *params, Splice
     if (segmentMaxStep < segmentMinStep) segmentMaxStep = segmentMinStep;
 
     NSMutableDictionary<NSNumber *, NSNumber *> *stepWeights = [NSMutableDictionary dictionary];
-    for (id rawKey in rawStepWeights) {
-        NSInteger step = [rawKey integerValue];
-        NSInteger weight = [rawStepWeights[rawKey] integerValue];
-        if (step < segmentMinStep || step > segmentMaxStep || weight <= 0) continue;
-        stepWeights[@(step)] = @(weight);
+    for (NSString *key in rawStepWeights) {
+        if (![key isKindOfClass:[NSString class]]) return @{@"error": @"stepWeights keys must be step numbers"};
+        NSInteger step = key.integerValue;
+        if (step < segmentMinStep || step > segmentMaxStep) continue;
+        NSNumber *weight = SpliceKit_jsonNumber(rawStepWeights[key]);
+        if (!weight || weight.doubleValue >= 0x1p63) return @{@"error": @"stepWeights must be finite numbers below 2^63"};
+        if (weight.longLongValue > 0) stepWeights[@(step)] = @(weight.longLongValue);
     }
 
     options->sourceHandle = sourceHandle;
@@ -121,22 +123,18 @@ NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *params) {
     NSDictionary *error = SpliceKit_parseAssemblyOptions(params, &options);
     if (error) return error;
 
-    __block NSDictionary *result = nil;
+    if (NSThread.isMainThread) return @{@"error": @"Beat assembly must run off the main thread"};
+    __block SpliceKit_AssemblyCandidates candidates = {0};
+    __block NSDictionary *failure = @{@"error": @"Could not read the assembly source and clip pool"};
     SpliceKit_executeOnMainThread(^{
-        @try {
-            SpliceKit_AssemblyCandidates candidates = {0};
-            result = SpliceKit_collectAssemblyCandidates(&options, &candidates);
-            if (result) return;
-
-            SpliceKit_AssemblyPlan plan = {0};
-            result = SpliceKit_planAssemblySegments(&options, &candidates, &plan);
-            if (result) return;
-
-            result = SpliceKit_buildAssembly(&options, &candidates, &plan);
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
-        }
+        failure = SpliceKit_snapshotAssemblyCandidates(&options, &candidates);
     });
+    if (failure) return failure;
+    failure = SpliceKit_resolveAssemblyCandidates(&options, &candidates);
+    if (failure) return failure;
 
-    return result ?: @{@"error": @"Failed to assemble random clips to song beats"};
+    SpliceKit_AssemblyPlan plan = {0};
+    failure = SpliceKit_planAssemblySegments(&options, &candidates, &plan);
+    if (failure) return failure;
+    return SpliceKit_buildAssembly(&options, &candidates, &plan);
 }

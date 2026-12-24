@@ -154,27 +154,25 @@ NSString *SpliceKitLogPanel_logPath(void) {
     __weak typeof(self) weakSelf = self;
     NSFileHandle *readHandle = self.unifiedLogPipe.fileHandleForReading;
     readHandle.readabilityHandler = ^(NSFileHandle *handle) {
-        NSData *data = [handle availableData];
-        if (data.length == 0) {
-            handle.readabilityHandler = nil;
-            return;
+        NSData *data = nil;
+        @try {
+            data = [handle availableData];
+        } @catch (NSException *exception) {
+            SpliceKit_log(@"[LogPanel] Unified log read failed: %@", exception.reason);
         }
-        [weakSelf handleUnifiedLogChunk:data];
-    };
-
-    self.unifiedLogTask.terminationHandler = ^(__unused NSTask *task) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (weakSelf.unifiedLogPipe.fileHandleForReading == readHandle) {
-                readHandle.readabilityHandler = nil;
-            }
-            weakSelf.unifiedLogTask = nil;
-            weakSelf.unifiedLogPipe = nil;
-            weakSelf.unifiedLogBuffer = nil;
+        if (data.length == 0) handle.readabilityHandler = nil;
+        SpliceKit_executeOnMainThreadAsync(^{
+            SpliceKitLogPanel *panel = weakSelf;
+            if (panel.unifiedLogPipe.fileHandleForReading != handle) return;
+            if (data.length > 0) [panel handleUnifiedLogChunk:data];
+            else [panel stopUnifiedLogStream];
         });
     };
 
     NSError *error = nil;
     if (![self.unifiedLogTask launchAndReturnError:&error]) {
+        // A task that never launched has no process to terminate.
+        readHandle.readabilityHandler = nil;
         self.unifiedLogTask = nil;
         self.unifiedLogPipe = nil;
         self.unifiedLogBuffer = nil;
@@ -194,62 +192,44 @@ NSString *SpliceKitLogPanel_logPath(void) {
 
 - (void)stopUnifiedLogStream {
     self.unifiedLogPipe.fileHandleForReading.readabilityHandler = nil;
-    if (self.unifiedLogTask) {
-        if (self.unifiedLogTask.running) [self.unifiedLogTask terminate];
-        self.unifiedLogTask.terminationHandler = nil;
-    }
+    if (self.unifiedLogTask.running) [self.unifiedLogTask terminate];
     self.unifiedLogTask = nil;
     self.unifiedLogPipe = nil;
     self.unifiedLogBuffer = nil;
 }
 
 - (void)handleUnifiedLogChunk:(NSData *)data {
-    if (data.length == 0 || !self.includeUnifiedLogs) return;
+    if (!self.includeUnifiedLogs) return;
 
-    @synchronized (self) {
-        [self.unifiedLogBuffer appendData:data];
-        NSMutableArray<NSString *> *lines = [NSMutableArray array];
-        const char *bytes = self.unifiedLogBuffer.bytes;
-        NSUInteger length = self.unifiedLogBuffer.length;
-        NSUInteger start = 0;
+    NSMutableData *buffer = self.unifiedLogBuffer;
+    NSUInteger firstNewByte = buffer.length;
+    [buffer appendData:data];
+    const char *bytes = buffer.bytes;
+    NSUInteger length = buffer.length;
+    NSUInteger start = 0;
+    NSMutableString *joined = nil;
 
-        for (NSUInteger i = 0; i < length; i++) {
-            if (bytes[i] != '\n') continue;
-            NSData *lineData = [self.unifiedLogBuffer subdataWithRange:NSMakeRange(start, i - start)];
-            NSString *line = [[NSString alloc] initWithData:lineData encoding:NSUTF8StringEncoding];
-            if (!line) line = [[NSString alloc] initWithData:lineData encoding:NSISOLatin1StringEncoding];
-            if (line.length > 0 &&
-                ![line hasPrefix:@"Filtering the log data using"] &&
-                ![line hasPrefix:@"Timestamp"]) {
-                [lines addObject:line];
-            }
-            start = i + 1;
+    for (NSUInteger i = firstNewByte; i < length; i++) {
+        if (bytes[i] != '\n') continue;
+        NSString *line = [[NSString alloc] initWithBytes:bytes + start length:i - start encoding:NSUTF8StringEncoding];
+        if (!line) line = [[NSString alloc] initWithBytes:bytes + start length:i - start encoding:NSISOLatin1StringEncoding];
+        start = i + 1;
+        if (!line.length || [line hasPrefix:@"Filtering the log data using"] || [line hasPrefix:@"Timestamp"]) continue;
+
+        NSString *storedLine = [line stringByAppendingString:@"\n"];
+        [self.unifiedLines addObject:storedLine];
+        if (self.unifiedLines.count > kSKLogPanelMaxUnifiedLines) {
+            [self.unifiedLines removeObjectAtIndex:0];
         }
-
-        if (start > 0) {
-            NSData *remaining = start < length
-                ? [self.unifiedLogBuffer subdataWithRange:NSMakeRange(start, length - start)]
-                : [NSData data];
-            self.unifiedLogBuffer = [remaining mutableCopy];
-        }
-
-        if (lines.count == 0) return;
-        NSMutableString *joined = [NSMutableString string];
-        for (NSString *line in lines) {
-            NSString *storedLine = [line stringByAppendingString:@"\n"];
-            [self.unifiedLines addObject:storedLine];
-            if (self.unifiedLines.count > kSKLogPanelMaxUnifiedLines) {
-                [self.unifiedLines removeObjectAtIndex:0];
-            }
-            if ([self lineMatchesUnifiedMode:storedLine] &&
-                [self lineMatchesFilter:storedLine source:SKLogLineSourceUnified]) {
-                [joined appendString:storedLine];
-            }
-        }
-        if (joined.length > 0) {
-            [self enqueueDisplayedText:joined wantsScroll:YES];
+        if ([self lineMatchesUnifiedMode:storedLine] &&
+            [self lineMatchesFilter:storedLine source:SKLogLineSourceUnified]) {
+            if (!joined) joined = [NSMutableString string];
+            [joined appendString:storedLine];
         }
     }
+
+    if (start > 0) [buffer replaceBytesInRange:NSMakeRange(0, start) withBytes:NULL length:0];
+    if (joined.length > 0) [self enqueueDisplayedText:joined wantsScroll:YES];
 }
 
 - (void)pollLogFile:(__unused NSTimer *)timer {

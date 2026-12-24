@@ -4,6 +4,7 @@
 //
 
 #import "SpliceKitServerInternal.h"
+#import "../URLImport/SpliceKitURLImportInternal.h"
 
 #pragma mark - Media Import
 
@@ -70,23 +71,46 @@ static id SpliceKit_resolveMediaImportEvent(NSString *libraryName, NSString *eve
 //
 // Returns { status, event, imported:[{path, handle, name}], skipped:[{path, reason}] }.
 NSDictionary *SpliceKit_handleMediaImportFile(NSDictionary *params) {
-    id pathsAny = params[@"paths"];
-    NSString *single = [params[@"path"] isKindOfClass:[NSString class]] ? params[@"path"] : nil;
-    NSMutableArray<NSString *> *paths = [NSMutableArray array];
-    if ([pathsAny isKindOfClass:[NSArray class]]) {
-        for (id p in (NSArray *)pathsAny) {
-            if ([p isKindOfClass:[NSString class]] && [(NSString *)p length]) [paths addObject:p];
-        }
+    NSArray *pathsAny = params[@"paths"];
+    NSString *single = SpliceKit_jsonString(params[@"path"]);
+    if ((pathsAny && ![pathsAny isKindOfClass:[NSArray class]]) || (params[@"path"] && !single.length)) {
+        return @{@"error": @"paths must be an array of path strings and path must be a non-empty string"};
+    }
+
+    NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:pathsAny.count + (single != nil)];
+    for (id p in pathsAny) {
+        NSString *path = SpliceKit_jsonString(p);
+        if (!path.length) return @{@"error": @"paths must contain non-empty path strings"};
+        [paths addObject:path];
     }
     if (single) [paths addObject:single];
     if (paths.count == 0) {
         return @{@"error": @"No paths provided. Pass `paths` (array of absolute file paths) or `path` (single)."};
     }
 
-    NSString *libHint = [params[@"library"] isKindOfClass:[NSString class]] ? params[@"library"] : nil;
-    NSString *eventHint = [params[@"event"] isKindOfClass:[NSString class]] ? params[@"event"] : nil;
-    NSNumber *manageNum = [params[@"manageFileType"] isKindOfClass:[NSNumber class]] ? params[@"manageFileType"] : nil;
-    int manageFileType = manageNum ? [manageNum intValue] : 0;
+    NSString *libHint = SpliceKit_jsonString(params[@"library"]);
+    NSString *eventHint = SpliceKit_jsonString(params[@"event"]);
+    if ((params[@"library"] && !libHint) || (params[@"event"] && !eventHint)) {
+        return @{@"error": @"library and event must be strings"};
+    }
+    NSNumber *manageNum = SpliceKit_jsonNumber(params[@"manageFileType"] ?: @0);
+    if (!manageNum || manageNum.doubleValue != (double)manageNum.intValue || manageNum.intValue < 0) {
+        return @{@"error": @"manageFileType must be a non-negative integer"};
+    }
+    int manageFileType = manageNum.intValue;
+
+    NSMutableDictionary<NSString *, NSURL *> *sourceURLs = [NSMutableDictionary dictionaryWithCapacity:paths.count];
+    NSFileManager *files = [NSFileManager defaultManager];
+    for (NSString *path in paths) {
+        if ([files fileExistsAtPath:path]) sourceURLs[path] = [NSURL fileURLWithPath:path];
+    }
+    NSDictionary<NSURL *, NSURL *> *rewrites = nil;
+    // Remux before taking the library's write lock. Native UI imports use the same cache.
+    if (![NSThread isMainThread] && sourceURLs.count) {
+        NSString *prepareError = nil;
+        rewrites = SpliceKitURLImportPrepareLocalURLs(sourceURLs.allValues, &prepareError);
+        if (prepareError) SpliceKit_log(@"[MediaImport] Local media preparation: %@", prepareError);
+    }
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
@@ -101,38 +125,46 @@ NSDictionary *SpliceKit_handleMediaImportFile(NSDictionary *params) {
                 eventName = ((id (*)(id, SEL))objc_msgSend)(project, @selector(displayName));
             }
 
+            SEL newClipSel = @selector(newClipFromURL:manageFileType:);
+            SEL addOwnedSel = @selector(addOwnedClipsObject:);
+            if (![project respondsToSelector:newClipSel] || ![project respondsToSelector:addOwnedSel]) {
+                result = @{@"error": @"This event does not support importing media files"};
+                return;
+            }
+
             NSMutableArray *imported = [NSMutableArray array];
             NSMutableArray *skipped = [NSMutableArray array];
-            SEL newClipSel = NSSelectorFromString(@"newClipFromURL:manageFileType:");
-            SEL addOwnedSel = NSSelectorFromString(@"addOwnedClipsObject:");
-
-            for (NSString *path in paths) {
-                if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
-                    [skipped addObject:@{@"path": path, @"reason": @"file not found"}];
-                    continue;
-                }
-                NSURL *url = [NSURL fileURLWithPath:path];
-                id clip = nil;
-                if ([project respondsToSelector:newClipSel]) {
-                    clip = ((id (*)(id, SEL, id, int))objc_msgSend)(project, newClipSel, url, manageFileType);
-                }
-                if (!clip) {
-                    [skipped addObject:@{@"path": path, @"reason": @"newClipFromURL returned nil (unsupported format or invalid source?)"}];
-                    continue;
-                }
-                if ([project respondsToSelector:addOwnedSel]) {
+            typedef id (*NewClipSend)(id, SEL, NSURL *, int) NS_RETURNS_RETAINED;
+            NSString *error = SpliceKit_performLibraryEdit(project, @"Import Media", ^NSString *{
+                for (NSString *path in paths) {
+                    NSURL *url = sourceURLs[path];
+                    if (!url) {
+                        [skipped addObject:@{@"path": path, @"reason": @"file not found"}];
+                        continue;
+                    }
+                    id clip = ((NewClipSend)objc_msgSend)(project, newClipSel, rewrites[url] ?: url, manageFileType);
+                    if (!clip) {
+                        [skipped addObject:@{@"path": path, @"reason": @"newClipFromURL returned nil (unsupported format or invalid source?)"}];
+                        continue;
+                    }
                     ((void (*)(id, SEL, id))objc_msgSend)(project, addOwnedSel, clip);
+                    [imported addObject:@{@"path": path, @"clip": clip}];
                 }
-                NSString *displayName = nil;
-                if ([clip respondsToSelector:@selector(displayName)]) {
-                    displayName = ((id (*)(id, SEL))objc_msgSend)(clip, @selector(displayName));
-                }
-                NSString *handle = SpliceKit_storeHandle(clip);
-                [imported addObject:@{
-                    @"path": path,
-                    @"handle": handle ?: @"",
-                    @"name": displayName ?: @"",
-                }];
+                return nil;
+            });
+            if (error) {
+                result = @{@"error": error};
+                return;
+            }
+
+            for (NSUInteger i = 0; i < imported.count; i++) {
+                NSDictionary *entry = imported[i];
+                id clip = entry[@"clip"];
+                imported[i] = @{
+                    @"path": entry[@"path"],
+                    @"handle": SpliceKit_storeHandle(clip) ?: @"",
+                    @"name": SpliceKit_displayNameForItem(clip) ?: @"",
+                };
             }
 
             result = @{

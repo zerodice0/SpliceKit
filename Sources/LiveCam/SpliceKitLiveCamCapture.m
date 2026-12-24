@@ -67,13 +67,6 @@ static AVCaptureSessionPreset SpliceKitLiveCamSessionPresetForResolution(CGSize 
                    frameRate:(double)fps {
     if (!device) return;
 
-    NSError *error = nil;
-    if (![device lockForConfiguration:&error]) {
-        SpliceKit_log(@"[LiveCamCapture] Could not lock %@ for configuration: %@",
-                      device.localizedName, error.localizedDescription);
-        return;
-    }
-
     AVCaptureDeviceFormat *bestFormat = nil;
     double bestScore = DBL_MAX;
 
@@ -99,7 +92,19 @@ static AVCaptureSessionPreset SpliceKitLiveCamSessionPresetForResolution(CGSize 
         }
     }
 
-    if (bestFormat) {
+    if (!bestFormat) {
+        SpliceKit_log(@"[LiveCamCapture] No format for %@ %.0fx%.0f @ %.0f fps",
+                      device.localizedName, resolution.width, resolution.height, fps);
+        return;
+    }
+
+    NSError *error = nil;
+    if (![device lockForConfiguration:&error]) {
+        SpliceKit_log(@"[LiveCamCapture] Could not lock %@ for configuration: %@",
+                      device.localizedName, error.localizedDescription);
+        return;
+    }
+    @try {
         device.activeFormat = bestFormat;
         if (fps > 0.0) {
             CMTime frameDuration = CMTimeMake(1000, (int32_t)lrint(fps * 1000.0));
@@ -108,33 +113,47 @@ static AVCaptureSessionPreset SpliceKitLiveCamSessionPresetForResolution(CGSize 
         }
         CMVideoDimensions dimensions = CMVideoFormatDescriptionGetDimensions(bestFormat.formatDescription);
         SpliceKit_log(@"[LiveCamCapture] %@ active format %dx%d @ %.0f fps",
-                      device.localizedName ?: @"Camera",
-                      dimensions.width,
-                      dimensions.height,
-                      fps);
-    } else {
-        SpliceKit_log(@"[LiveCamCapture] No exact format match for %@ %.0fx%.0f @ %.0f fps",
-                      device.localizedName ?: @"Camera",
-                      resolution.width,
-                      resolution.height,
-                      fps);
+                      device.localizedName, dimensions.width, dimensions.height, fps);
+    } @catch (NSException *exception) {
+        SpliceKit_log(@"[LiveCamCapture] %@ rejected the capture format: %@", device.localizedName, exception.reason);
+    } @finally {
+        [device unlockForConfiguration];
     }
-
-    [device unlockForConfiguration];
 }
 
-- (void)reconfigurePreviewSession {
-    if (!self.cameraAuthorized) return;
+- (void)resetPreviewFrame {
+    dispatch_sync(self.videoQueue, ^{
+        @synchronized (self) {
+            self.latestPreviewImage = nil;
+        }
+        [self.segmentationEngine reset];
+        [self.renderer resetMaskHistory];
+    });
+}
 
+- (void)reconfigurePreviewSessionKeepingStatus:(BOOL)keepStatus {
+    if (!self.isVisible || !self.cameraAuthorized) return;
+    if (self.recordingActive || self.finalizingRecording) {
+        self.previewReconfigurePending = YES;
+        return;
+    }
+
+    self.previewReconfigurePending = NO;
+    self.previewReady = NO;
+    NSUInteger generation = ++self.previewConfigurationGeneration;
     AVCaptureDevice *videoDevice = [self selectedVideoDevice];
     AVCaptureDevice *audioDevice = self.microphoneAuthorized ? [self selectedAudioDevice] : nil;
-    CGSize targetResolution = SpliceKitLiveCamResolutionForKey(SpliceKitLiveCamString(self.resolutionPopup.selectedItem.representedObject));
+    NSString *resolution = [SpliceKitLiveCamString(self.resolutionPopup.selectedItem.representedObject) copy];
+    NSString *frameRateTitle = self.frameRatePopup.titleOfSelectedItem ?: @"";
+    CGSize targetResolution = SpliceKitLiveCamResolutionForKey(resolution);
     double frameRate = [self.frameRatePopup.selectedItem.representedObject doubleValue] ?: 30.0;
 
+    [self updateControlsForState];
     [self updateSessionLabel:@"Configuring capture…"];
-    [self updateStatus:@"Opening camera preview…"];
+    if (!keepStatus) [self updateStatus:@"Opening camera preview…"];
 
     dispatch_async(self.sessionQueue, ^{
+        if (generation != self.previewConfigurationGeneration) return;
         if (self.session.isRunning) {
             [self.session stopRunning];
         }
@@ -157,11 +176,10 @@ static AVCaptureSessionPreset SpliceKitLiveCamSessionPresetForResolution(CGSize 
             : nil;
         if (videoInput && [session canAddInput:videoInput]) {
             [session addInput:videoInput];
-            self.videoInput = videoInput;
-        }
-
-        if (videoDevice) {
             [self configureVideoDevice:videoDevice resolution:targetResolution frameRate:frameRate];
+        } else {
+            if (inputError) SpliceKit_log(@"[LiveCamCapture] Video input error: %@", inputError.localizedDescription);
+            videoInput = nil;
         }
 
         AVCaptureDeviceInput *audioInput = nil;
@@ -170,13 +188,12 @@ static AVCaptureSessionPreset SpliceKitLiveCamSessionPresetForResolution(CGSize 
             audioInput = [AVCaptureDeviceInput deviceInputWithDevice:audioDevice error:&audioError];
             if (audioInput && [session canAddInput:audioInput]) {
                 [session addInput:audioInput];
-                self.audioInput = audioInput;
-            } else if (audioError) {
-                SpliceKit_log(@"[LiveCamCapture] Audio input error: %@", audioError.localizedDescription);
+            } else {
+                if (audioError) SpliceKit_log(@"[LiveCamCapture] Audio input error: %@", audioError.localizedDescription);
+                audioInput = nil;
             }
-        } else {
-            self.audioInput = nil;
         }
+        self.audioInput = audioInput;
 
         AVCaptureVideoDataOutput *videoOutput = [[AVCaptureVideoDataOutput alloc] init];
         videoOutput.alwaysDiscardsLateVideoFrames = YES;
@@ -186,10 +203,12 @@ static AVCaptureSessionPreset SpliceKitLiveCamSessionPresetForResolution(CGSize 
             (NSString *)kCVPixelBufferHeightKey: @((NSInteger)lrint(targetResolution.height)),
         };
         [videoOutput setSampleBufferDelegate:self queue:self.videoQueue];
-        if ([session canAddOutput:videoOutput]) {
+        if (videoInput && [session canAddOutput:videoOutput]) {
             [session addOutput:videoOutput];
-            self.videoOutput = videoOutput;
+        } else {
+            videoOutput = nil;
         }
+        self.videoOutput = videoOutput;
 
         AVCaptureAudioDataOutput *audioOutput = [[AVCaptureAudioDataOutput alloc] init];
         // Preserve the hardware's native rate and channel layout. In
@@ -198,12 +217,12 @@ static AVCaptureSessionPreset SpliceKitLiveCamSessionPresetForResolution(CGSize 
         // the writer has even seen the source format.
         audioOutput.audioSettings = nil;
         [audioOutput setSampleBufferDelegate:self queue:self.audioQueue];
-        if (audioDevice && [session canAddOutput:audioOutput]) {
+        if (audioInput && [session canAddOutput:audioOutput]) {
             [session addOutput:audioOutput];
-            self.audioOutput = audioOutput;
         } else {
-            self.audioOutput = nil;
+            audioOutput = nil;
         }
+        self.audioOutput = audioOutput;
 
         AVCaptureConnection *videoConnection = [videoOutput connectionWithMediaType:AVMediaTypeVideo];
         if (videoConnection.isVideoMirroringSupported) {
@@ -212,50 +231,45 @@ static AVCaptureSessionPreset SpliceKitLiveCamSessionPresetForResolution(CGSize 
         }
 
         self.session = session;
-        dispatch_sync(self.videoQueue, ^{
-            self.latestPreviewImage = nil;
-            [self.segmentationEngine reset];
-            [self.renderer resetMaskHistory];
-        });
+        [self resetPreviewFrame];
+        if (generation != self.previewConfigurationGeneration) return;
+        if (videoOutput) [session startRunning];
 
-        if (self.isVisible) {
-            [session startRunning];
-        }
-
-        NSString *cameraName = videoDevice.localizedName ?: @"No Camera";
-        NSString *micName = audioDevice.localizedName ?: @"No Microphone";
-        NSString *statusCopy = audioDevice
-            ? @"What you see is what gets recorded."
-            : @"Video only. No microphone selected.";
+        NSString *cameraName = videoInput.device.localizedName ?: @"No Camera";
+        NSString *micName = audioOutput ? audioInput.device.localizedName : @"No Microphone";
         NSString *compactCameraName = [cameraName stringByReplacingOccurrencesOfString:@" Camera" withString:@""];
-        NSString *compactResolution = SpliceKitLiveCamString(self.resolutionPopup.selectedItem.representedObject);
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (generation != self.previewConfigurationGeneration) return;
+            self.previewReady = videoOutput && session.isRunning;
             [self refreshBackgroundUI];
             [self updateSessionLabel:[NSString stringWithFormat:@"%@ • %@ • %@ • %@",
                                       compactCameraName.length > 0 ? compactCameraName : cameraName,
-                                      micName,
-                                      compactResolution.length > 0 ? compactResolution : (self.resolutionPopup.titleOfSelectedItem ?: @""),
-                                      self.frameRatePopup.titleOfSelectedItem ?: @""]];
-            [self updateStatus:statusCopy];
-            [self updateControlsForState];
+                                      micName, resolution, frameRateTitle]];
+            if (!keepStatus) {
+                [self updateStatus:!self.previewReady ? @"LiveCam could not start the selected camera."
+                    : audioOutput ? @"What you see is what gets recorded."
+                                  : @"Video only. No microphone selected."];
+            }
             [self persistDefaults];
         });
     });
 }
 
 - (void)stopPreviewSession {
+    ++self.previewConfigurationGeneration;
+    self.previewReady = NO;
     dispatch_async(self.sessionQueue, ^{
         if (self.session.isRunning) {
             [self.session stopRunning];
         }
-        dispatch_sync(self.videoQueue, ^{
-            self.latestPreviewImage = nil;
-            [self.segmentationEngine reset];
-            [self.renderer resetMaskHistory];
-        });
-        dispatch_async(dispatch_get_main_queue(), ^{
+        self.videoOutput = nil;
+        self.audioOutput = nil;
+        self.audioInput = nil;
+        self.session = nil;
+        [self resetPreviewFrame];
+        dispatch_sync(self.audioQueue, ^{
             self.smoothedAudioLevel = 0.0;
-            [self.audioMeter reset];
+            dispatch_async(dispatch_get_main_queue(), ^{ [self.audioMeter reset]; });
         });
     });
 }
@@ -266,9 +280,7 @@ static AVCaptureSessionPreset SpliceKitLiveCamSessionPresetForResolution(CGSize 
     }
     [self persistDefaults];
     [self refreshBackgroundUI];
-    if (self.isVisible && !self.recordingActive && !self.finalizingRecording) {
-        [self reconfigurePreviewSession];
-    }
+    [self reconfigurePreviewSessionKeepingStatus:NO];
 }
 
 - (void)configurationChanged:(id)sender {
@@ -281,9 +293,7 @@ static AVCaptureSessionPreset SpliceKitLiveCamSessionPresetForResolution(CGSize 
     [self refreshNameHint];
     [self persistDefaults];
     if (sender == self.resolutionPopup || sender == self.frameRatePopup) {
-        if (self.isVisible && !self.recordingActive && !self.finalizingRecording) {
-            [self reconfigurePreviewSession];
-        }
+        [self reconfigurePreviewSessionKeepingStatus:NO];
     }
 }
 

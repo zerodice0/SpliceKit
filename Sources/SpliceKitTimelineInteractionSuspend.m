@@ -64,6 +64,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <stdatomic.h>
 
 // ---- Defaults keys ----
 
@@ -251,6 +252,10 @@ static void IS_endSuspend(id timelineView) {
 // the gesture ends. Suspend before, restore after.
 
 static void SpliceKit_swizzled_magnifyWithEvent(id self_, SEL _cmd, id event) {
+    if (![NSThread isMainThread] || !sInteractionSuspendInstalled) {
+        ((void (*)(id, SEL, id))sOrigMagnifyWithEvent)(self_, _cmd, event);
+        return;
+    }
     id timelineView = nil;
     @try {
         if ([self_ respondsToSelector:@selector(timelineView)]) {
@@ -348,34 +353,28 @@ static void IS_removeNotificationObservers(void) {
 // key, so setting the default alone is ineffective. Swizzle the getter
 // instead so our user-controlled value is actually read by callers.
 
-static BOOL sForceTLKOptimizedReloadOn = NO;
+static atomic_bool sForceTLKOptimizedReloadOn;
 
-static char SpliceKit_swizzled_optimizedReload(Class self_, SEL _cmd) {
-    if (sForceTLKOptimizedReloadOn) return 1;
-    if (sOrigOptimizedReload) return ((char (*)(Class, SEL))sOrigOptimizedReload)(self_, _cmd);
-    return 0;
+static BOOL SpliceKit_swizzled_optimizedReload(Class self_, SEL _cmd) {
+    if (atomic_load_explicit(&sForceTLKOptimizedReloadOn, memory_order_relaxed)) return YES;
+    return ((BOOL (*)(Class, SEL))sOrigOptimizedReload)(self_, _cmd);
 }
 
 void SpliceKit_setTLKOptimizedReloadEnabled(BOOL enabled) {
-    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kDefTLKOptimizedReload];
-    sForceTLKOptimizedReloadOn = enabled;
-    // Also set Apple's own default key in case some code path reads it directly.
-    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:@"TLKOptimizedReload"];
+    SpliceKit_executeOnMainThread(^{
+        [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kDefTLKOptimizedReload];
+        atomic_store_explicit(&sForceTLKOptimizedReloadOn, enabled, memory_order_relaxed);
+        [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:@"TLKOptimizedReload"];
 
-    // Install swizzle on first *enable*. We intentionally don't use dispatch_once
-    // here — the old code did, and if the first call was a disable it swallowed
-    // the token forever and later enables couldn't install the swizzle. Now
-    // we install on demand, and leave it installed across toggles (the
-    // sForceTLKOptimizedReloadOn flag alone gates the effective value).
-    if (enabled && sOrigOptimizedReload == NULL) {
-        Class cls = objc_getClass("TLKUserDefaults");
-        if (!cls) return;
-        SEL sel = @selector(optimizedReload);
-        Method m = class_getClassMethod(cls, sel);
-        if (!m) return;
-        sOrigOptimizedReload = method_setImplementation(m, (IMP)SpliceKit_swizzled_optimizedReload);
-        SpliceKit_log(@"[TLInteractionSuspend] Swizzled +[TLKUserDefaults optimizedReload]");
-    }
+        // Install on first enable; keep the original available across toggles.
+        if (enabled && !sOrigOptimizedReload) {
+            Method m = class_getClassMethod(objc_getClass("TLKUserDefaults"), @selector(optimizedReload));
+            if (!m) return;
+            sOrigOptimizedReload = method_getImplementation(m);
+            method_setImplementation(m, (IMP)SpliceKit_swizzled_optimizedReload);
+            SpliceKit_log(@"[TLInteractionSuspend] Swizzled +[TLKUserDefaults optimizedReload]");
+        }
+    });
 }
 
 BOOL SpliceKit_isTLKOptimizedReloadEnabled(void) {
@@ -394,16 +393,13 @@ void SpliceKit_installTimelineInteractionSuspend(void) {
         return;
     }
 
-    // 1. Swizzle pinch-zoom entry point. Only install if not already swapped.
-    if (sOrigMagnifyWithEvent == NULL) {
-        SEL magnifySel = @selector(magnifyWithEvent:);
-        Method m = class_getInstanceMethod(handlerCls, magnifySel);
-        if (m) {
-            sOrigMagnifyWithEvent = method_setImplementation(m, (IMP)SpliceKit_swizzled_magnifyWithEvent);
-            SpliceKit_log(@"[TLInteractionSuspend] Swizzled -[TLKTimelineHandler magnifyWithEvent:]");
-        } else {
-            SpliceKit_log(@"[TLInteractionSuspend] magnifyWithEvent: not found on TLKTimelineHandler");
-        }
+    Method magnify = class_getInstanceMethod(handlerCls, @selector(magnifyWithEvent:));
+    if (magnify) {
+        if (!sOrigMagnifyWithEvent) sOrigMagnifyWithEvent = method_getImplementation(magnify);
+        method_setImplementation(magnify, (IMP)SpliceKit_swizzled_magnifyWithEvent);
+        SpliceKit_log(@"[TLInteractionSuspend] Swizzled -[TLKTimelineHandler magnifyWithEvent:]");
+    } else {
+        SpliceKit_log(@"[TLInteractionSuspend] magnifyWithEvent: not found on TLKTimelineHandler");
     }
 
     // 2. Tracking notification observers. Idempotent — no stacking.
@@ -425,7 +421,7 @@ void SpliceKit_removeTimelineInteractionSuspend(void) {
     if (handlerCls && sOrigMagnifyWithEvent) {
         Method m = class_getInstanceMethod(handlerCls, @selector(magnifyWithEvent:));
         if (m) method_setImplementation(m, sOrigMagnifyWithEvent);
-        sOrigMagnifyWithEvent = NULL;
+        // A call already routed to the hook may still need the original.
     }
 
     // Lower the begin gate first, then tear down tracking observers so no new
@@ -452,12 +448,14 @@ void SpliceKit_removeTimelineInteractionSuspend(void) {
 }
 
 void SpliceKit_setTimelineInteractionSuspendEnabled(BOOL enabled) {
-    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kDefTimelineInteractionSuspend];
-    if (enabled) {
-        SpliceKit_installTimelineInteractionSuspend();
-    } else {
-        SpliceKit_removeTimelineInteractionSuspend();
-    }
+    SpliceKit_executeOnMainThread(^{
+        [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kDefTimelineInteractionSuspend];
+        if (enabled) {
+            SpliceKit_installTimelineInteractionSuspend();
+        } else {
+            SpliceKit_removeTimelineInteractionSuspend();
+        }
+    });
 }
 
 BOOL SpliceKit_isTimelineInteractionSuspendEnabled(void) {

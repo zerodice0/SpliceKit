@@ -134,16 +134,14 @@ static BOOL SK_snap_isToPlayhead(id module, CMTime snapTime) {
     id timelineView = ((id (*)(id, SEL))objc_msgSend)(module, @selector(timelineView));
     if (!timelineView) return NO;
 
-    // Cast objc_msgSend to a function pointer with the correct return type.
-    // The compiler picks the right ABI for arm64 (x8 sret register) and
-    // x86_64 (stret call) automatically, while objc_msgSend_stret is
-    // unavailable on arm64.
-    CMTime playheadTime = ((CMTime (*)(id, SEL))objc_msgSend)(
-        timelineView, @selector(playheadTime));
-    if (CMTimeCompare(snapTime, playheadTime) == 0) return YES;
+#if defined(__x86_64__)
+    CMTime (*sendTime)(id, SEL) = (CMTime (*)(id, SEL))objc_msgSend_stret;
+#else
+    CMTime (*sendTime)(id, SEL) = (CMTime (*)(id, SEL))objc_msgSend;
+#endif
+    if (CMTimeCompare(snapTime, sendTime(timelineView, @selector(playheadTime))) == 0) return YES;
 
-    CMTime skimTime = ((CMTime (*)(id, SEL))objc_msgSend)(
-        timelineView, @selector(skimmingPlayheadTime));
+    CMTime skimTime = sendTime(timelineView, @selector(skimmingPlayheadTime));
     return CMTimeCompare(snapTime, skimTime) == 0;
 }
 

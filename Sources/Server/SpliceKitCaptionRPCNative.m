@@ -7,43 +7,48 @@
 
 #pragma mark - Native Captions (FFAnchoredCaption)
 NSDictionary *SpliceKit_handleNativeCaptionsGenerate(NSDictionary *params) {
-    SpliceKitCaptionPanel *panel = [SpliceKitCaptionPanel sharedPanel];
+    NSString *grouping = SpliceKit_jsonString(params[@"grouping"]);
+    NSString *language = SpliceKit_jsonString(params[@"language"]);
+    NSString *format = SpliceKit_jsonString(params[@"format"]);
+    if ((params[@"grouping"] && !grouping) || (params[@"language"] && !language) || (params[@"format"] && !format))
+        return @{@"error": @"grouping, language and format must be strings"};
+    NSNumber *maxWords = SpliceKit_jsonNumber(params[@"maxWords"]);
+    NSNumber *maxSeconds = SpliceKit_jsonNumber(params[@"maxSeconds"]);
+    if ((params[@"maxWords"] && (!maxWords || maxWords.doubleValue < 0 ||
+            maxWords.doubleValue >= (double)NSUIntegerMax || trunc(maxWords.doubleValue) != maxWords.doubleValue)) ||
+        (params[@"maxSeconds"] && !maxSeconds)) return @{@"error": @"Invalid caption grouping limits"};
 
-    // Apply grouping mode if specified
-    NSString *grouping = params[@"grouping"] ?: @"word";
-    if ([grouping isEqualToString:@"word"]) {
-        panel.groupingMode = SpliceKitCaptionGroupingByWordCount;
-        panel.maxWordsPerSegment = 1;
-    } else if ([grouping isEqualToString:@"phrase"] || [grouping isEqualToString:@"sentence"]) {
-        panel.groupingMode = SpliceKitCaptionGroupingBySentence;
+    SpliceKitCaptionGrouping mode = SpliceKitCaptionGroupingByWordCount;
+    NSUInteger words = 1;
+    double seconds = 0;
+    if ([grouping isEqualToString:@"phrase"] || [grouping isEqualToString:@"sentence"]) {
+        mode = SpliceKitCaptionGroupingBySentence;
     } else if ([grouping hasPrefix:@"group:"]) {
-        NSInteger n = [[grouping substringFromIndex:6] integerValue];
-        panel.groupingMode = SpliceKitCaptionGroupingByWordCount;
-        panel.maxWordsPerSegment = MAX(n, 1);
+        words = (NSUInteger)MAX([[grouping substringFromIndex:6] integerValue], 1);
     } else if ([grouping hasPrefix:@"time:"]) {
-        double s = [[grouping substringFromIndex:5] doubleValue];
-        panel.groupingMode = SpliceKitCaptionGroupingByTime;
-        panel.maxSecondsPerSegment = MAX(s, 0.1);
+        mode = SpliceKitCaptionGroupingByTime;
+        seconds = [[grouping substringFromIndex:5] doubleValue];
+        if (!isfinite(seconds)) return @{@"error": @"Invalid caption time grouping"};
+        seconds = MAX(seconds, 0.1);
     } else if ([grouping isEqualToString:@"social"]) {
-        panel.groupingMode = SpliceKitCaptionGroupingSocial;
-    } else {
-        // Default: word-by-word
-        panel.groupingMode = SpliceKitCaptionGroupingByWordCount;
-        panel.maxWordsPerSegment = 1;
+        mode = SpliceKitCaptionGroupingSocial;
     }
+    if (maxWords) words = MAX(maxWords.unsignedIntegerValue, 1);
+    if (maxSeconds) seconds = MAX(maxSeconds.doubleValue, 0.1);
 
-    // Also accept explicit maxWords / maxSeconds overrides
-    if (params[@"maxWords"]) {
-        panel.maxWordsPerSegment = MAX([params[@"maxWords"] unsignedIntegerValue], 1);
-    }
-    if (params[@"maxSeconds"]) {
-        panel.maxSecondsPerSegment = MAX([params[@"maxSeconds"] doubleValue], 0.1);
-    }
-
-    NSString *language = params[@"language"] ?: @"en";
-    NSString *format = params[@"format"] ?: @"ITT";
-
-    return [panel generateNativeCaptions:language format:format];
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{
+        SpliceKitCaptionPanel *panel = [SpliceKitCaptionPanel sharedPanel];
+        if (panel.status == SpliceKitCaptionStatusTranscribing || panel.status == SpliceKitCaptionStatusGenerating) {
+            result = @{@"error": @"Caption work is already in progress"};
+            return;
+        }
+        panel.groupingMode = mode;
+        if (maxWords || mode == SpliceKitCaptionGroupingByWordCount) panel.maxWordsPerSegment = words;
+        if (seconds > 0) panel.maxSecondsPerSegment = seconds;
+        result = [panel generateNativeCaptions:language format:format];
+    });
+    return result ?: @{@"error": @"Final Cut Pro did not start caption generation"};
 }
 
 NSDictionary *SpliceKit_handleNativeCaptionsVerify(NSDictionary *params) {

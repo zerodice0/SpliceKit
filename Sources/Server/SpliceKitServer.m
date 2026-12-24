@@ -5,6 +5,7 @@
 
 #import "SpliceKitServerInternal.h"
 #import "SpliceKitServerRequestInternal.h"
+#import "../PluginV2/SpliceKitPluginV2Connection.h"
 
 #pragma mark - Request Dispatcher
 //
@@ -77,7 +78,7 @@ static BOOL SpliceKit_rpcMethodUsesUI(NSString *method) {
             @"plugin.listMethods", @"plugin.list", @"debug.getConfig",
             @"debug.listLoadedImages", @"debug.getImageSections", @"debug.getImageSymbols",
             @"debug.getNotificationNames", @"debug.dumpRuntimeMetadata",
-            @"debug.threads", @"urlImport.status", @"otio.toFCPXML", @"beats.detect",
+            @"debug.threads", @"debug.breakpoint", @"urlImport.status", @"otio.toFCPXML", @"beats.detect",
         ]];
     });
     return ![nonUIMethods containsObject:method];
@@ -232,8 +233,8 @@ static NSDictionary *SpliceKit_handleBatch(NSDictionary *params) {
                         (rawName && !name)) {
                         entry = SpliceKit_rpcError(-32602, @"rpc.batch item requires method and optional object params and string as");
                     } else if ([method isEqualToString:@"rpc.batch"] || [method hasPrefix:@"events."] ||
-                               [method isEqualToString:@"debug.breakpoint"] || SpliceKit_rpcWantsAsync(rawParams)) {
-                        entry = SpliceKit_rpcError(-32602, @"rpc.batch does not support rpc.batch, events.*, debug.breakpoint or async items");
+                               SpliceKit_rpcWantsAsync(rawParams)) {
+                        entry = SpliceKit_rpcError(-32602, @"rpc.batch does not support rpc.batch, events.* or async items");
                     } else {
                         NSString *missingReference = nil;
                         NSDictionary *resolved = SpliceKit_resolveBatchValue(rawParams ?: @{}, results, aliases, &missingReference);
@@ -283,12 +284,16 @@ static NSDictionary *SpliceKit_dispatchRequest(NSString *method, NSDictionary *p
     if (SpliceKit_rpcWantsAsync(params) &&
         ![method hasPrefix:@"bridge."] && ![method hasPrefix:@"events."] &&
         ![method hasPrefix:@"async."] && ![method hasPrefix:@"system."]) {
+        SpliceKitConnectionV2 *connection = [method isEqualToString:@"debug.breakpoint"]
+            ? SpliceKitV2CurrentRequestConnection() : nil;
         NSMutableDictionary *cleanParams = [params mutableCopy];
         [cleanParams removeObjectForKey:@"async"];
         NSDictionary *dispatched = SpliceKit_asyncDispatch(method, cleanParams,
             ^NSDictionary *(NSDictionary *innerParams) {
                 NSDictionary *innerReq = @{@"method": method, @"params": innerParams};
-                NSDictionary *innerResult = SpliceKit_runRequest(innerReq, YES);
+                NSDictionary *innerResult = connection ? SpliceKitV2WithRequestConnection(connection, ^{
+                    return SpliceKit_runRequest(innerReq, YES);
+                }) : SpliceKit_runRequest(innerReq, YES);
                 // RPC wraps everything in {"result": ...} or {"error": ...};
                 // unwrap for the event payload.
                 if (innerResult[@"result"]) return innerResult[@"result"];

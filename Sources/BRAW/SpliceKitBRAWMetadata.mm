@@ -279,6 +279,8 @@ NSDictionary *SpliceKitBRAWProbeClip(IBlackmagicRawFactory *factory,
         return result;
     }
 
+    SpliceKitBRAWDecodeContext decodeContext;
+    SpliceKitBRAWDecodeCallback callback(&decodeContext);
     IBlackmagicRaw *codec = nullptr;
     IBlackmagicRawClip *clip = nullptr;
     IBlackmagicRawConfiguration *configuration = nullptr;
@@ -432,9 +434,6 @@ NSDictionary *SpliceKitBRAWProbeClip(IBlackmagicRawFactory *factory,
 
     if (decodeFrameIndex >= 0 && frameCount > 0) {
         NSInteger clampedIndex = MIN((NSInteger)frameCount - 1, MAX((NSInteger)0, decodeFrameIndex));
-        SpliceKitBRAWDecodeContext decodeContext;
-        SpliceKitBRAWDecodeCallback callback(&decodeContext);
-
         status = codec->SetCallback(&callback);
         if (status != S_OK) {
             result[@"decode"] = @{
@@ -451,7 +450,10 @@ NSDictionary *SpliceKitBRAWProbeClip(IBlackmagicRawFactory *factory,
                 } else {
                     codec->FlushJobs();
                 }
+            } else if (readJob) {
+                readJob->Release();
             }
+            codec->SetCallback(nullptr);
 
             NSMutableDictionary *decode = [@{
                 @"frameIndex": @(clampedIndex),

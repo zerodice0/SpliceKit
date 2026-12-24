@@ -113,12 +113,11 @@ NSDictionary *SpliceKit_handleGetImageSections(NSDictionary *params) {
             void **classrefs = (void **)classrefsRaw;
             unsigned long crCount = classrefsSize / sizeof(void *);
             for (unsigned long j = 0; j < crCount; j++) {
-                @try {
-                    if (classrefs[j]) {
-                        const char *name = class_getName((__bridge Class)classrefs[j]);
-                        if (name) [classRefNames addObject:@(name)];
-                    }
-                } @catch (NSException *e) { /* skip */ }
+                void *ref = classrefs[j];
+                // Swift may leave a tagged class stub here until the class is loaded.
+                if (!ref || ((uintptr_t)ref & 1)) continue;
+                const char *name = class_getName((__bridge Class)ref);
+                if (name) [classRefNames addObject:@(name)];
             }
         }
         result[@"classRefs"] = classRefNames;

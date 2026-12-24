@@ -357,6 +357,8 @@ def beat_sync_blade(file_path: str, cut_on: str = "bar",
     applied = r.get("applied", 0)
     total = r.get("count", len(times))
     lines = [header + f"Applied {applied}/{total} cuts"]
+    if r.get("stopReason"):
+        lines.append(f"{r['stopReason']}. The remaining cuts were not made.")
 
     failures = [c for c in r.get("cuts", []) if not c.get("success")]
     if failures:

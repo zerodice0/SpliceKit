@@ -39,28 +39,22 @@ static BOOL SpliceKitBRAWDecodeFrameBytesOnWorkQueue(
         return NO;
     }
 
-    SpliceKitBRAWHostDecodeContext ctx;
+    auto context = std::make_shared<SpliceKitBRAWHostDecodeContext>();
+    auto &ctx = *context;
     ctx.scale = SpliceKitBRAWScaleForHint(scaleHint);
     ctx.format = (formatHint == 1) ? blackmagicRawResourceFormatBGRAU8
                                     : blackmagicRawResourceFormatRGBAU8;
     ctx.rawSettings = SpliceKitBRAW_CopyRAWSettingsForPath((__bridge CFStringRef)path);
 
-    if (!SpliceKitBRAWRunDecodeJob(entry, ctx, frameIndex, eyeIndex) || ctx.bytes.empty()) {
-        if (ctx.rawSettings) CFRelease(ctx.rawSettings);
-        return NO;
-    }
+    if (!SpliceKitBRAWRunDecodeJob(entry, context, frameIndex, eyeIndex) || ctx.bytes.empty()) return NO;
 
     void *buffer = malloc(ctx.bytes.size());
-    if (!buffer) {
-        if (ctx.rawSettings) CFRelease(ctx.rawSettings);
-        return NO;
-    }
+    if (!buffer) return NO;
     memcpy(buffer, ctx.bytes.data(), ctx.bytes.size());
     *outWidth = ctx.width;
     *outHeight = ctx.height;
     *outSizeBytes = (uint32_t)ctx.bytes.size();
     *outBytes = buffer;
-    if (ctx.rawSettings) CFRelease(ctx.rawSettings);
     return YES;
 }
 
@@ -80,7 +74,8 @@ static BOOL SpliceKitBRAWDecodeIntoPixelBufferOnWorkQueue(
         return NO;
     }
 
-    SpliceKitBRAWHostDecodeContext ctx;
+    auto context = std::make_shared<SpliceKitBRAWHostDecodeContext>();
+    auto &ctx = *context;
     BlackmagicRawResolutionScale mappedScale = blackmagicRawResolutionScaleFull;
     uint32_t mappedW = 0, mappedH = 0;
     if (SpliceKitBRAWLookupPathScale(path, &mappedScale, &mappedW, &mappedH) &&
@@ -116,19 +111,9 @@ static BOOL SpliceKitBRAWDecodeIntoPixelBufferOnWorkQueue(
         ctx.fisheyeLensRadiusScale = SpliceKitBRAWLensRadiusScaleForImmersiveClip(entry->immersiveClip);
     }
 
-    if (!SpliceKitBRAWRunDecodeJob(entry, ctx, frameIndex, eyeIndex)) {
-        if (ctx.rawSettings) CFRelease(ctx.rawSettings);
-        return NO;
-    }
-    if (!ctx.error.empty()) {
-        SpliceKitBRAWTrace([NSString stringWithFormat:@"[host-decode] blit error frame=%u: %s",
-                            frameIndex, ctx.error.c_str()]);
-        if (ctx.rawSettings) CFRelease(ctx.rawSettings);
-        return NO;
-    }
+    if (!SpliceKitBRAWRunDecodeJob(entry, context, frameIndex, eyeIndex)) return NO;
     *outWidth = ctx.width;
     *outHeight = ctx.height;
-    if (ctx.rawSettings) CFRelease(ctx.rawSettings);
     return YES;
 }
 

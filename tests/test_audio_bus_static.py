@@ -9,6 +9,7 @@ SERVER = (
     "Server/SpliceKitMixerBusEffectsInstances.m",
     "Server/SpliceKitMixerBusEffectsManaged.m",
     "Server/SpliceKitMixerRPC.m",
+    "Server/SpliceKitMixerRPCMetering.m",
     "Server/SpliceKitMixerClips.m",
     "Server/SpliceKitMixerBusRPC.m",
     "Server/SpliceKitMixerBusRPCMutation.m",
@@ -55,24 +56,23 @@ class AudioBusStaticTests(unittest.TestCase):
         cls.server = source(SERVER)
         cls.panel = source(MIXER_PANEL)
 
-    def test_mixer_get_state_only_reconciles_managed_bus_effects_on_target_change(self):
+    def test_mixer_get_state_does_not_edit_bus_effects_or_player(self):
         body = function_body(self.server, "SpliceKit_handleMixerGetState")
-        self.assertNotIn("SpliceKit_mixerAdoptExistingBusEffectsForRole(", body)
-        self.assertNotIn("SpliceKit_mixerSyncManagedBusEntryState(", body)
-        self.assertNotIn("SpliceKit_mixerSetEffectEnabledInStack(", body)
-        needs_index = body.index("SpliceKit_mixerManagedBusNeedsReconcile(allClips, scopeKey)")
-        reconcile_index = body.index("SpliceKit_mixerReconcileManagedBusEffects(allClips, scopeKey)")
-        self.assertLess(needs_index, reconcile_index)
+        self.assertNotIn("SpliceKit_mixerReconcileManagedBusEffects(", body)
+        self.assertNotIn("SpliceKit_mixerMutateBusEffects(", body)
+        metering = function_body(self.server, "SpliceKit_updateMixerPlayerMetering")
+        self.assertNotIn('"_audioPlayer"', metering)
 
-    def test_reconcile_no_longer_mirrors_au_state_on_poll_path(self):
-        body = function_body(self.server, "SpliceKit_mixerReconcileManagedBusEffects")
-        self.assertNotIn("SpliceKit_mixerSyncManagedBusEntryState(entry)", body)
-
-    def test_effect_enable_helper_is_idempotent(self):
-        body = function_body(self.server, "SpliceKit_mixerSetEffectEnabledInStack")
-        read_index = body.index("currentEnabled == enabled")
-        mutation_index = body.index("actionBegin:animationHint:deferUpdates:")
+    def test_effect_enable_helper_is_idempotent_inside_timeline_edit(self):
+        enable = function_body(self.server, "SpliceKit_mixerSetEffectEnabledInStack")
+        read_index = enable.index("currentEnabled == enabled")
+        mutation_index = enable.index("objc_msgSend)(effect, setEnabledSel, enabled)")
         self.assertLess(read_index, mutation_index)
+        mutation = function_body(self.server, "SpliceKit_mixerMutateBusEffects")
+        self.assertLess(mutation.index("SpliceKit_performTimelineEdit("),
+                        mutation.index("SpliceKit_mixerSetEffectEnabledInStack("))
+        self.assertLess(mutation.index("if (error) return error"),
+                        mutation.index("SpliceKit_mixerPostBusEffectsChanged(stack)"))
 
     def test_managed_bus_entries_are_scoped_to_current_timeline(self):
         body = function_body(self.server, "SpliceKit_mixerNewManagedBusEntry")
@@ -100,41 +100,36 @@ class AudioBusStaticTests(unittest.TestCase):
         self.assertLess(managed_index, raw_index)
 
     def test_managed_bus_reconcile_tracks_role_target_membership(self):
-        needs = function_body(self.server, "SpliceKit_mixerManagedBusRoleNeedsReconcile")
-        self.assertIn("SpliceKit_mixerObjectKeysForBusTargets(busTargets)", needs)
-        self.assertIn("SpliceKit_mixerObjectKeysForManagedEntry(entry)", needs)
-        self.assertIn("isEqualToSet:currentObjectKeys", needs)
-        reconcile = function_body(self.server, "SpliceKit_mixerReconcileManagedBusEffects")
-        self.assertIn("SpliceKit_mixerFindManagedEffectOnObject(entry, object", reconcile)
+        reconcile = function_body(self.server, "SpliceKit_mixerReconcileManagedBusEntry")
+        self.assertIn("SpliceKit_mixerTrackedBusObjects(entry)", reconcile)
+        self.assertIn("SpliceKit_mixerMutateBusEffects(removals, nil)", reconcile)
+        self.assertIn("SpliceKit_mixerApplyAudioEffectIDToObjects", reconcile)
+        for action in ("SpliceKit_handleMixerApplyBusEffect", "SpliceKit_mixerChangeBusEffect"):
+            self.assertIn("SpliceKit_mixerReconcileManagedBusEffects(",
+                          function_body(self.server, action))
 
-    def test_stale_managed_handles_are_recovered_from_current_bus_targets(self):
-        tracked = function_body(self.server, "SpliceKit_mixerTrackedEffectForObject")
-        self.assertIn("SpliceKit_mixerFindManagedEffectOnObject", tracked)
-        toggle = function_body(self.server, "SpliceKit_handleMixerSetBusEffectEnabled")
-        remove = function_body(self.server, "SpliceKit_handleMixerRemoveBusEffect")
-        open_editor = function_body(self.server, "SpliceKit_handleMixerOpenBusEffect")
-        self.assertIn("SpliceKit_mixerCurrentBusTargetsForManagedEntry", toggle)
-        self.assertIn("SpliceKit_mixerCurrentBusTargetsForManagedEntry", remove)
-        self.assertIn("SpliceKit_mixerCurrentBusTargetsForManagedEntry", open_editor)
+    def test_managed_effect_identity_does_not_depend_on_rpc_handles(self):
+        resolve = function_body(self.server, "SpliceKit_mixerResolveBusInstance")
+        self.assertIn("instance.effect", resolve)
+        self.assertIn("SpliceKit_mixerIndexOfEffectInStack(stack, effect)", resolve)
+        self.assertNotIn("SpliceKit_resolveHandle", resolve)
 
     def test_managed_bus_index_actions_resolve_display_index_before_raw_stack_index(self):
         helper = function_body(self.server, "SpliceKit_mixerManagedBusEntryForRoleDisplayIndex")
         self.assertIn("SpliceKit_mixerManagedBusEntriesForRoleInScope(role, scopeKey)", helper)
         self.assertIn("(NSUInteger)displayIndex >= scopedEntries.count", helper)
 
-        for name in (
-            "SpliceKit_handleMixerSetBusEffectEnabled",
-            "SpliceKit_handleMixerRemoveBusEffect",
-            "SpliceKit_handleMixerOpenBusEffect",
-        ):
+        for name in ("SpliceKit_mixerChangeBusEffect", "SpliceKit_handleMixerOpenBusEffect"):
             body = function_body(self.server, name)
             self.assertIn("SpliceKit_mixerManagedBusEntryForRoleDisplayIndex(role, effectIndex", body)
 
-    def test_managed_bus_remove_does_not_use_display_index_as_raw_stack_index(self):
-        body = function_body(self.server, "SpliceKit_handleMixerRemoveBusEffect")
-        managed_lookup = body.index("SpliceKit_mixerManagedBusEntryForRoleDisplayIndex(role, effectIndex")
-        raw_lookup = body.index("SpliceKit_mixerEffectAtIndex(stack, effectIndex)")
-        self.assertLess(managed_lookup, raw_lookup)
+    def test_bus_remove_indexes_the_full_stack_by_effect_identity(self):
+        resolve = function_body(self.server, "SpliceKit_mixerResolveEffectHandleParams")
+        self.assertNotIn('params[@"effectIndex"]', resolve)
+        mutation = function_body(self.server, "SpliceKit_mixerMutateBusEffects")
+        self.assertIn("[allEffects indexOfObjectIdenticalTo:effect]", mutation)
+        self.assertIn("@selector(operationRemoveEffectAtIndex:error:)", mutation)
+        self.assertNotIn("@selector(removeEffectAtIndex:)", mutation)
 
     def test_poll_exception_clears_reentrancy_guard(self):
         body = function_body(self.panel, "pollTimerFired:")

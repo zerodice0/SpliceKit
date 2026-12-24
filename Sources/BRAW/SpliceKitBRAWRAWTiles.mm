@@ -4,6 +4,7 @@
 //
 
 #import "SpliceKitBRAWRAWInternal.h"
+#import "SpliceKit.h"
 
 #pragma mark - Tile injection
 static NSMutableDictionary<NSString *, NSNumber *> *sSpliceKitBRAWRAWInitCounters = nil;
@@ -104,18 +105,22 @@ static NSInteger SpliceKitBRAWRAWCountInstancesOfClass(NSView *view, Class cls) 
 
 static NSDictionary *SpliceKitBRAWRAWHandleListTiles(NSDictionary *params) {
     NSString *filter = [params[@"filter"] isKindOfClass:[NSString class]] ? params[@"filter"] : nil;
-    NSMutableArray *tiles = [NSMutableArray array];
-    for (NSWindow *win in [NSApp windows]) {
-        if (!win.isVisible) continue;
-        NSString *tag = [NSString stringWithFormat:@"%@(%p)", NSStringFromClass([win class]), win];
-        SpliceKitBRAWRAWWalkInspectorViews(win.contentView, 0, tag, tiles, filter);
-    }
-    return @{@"tiles": tiles, @"count": @(tiles.count), @"filter": filter ?: @""};
+    __block NSDictionary *result;
+    SpliceKit_executeOnMainThread(^{
+        NSMutableArray *tiles = [NSMutableArray array];
+        for (NSWindow *win in [NSApp windows]) {
+            if (!win.isVisible) continue;
+            NSString *tag = [NSString stringWithFormat:@"%@(%p)", NSStringFromClass([win class]), win];
+            SpliceKitBRAWRAWWalkInspectorViews(win.contentView, 0, tag, tiles, filter);
+        }
+        result = @{@"tiles": tiles, @"count": @(tiles.count), @"filter": filter ?: @""};
+    });
+    return result;
 }
 
 static NSDictionary *SpliceKitBRAWRAWHandleInitCounters(NSDictionary *params) {
     @synchronized (sSpliceKitBRAWRAWInitCounters) {
-        return @{@"counters": sSpliceKitBRAWRAWInitCounters ?: @{}};
+        return @{@"counters": [sSpliceKitBRAWRAWInitCounters copy] ?: @{}};
     }
 }
 
@@ -128,10 +133,12 @@ static NSDictionary *SpliceKitBRAWRAWHandleHasClassInstance(NSDictionary *params
     Class cls = NSClassFromString(className);
     if (!cls) return @{@"class": className, @"exists": @NO, @"found": @NO};
 
-    NSInteger total = 0;
-    for (NSWindow *win in [NSApp windows]) {
-        total += SpliceKitBRAWRAWCountInstancesOfClass(win.contentView, cls);
-    }
+    __block NSInteger total = 0;
+    SpliceKit_executeOnMainThread(^{
+        for (NSWindow *win in [NSApp windows]) {
+            total += SpliceKitBRAWRAWCountInstancesOfClass(win.contentView, cls);
+        }
+    });
     return @{
         @"class": className,
         @"exists": @YES,
@@ -178,7 +185,8 @@ void SpliceKitBRAWRAWRegisterInspectorRPCs(void) {
         if (baseTile && classDefines(baseTile, @selector(addTilesForItems:references:owner:)) &&
             !sSpliceKitBRAWRAWOriginalAddTilesForItems) {
             Method m = class_getInstanceMethod(baseTile, @selector(addTilesForItems:references:owner:));
-            sSpliceKitBRAWRAWOriginalAddTilesForItems = method_setImplementation(m, (IMP)SpliceKitBRAWRAWAddTilesForItemsOverride);
+            sSpliceKitBRAWRAWOriginalAddTilesForItems = method_getImplementation(m);
+            method_setImplementation(m, (IMP)SpliceKitBRAWRAWAddTilesForItemsOverride);
             SpliceKitBRAWRAWTrace(@"installed FFInspectorFileInfoTile.addTilesForItems swizzle");
         }
 
@@ -186,7 +194,8 @@ void SpliceKitBRAWRAWRegisterInspectorRPCs(void) {
         if (clipCtrl && classDefines(clipCtrl, @selector(_addTilesForItems:references:owner:)) &&
             !sSpliceKitBRAWRAWOriginalClipControllerAddTiles) {
             Method m = class_getInstanceMethod(clipCtrl, @selector(_addTilesForItems:references:owner:));
-            sSpliceKitBRAWRAWOriginalClipControllerAddTiles = method_setImplementation(m, (IMP)SpliceKitBRAWRAWClipControllerAddTilesOverride);
+            sSpliceKitBRAWRAWOriginalClipControllerAddTiles = method_getImplementation(m);
+            method_setImplementation(m, (IMP)SpliceKitBRAWRAWClipControllerAddTilesOverride);
             SpliceKitBRAWRAWTrace(@"installed FFInspectorFileInfoClipController._addTilesForItems counter");
         }
     });

@@ -15,12 +15,10 @@ NSDictionary *SpliceKitURLImport_cancel(NSDictionary *params);
 void SpliceKitURLImport_bootstrapAtLaunchPhase(NSString *phase);
 void SpliceKitURLImport_installVP9ImportHook(void);
 
-// Shared entry point: rewrites a local MKV/WebM file URL to an on-disk shadow
-// MP4 (stream-copy remux via ffmpeg) if the file is classified as remuxable.
-// Returns the original URL unchanged for anything that doesn't need rewriting
-// (non-file URLs, non-remuxable formats, already-rewritten shadows).
-// Synchronous; typical cost ~500ms for a full remux, effectively free for
-// files that fall through the classifier.
-NSURL *SpliceKitURLImport_CopyShadowURL(NSURL *fileURL, NSString **outError);
+// Cache-only lookup. A miss can enqueue preparation without blocking the caller.
+NSURL *SpliceKitURLImport_CachedLocalURL(NSURL *fileURL, BOOL warmCache);
+
+// For RPC workers that must prepare the URL before calling a native import action.
+NSURL *SpliceKitURLImport_PrepareLocalURL(NSURL *fileURL, NSString **outError);
 
 #endif /* SpliceKitURLImport_h */

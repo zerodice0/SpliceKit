@@ -195,6 +195,11 @@ NSString *SpliceKit_runtimeDemangledSymbol(SpliceKitRuntimeSnapshot *snapshot,
 NSDictionary *SpliceKit_withRuntimeSnapshot(
     NSDictionary *params, NSDictionary *(*handler)(NSDictionary *, SpliceKitRuntimeSnapshot *));
 
+// SpliceKitActionSignature.m
+// nil when `selector` can be sent to `target` with no argument or a nil sender, and with a trailing
+// NSError ** when allowed. Otherwise an error. Check every selector whose name comes from a caller.
+NSString *SpliceKit_actionSignatureError(id target, SEL selector, BOOL allowsTrailingError);
+
 // SpliceKitMachOExport.m
 NSDictionary *SpliceKit_changeDebugDefaults(NSDictionary *(*handler)(NSDictionary *),
     NSDictionary *params);
@@ -257,10 +262,6 @@ void SpliceKit_collectVisibleTimelineEntries(id item,
     NSMutableArray<NSDictionary *> *out,
     NSMutableSet<NSString *> *visited);
 uint64_t SpliceKit_nextRandom(uint64_t *state);
-NSInteger SpliceKit_chooseRandomAssemblyStep(NSInteger segmentMinStep,
-    NSInteger segmentMaxStep,
-    NSDictionary<NSNumber *, NSNumber *> *stepWeights,
-    uint64_t *rngState);
 NSDictionary *SpliceKit_findVisibleEntryContextNamed(NSString *projectName);
 
 // SpliceKitEffects.m
@@ -375,20 +376,13 @@ void SpliceKit_mixerPruneManagedBusRole(NSString *role);
 NSMutableDictionary *SpliceKit_mixerNewManagedBusEntry(NSString *role,
     NSString *scopeKey,
     NSDictionary *effect);
-NSDictionary *SpliceKit_mixerCaptureManagedInstanceAfterApply(NSMutableDictionary *entry,
-    id object,
-    NSUInteger beforeCount);
 BOOL SpliceKit_mixerApplyAudioEffectIDToObjects(NSString *effectID,
     NSArray *targetObjects,
     NSString **outError);
-BOOL SpliceKit_mixerSetEffectEnabledInStack(id effect, id effectStack, BOOL enabled);
-BOOL SpliceKit_mixerRemoveEffectFromStackAtIndex(id effectStack, NSInteger effectIndex);
-void SpliceKit_mixerUpdateObjectAfterBusEffectMutation(id object);
 id SpliceKit_mixerTrackedEffectForObject(NSMutableDictionary *entry,
     id object,
     id *outStack,
     NSInteger *outEffectIndex);
-BOOL SpliceKit_mixerManagedBusNeedsReconcile(NSArray<NSDictionary *> *allClips, NSString *scopeKey);
 NSMutableDictionary *SpliceKit_mixerManagedBusEntryForID(NSString *busEffectID,
     NSString **outRole,
     NSUInteger *outEntryIndex);
@@ -396,7 +390,6 @@ NSMutableDictionary *SpliceKit_mixerManagedBusEntryForRoleDisplayIndex(NSString 
     NSInteger displayIndex,
     NSUInteger *outEntryIndex);
 NSArray<NSDictionary *> *SpliceKit_mixerManagedBusEffectSummariesForRole(NSString *role, NSString *scopeKey);
-void SpliceKit_mixerReconcileManagedBusEffects(NSArray<NSDictionary *> *allClips, NSString *scopeKey);
 
 // SpliceKitMixerBusRPC.m
 NSInteger SpliceKit_mixerIndexOfEffectInStack(id effectStack, id effect);

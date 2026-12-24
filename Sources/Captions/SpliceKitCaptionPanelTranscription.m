@@ -4,68 +4,106 @@
 //
 
 #import "SpliceKitCaptionPanelInternal.h"
+#import "../Server/SpliceKitServerInternal.h"
 
 @implementation SpliceKitCaptionPanel (Transcription)
 
 #pragma mark - Transcription (Built-in Parakeet)
 - (void)transcribeTimeline {
-    self.status = SpliceKitCaptionStatusTranscribing;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        self.spinner.hidden = NO;
-        [self.spinner startAnimation:nil];
-        self.transcribeButton.enabled = NO;
-        self.statusLabel.stringValue = @"Transcribing timeline...";
-        if (self.progressBar) {
-            self.progressBar.hidden = NO;
-            self.progressBar.indeterminate = YES;
-            [self.progressBar startAnimation:nil];
-        }
-    });
-
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        [self performCaptionTranscription];
-    });
+    if (self.status == SpliceKitCaptionStatusTranscribing || self.status == SpliceKitCaptionStatusGenerating) return;
+    @try {
+        [self runCaptionTranscriptionForSequence:SpliceKitCaption_currentSequence() completion:^(NSString *error) {
+            if (error) [self transcriptionFailedWithError:error];
+        }];
+    } @catch (NSException *e) {
+        [self transcriptionFailedWithError:e.reason ?: @"Transcription failed"];
+    }
 }
 
-- (void)transcriptionFinishedWithWords:(NSArray<SpliceKitTranscriptWord *> *)words {
-    NSArray<SpliceKitTranscriptWord *> *normalizedWords =
-        [self normalizedCaptionWordsFromWords:words context:@"Transcriber output"];
-    @synchronized (self.mutableWords) {
-        [self.mutableWords removeAllObjects];
-        [self.mutableWords addObjectsFromArray:normalizedWords ?: @[]];
-    }
+- (void)finishCaptionTranscriptionUI {
+    self.spinner.hidden = YES;
+    [self.spinner stopAnimation:nil];
+    self.progressBar.hidden = YES;
+    [self.progressBar stopAnimation:nil];
+    self.transcribeButton.enabled = YES;
+    self.generateButton.enabled = YES;
+}
 
-    self.status = SpliceKitCaptionStatusReady;
-    [self regroupSegments];
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        self.spinner.hidden = YES;
-        [self.spinner stopAnimation:nil];
-        if (self.progressBar) {
-            self.progressBar.hidden = YES;
-        }
-        self.transcribeButton.enabled = YES;
-        self.statusLabel.stringValue = [NSString stringWithFormat:@"%lu words, %lu segments",
-            (unsigned long)self.mutableWords.count, (unsigned long)self.mutableSegments.count];
-    });
-
-    SpliceKit_log(@"[Captions] Transcription complete: %lu words",
-                  (unsigned long)self.mutableWords.count);
+- (void)supersedeCaptionTranscription {
+    if (self.status != SpliceKitCaptionStatusTranscribing) return;
+    self.captionTranscriptionGeneration++;
+    [self finishCaptionTranscriptionUI];
 }
 
 - (void)transcriptionFailedWithError:(NSString *)error {
     self.status = SpliceKitCaptionStatusError;
     self.errorMessage = error;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        self.spinner.hidden = YES;
-        [self.spinner stopAnimation:nil];
-        if (self.progressBar) {
-            self.progressBar.hidden = YES;
-        }
-        self.transcribeButton.enabled = YES;
-        self.statusLabel.stringValue = [NSString stringWithFormat:@"Error: %@", error];
-    });
+    [self finishCaptionTranscriptionUI];
+    self.statusLabel.stringValue = [NSString stringWithFormat:@"Error: %@", error];
     SpliceKit_log(@"[Captions] Transcription error: %@", error);
+}
+
+- (void)runCaptionTranscriptionForSequence:(id)sequence completion:(void (^)(NSString *error))completion {
+    if (!sequence) {
+        completion(@"No active timeline. Open a project first.");
+        return;
+    }
+    NSString *engineID = [self currentEngineID];
+    [self detectTimelineProperties];
+    id primary = SpliceKitCaption_primaryObjectForSequence(sequence);
+    NSString *collectError = nil;
+    NSArray<NSMutableDictionary *> *clips = [self collectClipInfosForSequence:sequence
+                                                             primaryObject:primary errorMessage:&collectError];
+    if (clips.count == 0) {
+        completion(collectError ?: @"No media clips found on timeline.");
+        return;
+    }
+
+    NSUInteger generation = ++self.captionTranscriptionGeneration;
+    self.status = SpliceKitCaptionStatusTranscribing;
+    self.errorMessage = nil;
+    self.spinner.hidden = NO;
+    [self.spinner startAnimation:nil];
+    self.transcribeButton.enabled = NO;
+    self.generateButton.enabled = NO;
+    self.statusLabel.stringValue = @"Transcribing timeline...";
+    self.progressBar.hidden = NO;
+    self.progressBar.indeterminate = YES;
+    [self.progressBar startAnimation:nil];
+
+    double frameDuration = [self captionFrameDurationSeconds];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *error = nil;
+        NSArray<SpliceKitTranscriptWord *> *words = nil;
+        @try {
+            NSArray *rawWords = [self transcribeClipInfos:clips engine:engineID generation:generation error:&error];
+            if (rawWords) {
+                words = [self normalizedCaptionWordsFromWords:rawWords frameDuration:frameDuration context:@"Transcriber output"];
+            }
+        } @catch (NSException *e) {
+            error = e.reason ?: @"Transcription failed";
+        }
+        SpliceKit_executeOnMainThreadAsync(^{
+            if (generation != self.captionTranscriptionGeneration) return;
+            NSString *failure = error;
+            @try {
+                [self finishCaptionTranscriptionUI];
+                if (!failure && SpliceKitCaption_currentSequence() != sequence) {
+                    failure = @"The active project changed during transcription";
+                }
+                if (!failure) {
+                    self.captionWords = words ?: @[];
+                    [self regroupSegments];
+                    self.status = SpliceKitCaptionStatusReady;
+                    self.statusLabel.stringValue = [NSString stringWithFormat:@"%lu words, %lu segments",
+                        (unsigned long)self.captionWords.count, (unsigned long)self.captionSegments.count];
+                }
+            } @catch (NSException *e) {
+                failure = e.reason ?: @"Transcription failed";
+            }
+            completion(failure);
+        });
+    });
 }
 
 #pragma mark - Parakeet Transcription Engine
@@ -100,9 +138,9 @@
     return nil;
 }
 
-- (void)performCaptionTranscription {
-    NSString *engineID = [self currentEngineID];
-
+- (NSArray<SpliceKitTranscriptWord *> *)transcribeClipInfos:(NSArray<NSMutableDictionary *> *)clips
+                                                    engine:(NSString *)engineID
+                                                generation:(NSUInteger)generation error:(NSString **)error {
     // Engine-specific resolution: binary path, model arg, user-facing label.
     NSString *binaryPath = nil;
     NSString *modelArg = nil;
@@ -128,86 +166,39 @@
     SpliceKit_log(@"[Captions] Starting transcription with engine: %@", engineLabel);
 
     if (!binaryPath) {
-        [self transcriptionFailedWithError:
-            [NSString stringWithFormat:@"%@ transcriber not found. Re-run the SpliceKit patcher, or pick a different engine.", engineLabel]];
-        return;
+        *error = [NSString stringWithFormat:@"%@ transcriber not found. Re-run the SpliceKit patcher, or pick a different engine.", engineLabel];
+        return nil;
     }
     if (![[NSFileManager defaultManager] isExecutableFileAtPath:binaryPath]) {
-        [self transcriptionFailedWithError:
-            [NSString stringWithFormat:@"%@ binary is not executable. Try: chmod +x ~/Applications/SpliceKit/tools/%@", engineLabel, binaryName]];
-        return;
+        *error = [NSString stringWithFormat:@"%@ binary is not executable. Try: chmod +x ~/Applications/SpliceKit/tools/%@", engineLabel, binaryName];
+        return nil;
     }
 
     SpliceKit_log(@"[Captions] Using %@ at: %@", binaryName, binaryPath);
     SpliceKitTranscriptDiag_logBinaryInfo(binaryPath);
 
-    // Collect clips from the active timeline
-    __block NSArray *clips = nil;
-
-    SpliceKit_executeOnMainThread(^{
-        @try {
-            id timeline = SpliceKit_getActiveTimelineModule();
-            if (!timeline) {
-                [self transcriptionFailedWithError:@"No active timeline. Open a project first."];
-                return;
-            }
-
-            // Detect frame rate
-            if ([timeline respondsToSelector:@selector(sequenceFrameDuration)]) {
-                SpliceKitCaption_CMTime fd = ((SpliceKitCaption_CMTime (*)(id, SEL))STRET_MSG)(
-                    timeline, @selector(sequenceFrameDuration));
-                if (fd.timescale > 0 && fd.value > 0) {
-                    self.frameRate = (double)fd.timescale / fd.value;
-                    self.fdNum = (int)fd.value;
-                    self.fdDen = (int)fd.timescale;
-                }
-            }
-
-            id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
-            if (!sequence) { [self transcriptionFailedWithError:@"No sequence in timeline."]; return; }
-
-            id primaryObj = [sequence respondsToSelector:@selector(primaryObject)]
-                ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject))
-                : nil;
-
-            NSString *collectError = nil;
-            clips = [self collectClipInfosForSequence:sequence
-                                         primaryObject:primaryObj
-                                          errorMessage:&collectError];
-            if (!clips) {
-                [self transcriptionFailedWithError:collectError ?: @"No items on timeline."];
-                return;
-            }
-        } @catch (NSException *e) {
-            [self transcriptionFailedWithError:[NSString stringWithFormat:@"Error reading timeline: %@", e.reason]];
-        }
-    });
-
-    if (!clips || clips.count == 0) {
-        if (self.status != SpliceKitCaptionStatusError) {
-            [self transcriptionFailedWithError:@"No media clips found on timeline."];
-        }
-        return;
-    }
-
-    SpliceKit_log(@"[Captions] Found %lu items on timeline", (unsigned long)clips.count);
-    SpliceKitTranscriptDiag_logClipInfos(clips, engineLabel);
-
-    // Filter to clips with media URLs
     NSMutableArray *transcribableClips = [NSMutableArray array];
-    for (NSDictionary *clipInfo in clips) {
-        if (!clipInfo[@"mediaURL"]) continue;
-        double dur = [clipInfo[@"duration"] doubleValue];
-        if (dur < 0.5) continue;
+    for (NSMutableDictionary *clipInfo in clips) {
+        if ([clipInfo[@"duration"] doubleValue] < 0.5) continue;
+        BOOL timedOut = NO;
+        NSString *location = SpliceKit_getMediaURLForClipWithTimeoutStatus(clipInfo[@"mediaObject"], &timedOut);
+        if (timedOut) {
+            *error = @"Timed out locating media for transcription. Try again after Final Cut Pro finishes the current edit.";
+            return nil;
+        }
+        NSURL *url = location ? [NSURL URLWithString:location] : nil;
+        if (!url) continue;
+        clipInfo[@"mediaURL"] = url;
         [transcribableClips addObject:clipInfo];
     }
-
+    SpliceKitTranscriptDiag_logClipInfos(clips, engineLabel);
     if (transcribableClips.count == 0) {
-        [self transcriptionFailedWithError:@"No transcribable clips found on timeline."];
-        return;
+        *error = @"No transcribable clips found on timeline.";
+        return nil;
     }
 
-    dispatch_async(dispatch_get_main_queue(), ^{
+    SpliceKit_executeOnMainThreadAsync(^{
+        if (generation != self.captionTranscriptionGeneration || self.status != SpliceKitCaptionStatusTranscribing) return;
         self.statusLabel.stringValue = [NSString stringWithFormat:@"Transcribing %lu clips with %@...",
             (unsigned long)transcribableClips.count, engineLabel];
         if (self.progressBar) {
@@ -220,20 +211,24 @@
     SpliceKitTranscriptionBatch *batch = [[SpliceKitTranscriptionBatch alloc]
         initWithClips:transcribableClips engine:binaryName model:modelArg speakers:NO toolPath:binaryPath];
     if (batch.manifestEntries.count &&
-        ![self transcribeBatch:batch binaryPath:binaryPath model:modelArg engineLabel:engineLabel]) return;
+        ![self transcribeBatch:batch binaryPath:binaryPath model:modelArg engineLabel:engineLabel
+                    generation:generation error:error]) return nil;
     NSMutableArray<SpliceKitTranscriptWord *> *allWords = [NSMutableArray array];
     [batch appendWordsForClips:transcribableClips to:allWords forTranscript:NO];
 
     SpliceKit_log(@"[Captions] %@ transcription complete: %lu words", engineLabel, (unsigned long)allWords.count);
-    [self transcriptionFinishedWithWords:allWords];
+    return allWords;
 }
 
 - (BOOL)transcribeBatch:(SpliceKitTranscriptionBatch *)batch binaryPath:(NSString *)binaryPath
-                  model:(NSString *)modelArg engineLabel:(NSString *)engineLabel {
-    NSString *manifestPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"splicekit_caption_batch.json"];
+                  model:(NSString *)modelArg engineLabel:(NSString *)engineLabel
+             generation:(NSUInteger)generation error:(NSString **)error {
+    // A superseded task may still be reading its manifest.
+    NSString *manifestName = [NSString stringWithFormat:@"splicekit_caption_batch-%@.json", NSUUID.UUID.UUIDString];
+    NSString *manifestPath = [NSTemporaryDirectory() stringByAppendingPathComponent:manifestName];
     NSData *manifestData = [NSJSONSerialization dataWithJSONObject:batch.manifestEntries options:0 error:nil];
     if (![manifestData writeToFile:manifestPath atomically:YES]) {
-        [self transcriptionFailedWithError:[NSString stringWithFormat:@"Could not write the %@ batch manifest.", engineLabel]];
+        *error = [NSString stringWithFormat:@"Could not write the %@ batch manifest.", engineLabel];
         return NO;
     }
     SpliceKitTranscriptDiag_logBatchManifest(batch.manifestEntries);
@@ -255,7 +250,9 @@
                     double frac = [parts[1] doubleValue];
                     NSString *msg = [[parts subarrayWithRange:NSMakeRange(2, parts.count - 2)]
                         componentsJoinedByString:@":"];
-                    dispatch_async(dispatch_get_main_queue(), ^{
+                    SpliceKit_executeOnMainThreadAsync(^{
+                        if (generation != self.captionTranscriptionGeneration ||
+                            self.status != SpliceKitCaptionStatusTranscribing) return;
                         if (self.progressBar) {
                             self.progressBar.indeterminate = NO;
                             self.progressBar.doubleValue = frac;
@@ -273,7 +270,7 @@
     @try {
         stdoutData = [batch runTask:task standardError:&stderrData onDiagnostic:onDiagnostic];
     } @catch (NSException *e) {
-        [self transcriptionFailedWithError:[NSString stringWithFormat:@"Could not launch %@: %@", engineLabel, e.reason]];
+        *error = [NSString stringWithFormat:@"Could not launch %@: %@", engineLabel, e.reason];
         return NO;
     } @finally {
         [[NSFileManager defaultManager] removeItemAtPath:manifestPath error:nil];
@@ -297,7 +294,7 @@
 
     if (exitCode != 0) {
         SpliceKit_log(@"[Captions] %@ failed (exit code %d)", engineLabel, exitCode);
-        [self transcriptionFailedWithError:[NSString stringWithFormat:@"%@ transcription failed (exit code %d). Check log for details.", engineLabel, exitCode]];
+        *error = [NSString stringWithFormat:@"%@ transcription failed (exit code %d). Check log for details.", engineLabel, exitCode];
         return NO;
     }
 
@@ -305,7 +302,7 @@
     NSData *jsonData = stdoutData;
 
     if (jsonData.length == 0) {
-        [self transcriptionFailedWithError:[NSString stringWithFormat:@"%@ produced no output. The audio may be silent or too short.", engineLabel]];
+        *error = [NSString stringWithFormat:@"%@ produced no output. The audio may be silent or too short.", engineLabel];
         return NO;
     }
     SpliceKitTranscriptDiag_inspectRawOutput(jsonData);
@@ -327,7 +324,7 @@
     NSError *jsonError = nil;
     NSArray *batchResults = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:&jsonError];
     if (![batchResults isKindOfClass:[NSArray class]]) {
-        [self transcriptionFailedWithError:[NSString stringWithFormat:@"%@ returned unexpected output. Check the log for details.", engineLabel]];
+        *error = [NSString stringWithFormat:@"%@ returned unexpected output. Check the log for details.", engineLabel];
         return NO;
     }
     SpliceKitTranscriptDiag_logParsedResults(batchResults);

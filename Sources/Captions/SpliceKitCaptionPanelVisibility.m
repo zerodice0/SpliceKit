@@ -5,6 +5,15 @@
 
 #import "SpliceKitCaptionPanelInternal.h"
 
+static BOOL SpliceKitCaption_tryRepair(SpliceKitCaptionPanel *panel) {
+    @try {
+        return [panel repairPersistedCaptionsOnCurrentSequenceIfNeeded];
+    } @catch (NSException *e) {
+        SpliceKit_log(@"[Captions] Could not restore caption titles: %@", e.reason);
+        return NO;
+    }
+}
+
 @implementation SpliceKitCaptionPanel (Visibility)
 
 #pragma mark - Panel Visibility
@@ -25,7 +34,7 @@
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (self.panel.isVisible) {
-            [self repairPersistedCaptionsOnCurrentSequenceIfNeeded];
+            SpliceKitCaption_tryRepair(self);
         }
     });
 }
@@ -82,7 +91,7 @@
                    dispatch_get_main_queue(), ^{
         __strong typeof(weakSelf) self = weakSelf;
         if (!self || self.automaticRestoreGeneration != generation) return;
-        if ([self repairPersistedCaptionsOnCurrentSequenceIfNeeded] &&
+        if (SpliceKitCaption_tryRepair(self) &&
             self.automaticRestoreGeneration == generation) {
             [self scheduleAutomaticRestoreAttempt:attempt + 1 starting:start generation:generation];
         }

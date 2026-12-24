@@ -10,37 +10,6 @@ uint64_t SpliceKit_nextRandom(uint64_t *state) {
     return *state;
 }
 
-NSInteger SpliceKit_chooseRandomAssemblyStep(NSInteger segmentMinStep,
-                                                    NSInteger segmentMaxStep,
-                                                    NSDictionary<NSNumber *, NSNumber *> *stepWeights,
-                                                    uint64_t *rngState) {
-    if (segmentMinStep < 1) segmentMinStep = 1;
-    if (segmentMaxStep < segmentMinStep) segmentMaxStep = segmentMinStep;
-
-    NSInteger totalWeight = 0;
-    if (stepWeights.count > 0) {
-        for (NSInteger step = segmentMinStep; step <= segmentMaxStep; step++) {
-            NSInteger weight = [stepWeights[@(step)] integerValue];
-            if (weight > 0) totalWeight += weight;
-        }
-    }
-
-    if (totalWeight > 0) {
-        NSInteger pick = (NSInteger)(SpliceKit_nextRandom(rngState) % (uint64_t)totalWeight);
-        NSInteger cumulative = 0;
-        for (NSInteger step = segmentMinStep; step <= segmentMaxStep; step++) {
-            NSInteger weight = [stepWeights[@(step)] integerValue];
-            if (weight <= 0) continue;
-            cumulative += weight;
-            if (pick < cumulative) return step;
-        }
-    }
-
-    if (segmentMaxStep <= segmentMinStep) return segmentMinStep;
-    NSInteger span = segmentMaxStep - segmentMinStep + 1;
-    return segmentMinStep + (NSInteger)(SpliceKit_nextRandom(rngState) % (uint64_t)span);
-}
-
 static NSUInteger SpliceKit_beatGridPartition(NSArray<NSNumber *> *grid, NSUInteger first, NSUInteger end,
                                                BOOL (^beforeBoundary)(double)) {
     while (first < end) {
@@ -160,8 +129,6 @@ NSDictionary *SpliceKit_collectBeatTrimTargets(const SpliceKit_BeatTrimOptions *
     if (!SpliceKit_boolForSelector(sourceItem, @"hasTimingMetadata")) {
         return @{@"error": @"Source clip does not have Apple timing metadata. Run beat detection on it first."};
     }
-    SpliceKit_CMTimeRange sourceClipRange = SpliceKit_clipRangeForItem(sourceItem);
-
     double sourceStartSec = 0.0;
     double sourceEndSec = 0.0;
     double tempo = 0.0;
@@ -237,7 +204,6 @@ NSDictionary *SpliceKit_collectBeatTrimTargets(const SpliceKit_BeatTrimOptions *
         return [lhs[@"lane"] compare:rhs[@"lane"]];
     }];
 
-    targets->timeline = timeline;
     targets->sequence = sequence;
     targets->sourceEntry = sourceEntry;
     targets->sourceItem = sourceItem;

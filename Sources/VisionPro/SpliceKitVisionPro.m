@@ -17,7 +17,9 @@
 //
 
 #import "SpliceKitVisionProInternal.h"
+#import "SpliceKit.h"
 #import <dlfcn.h>
+#import <math.h>
 #import <objc/runtime.h>
 
 NSString * const SpliceKitVisionProStateDidChangeNotification =
@@ -37,6 +39,18 @@ static NSString *const kClsVideoFrame          = @"_TtC21ImmersiveVideoToolbox10
 // connect. 4 is generous for a directing-room workflow without being wasteful.
 static const NSInteger kSKVPDefaultMaxClients = 4;
 
+static NSError *SKVPError(NSInteger code, NSString *message) {
+    return [NSError errorWithDomain:@"SpliceKitVisionPro" code:code
+                           userInfo:@{NSLocalizedDescriptionKey: message}];
+}
+
+static SEL SKVPMissingSelector(Class cls, const SEL *selectors, NSUInteger count) {
+    for (NSUInteger i = 0; i < count; i++) {
+        if (!class_getInstanceMethod(cls, selectors[i])) return selectors[i];
+    }
+    return NULL;
+}
+
 @implementation SpliceKitVisionPro
 
 + (instancetype)shared {
@@ -52,7 +66,6 @@ static const NSInteger kSKVPDefaultMaxClients = 4;
     _stateRefreshInterval = 0.5;
     _lastAvailable = @[];
     _lastActive = @[];
-    _pollQueue = dispatch_queue_create("com.splicekit.visionpro.poll", DISPATCH_QUEUE_SERIAL);
     return self;
 }
 
@@ -75,7 +88,7 @@ static NSArray<NSString *> *IVTCandidatePaths(void) {
 }
 
 - (BOOL)loadIVTIfNeededWithError:(NSError **)error {
-    if (_ivtHandle && _sessionClass && _ivtSessionClass && _videoFrameClass) return YES;
+    if (_sessionClass) return YES;
 
     NSString *resolved = nil;
     for (NSString *candidate in IVTCandidatePaths()) {
@@ -94,9 +107,9 @@ static NSArray<NSString *> *IVTCandidatePaths(void) {
 
     // RTLD_NOLOAD first — if FCP itself already pulled it in (Helium weak-links it),
     // reuse the existing image. Otherwise load fresh.
-    void *h = dlopen(resolved.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL | RTLD_NOLOAD);
-    if (!h) h = dlopen(resolved.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
-    if (!h) {
+    if (!_ivtHandle) _ivtHandle = dlopen(resolved.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL | RTLD_NOLOAD);
+    if (!_ivtHandle) _ivtHandle = dlopen(resolved.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
+    if (!_ivtHandle) {
         NSString *err = @(dlerror() ?: "dlopen failed");
         if (error) {
             *error = [NSError errorWithDomain:@"SpliceKitVisionPro" code:-2
@@ -105,21 +118,42 @@ static NSArray<NSString *> *IVTCandidatePaths(void) {
         return NO;
     }
 
-    _ivtHandle = h;
-    _resolvedIvtPath = [resolved copy];
+    self.resolvedIvtPath = resolved;
 
-    _sessionClass    = NSClassFromString(kClsSession);
-    _ivtSessionClass = NSClassFromString(kClsIVTSession);
-    _videoFrameClass = NSClassFromString(kClsVideoFrame);
-
-    if (!_sessionClass || !_ivtSessionClass || !_videoFrameClass) {
-        if (error) {
-            *error = [NSError errorWithDomain:@"SpliceKitVisionPro" code:-3
-                                     userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"IVT loaded but class lookup failed (session=%p ivt=%p frame=%p)",
-                                                                             (void *)_sessionClass, (void *)_ivtSessionClass, (void *)_videoFrameClass]}];
-        }
+    Class sessionClass = NSClassFromString(kClsSession);
+    Class ivtClass = NSClassFromString(kClsIVTSession);
+    Class frameClass = NSClassFromString(kClsVideoFrame);
+    if (!sessionClass || !ivtClass || !frameClass) {
+        if (error) *error = SKVPError(-3, @"ImmersiveVideoToolbox is missing preview session or frame classes");
         return NO;
     }
+
+    const SEL sessionSelectors[] = {
+        @selector(initWithDisplayName:maxNumberOfClients:), @selector(setIvtSession:),
+        @selector(start), @selector(stop), @selector(isStreaming),
+        @selector(availableClientNames), @selector(activeClientNames),
+        @selector(addClientWithDestinationHostName:error:), @selector(removeClientWithDestinationHostName:),
+        @selector(currentCameraId), @selector(setCurrentCameraId:), @selector(sendAimeWithUrl:),
+        @selector(pushWithVideoFrame:pts:duration:),
+    };
+    const SEL frameSelectors[] = {
+        @selector(initWithLeftEye:rightEye:), @selector(setColorPrimaries:),
+        @selector(setTransferFunction:), @selector(setYCbCrMatrixOption:),
+    };
+    SEL missing = SKVPMissingSelector(sessionClass, sessionSelectors, sizeof(sessionSelectors) / sizeof(SEL));
+    if (!missing) missing = SKVPMissingSelector(frameClass, frameSelectors, sizeof(frameSelectors) / sizeof(SEL));
+    const SEL ivtSelectors[] = {
+        @selector(init), @selector(loadStaticMetadataWithAimeUrl:error:), @selector(exportStaticMetadataWithAimeUrl:error:),
+    };
+    if (!missing) missing = SKVPMissingSelector(ivtClass, ivtSelectors, sizeof(ivtSelectors) / sizeof(SEL));
+    if (missing) {
+        if (error) *error = SKVPError(-7, [NSString stringWithFormat:@"ImmersiveVideoToolbox does not implement %@", NSStringFromSelector(missing)]);
+        return NO;
+    }
+
+    _videoFrameClass = frameClass;
+    _ivtSessionClass = ivtClass;
+    _sessionClass = sessionClass;
     return YES;
 }
 
@@ -132,26 +166,32 @@ static NSArray<NSString *> *IVTCandidatePaths(void) {
 
 #pragma mark - Lifecycle
 - (BOOL)startWithDisplayName:(NSString *)displayName error:(NSError **)error {
+    __block BOOL success = NO;
+    __block NSError *startError = nil;
+    SpliceKit_executeOnMainThread(^{
+        NSError *errorOnMain = nil;
+        @try {
+            success = [self startSessionWithDisplayName:displayName error:&errorOnMain];
+        } @catch (NSException *exception) {
+            errorOnMain = SKVPError(-8, exception.reason ?: @"ImmersiveVideoToolbox could not start");
+        }
+        if (!success) self.lastErrorMessage = errorOnMain.localizedDescription;
+        startError = errorOnMain;
+    });
+    if (!success && error) *error = startError ?: SKVPError(-8, @"Final Cut Pro did not start the preview session");
+    return success;
+}
+
+- (BOOL)startSessionWithDisplayName:(NSString *)displayName error:(NSError **)error {
     if (self.session) return YES;
     if (![self loadIVTIfNeededWithError:error]) return NO;
 
     NSString *name = displayName.length > 0 ? displayName : @"SpliceKit";
     SEL initSel = @selector(initWithDisplayName:maxNumberOfClients:);
 
-    // Must use a single variable for alloc + init: ARC sees the reassignment
-    // and balances retains. Two separate strong locals (alloced/session) would
-    // each claim +1 on the same object, double-releasing at scope exit.
-    id session = [_sessionClass alloc];
+    id session = ((MsgSend_init_id_long)objc_msgSend)([_sessionClass alloc], initSel, name, kSKVPDefaultMaxClients);
     if (!session) {
-        if (error) *error = [NSError errorWithDomain:@"SpliceKitVisionPro" code:-4
-                                            userInfo:@{NSLocalizedDescriptionKey: @"Failed to alloc IVTMppRemotePreviewSession"}];
-        return NO;
-    }
-    session = ((MsgSend_init_id_long)objc_msgSend)(session, initSel, name, kSKVPDefaultMaxClients);
-    if (!session) {
-        self.lastErrorMessage = @"IVTMppRemotePreviewSession init returned nil";
-        if (error) *error = [NSError errorWithDomain:@"SpliceKitVisionPro" code:-5
-                                            userInfo:@{NSLocalizedDescriptionKey: self.lastErrorMessage}];
+        if (error) *error = SKVPError(-5, @"IVTMppRemotePreviewSession init returned nil");
         return NO;
     }
 
@@ -178,25 +218,30 @@ static NSArray<NSString *> *IVTCandidatePaths(void) {
 }
 
 - (void)stop {
-    // Take a local strong ref so the session object can't go away mid-stop.
-    id session = self.session;
-    [self cancelPollSource];
-    if (session) {
-        ((MsgSend_void)objc_msgSend)(session, @selector(stop));
-    }
-    self.session = nil;
-    self.ivtSession = nil;
-    self.lastActive = @[];
-    self.lastAvailable = @[];
-    self.lastIsStreaming = NO;
-    [self broadcastStateChange];
+    SpliceKit_executeOnMainThread(^{
+        [self cancelPollSource];
+        id session = self.session;
+        self.session = nil;
+        self.ivtSession = nil;
+        self.lastActive = @[];
+        self.lastAvailable = @[];
+        self.lastIsStreaming = NO;
+        @try {
+            ((MsgSend_void)objc_msgSend)(session, @selector(stop));
+            self.lastErrorMessage = nil;
+        } @catch (NSException *exception) {
+            self.lastErrorMessage = exception.reason;
+            @throw;
+        } @finally {
+            [self broadcastStateChange];
+        }
+    });
 }
 
 - (void)cancelPollSource {
-    if (self.pollSource) {
-        dispatch_source_cancel(self.pollSource);
-        self.pollSource = nil;
-    }
+    dispatch_source_t source = self.pollSource;
+    if (source) dispatch_source_cancel(source);
+    self.pollSource = nil;
 }
 
 - (BOOL)isRunning { return self.session != nil; }
@@ -205,11 +250,21 @@ static NSArray<NSString *> *IVTCandidatePaths(void) {
 
 #pragma mark - Client queries
 - (NSArray<NSString *> *)fetchNamesWithSelector:(SEL)sel {
-    id session = self.session;  // hoist, see pollTick for rationale
+    if (![NSThread isMainThread]) {
+        __block NSArray *names = @[];
+        SpliceKit_executeOnMainThread(^{ names = [self fetchNamesWithSelector:sel]; });
+        return names;
+    }
+    id session = self.session;
     if (!session) return @[];
     id result = ((MsgSend_id_void)objc_msgSend)(session, sel);
-    if ([result isKindOfClass:[NSArray class]]) return result;
-    return @[];
+    if (![result isKindOfClass:[NSArray class]]) return @[];
+    for (id name in result) {
+        if (![name isKindOfClass:[NSString class]]) {
+            [NSException raise:NSInvalidArgumentException format:@"ImmersiveVideoToolbox returned an invalid client list"];
+        }
+    }
+    return result;
 }
 
 - (NSArray<NSString *> *)availableClientNames {
@@ -228,7 +283,9 @@ static NSArray<NSString *> *IVTCandidatePaths(void) {
     BOOL ok = ((MsgSend_bool_id_idp)objc_msgSend)(session,
                                                   @selector(addClientWithDestinationHostName:error:),
                                                   hostName, &nsError) != 0;
-    if (!ok) {
+    if (ok) {
+        self.lastErrorMessage = nil;
+    } else {
         NSString *msg = [nsError isKindOfClass:[NSError class]] ? [(NSError *)nsError localizedDescription]
                                                                 : [NSString stringWithFormat:@"addClient(host=%@) failed", hostName];
         self.lastErrorMessage = msg;
@@ -261,17 +318,16 @@ static NSArray<NSString *> *IVTCandidatePaths(void) {
 
 #pragma mark - State polling + snapshots
 - (void)setStateRefreshInterval:(NSTimeInterval)interval {
-    _stateRefreshInterval = MAX(0.1, interval);
-    if (self.pollSource) [self startPollTimer];  // restart with new interval
+    SpliceKit_executeOnMainThread(^{
+        self->_stateRefreshInterval = isfinite(interval) ? MIN(3600.0, MAX(0.1, interval)) : 0.5;
+        if (self.pollSource) [self startPollTimer];
+    });
 }
 
 - (void)startPollTimer {
-    // Use a GCD dispatch source instead of NSTimer so we're thread-agnostic
-    // and cancellation is race-safe. The poll queue is a serial GCD queue
-    // dedicated to this instance — cancellation is synchronous with respect
-    // to the queue, so pollTick can't straddle a stop().
+    // Keep polling and lifecycle changes on the same thread.
     [self cancelPollSource];
-    dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.pollQueue);
+    dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     uint64_t intervalNsec = (uint64_t)(self.stateRefreshInterval * NSEC_PER_SEC);
     dispatch_source_set_timer(src,
                               dispatch_time(DISPATCH_TIME_NOW, intervalNsec),
@@ -287,37 +343,44 @@ static NSArray<NSString *> *IVTCandidatePaths(void) {
 }
 
 - (void)pollTick {
-    // Hoist the session ivar into a single strong local so it can't be torn
-    // down by another queue mid-tick. This is the fix for a UAF we saw:
-    // repeated `self.session` reads during the tick could race with `stop`
-    // and end up calling objc_msgSend on a freed object.
     id session = self.session;
     if (!session) return;
 
-    BOOL streaming = ((MsgSend_BOOL_void)objc_msgSend)(session, @selector(isStreaming));
-    NSArray *avail = ((MsgSend_id_void)objc_msgSend)(session, @selector(availableClientNames));
-    NSArray *active = ((MsgSend_id_void)objc_msgSend)(session, @selector(activeClientNames));
-    if (![avail isKindOfClass:[NSArray class]]) avail = @[];
-    if (![active isKindOfClass:[NSArray class]]) active = @[];
+    @try {
+        BOOL streaming = ((MsgSend_BOOL_void)objc_msgSend)(session, @selector(isStreaming));
+        NSArray *avail = [self availableClientNames];
+        NSArray *active = [self activeClientNames];
 
-    BOOL changed = NO;
-    if (streaming != self.lastIsStreaming) { self.lastIsStreaming = streaming; changed = YES; }
-    if (![self.lastAvailable isEqualToArray:avail]) { self.lastAvailable = avail; changed = YES; }
-    if (![self.lastActive isEqualToArray:active])   { self.lastActive = active; changed = YES; }
-    if (changed) [self broadcastStateChange];
+        BOOL changed = NO;
+        if (streaming != self.lastIsStreaming) { self.lastIsStreaming = streaming; changed = YES; }
+        if (![self.lastAvailable isEqualToArray:avail]) { self.lastAvailable = avail; changed = YES; }
+        if (![self.lastActive isEqualToArray:active])   { self.lastActive = active; changed = YES; }
+        if (changed) [self broadcastStateChange];
+    } @catch (NSException *exception) {
+        [self cancelPollSource];
+        self.lastIsStreaming = NO;
+        self.lastErrorMessage = exception.reason ?: @"Vision Pro preview polling failed";
+        SpliceKit_log(@"[VisionPro] Polling stopped: %@", self.lastErrorMessage);
+        [self broadcastStateChange];
+    }
 }
 
 - (void)broadcastStateChange {
-    NSDictionary *info = [self stateSnapshot];
-    dispatch_async(dispatch_get_main_queue(), ^{
+    SpliceKit_executeOnMainThreadAsync(^{
         [[NSNotificationCenter defaultCenter]
             postNotificationName:SpliceKitVisionProStateDidChangeNotification
                           object:self
-                        userInfo:info];
+                        userInfo:[self stateSnapshot]];
     });
 }
 
 - (NSDictionary<NSString *, id> *)stateSnapshot {
+    if (![NSThread isMainThread]) {
+        __block NSDictionary *snapshot = @{@"error": @"Final Cut Pro is busy"};
+        SpliceKit_executeOnMainThread(^{ snapshot = [self stateSnapshot]; });
+        return snapshot;
+    }
+
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     d[@"ivtAvailable"] = @(self.ivtAvailable);
     d[@"ivtPath"] = self.resolvedIvtPath ?: [NSNull null];
@@ -326,8 +389,15 @@ static NSArray<NSString *> *IVTCandidatePaths(void) {
     d[@"displayName"] = self.displayName ?: @"";
     d[@"availableClients"] = self.lastAvailable ?: @[];
     d[@"activeClients"] = self.lastActive ?: @[];
-    d[@"currentCameraId"] = self.currentCameraId ?: @"";
-    if (self.lastErrorMessage) d[@"lastError"] = self.lastErrorMessage;
+    NSString *cameraId = nil;
+    @try {
+        cameraId = self.currentCameraId;
+    } @catch (NSException *exception) {
+        if (!self.lastErrorMessage) self.lastErrorMessage = exception.reason;
+    }
+    d[@"currentCameraId"] = cameraId ?: @"";
+    NSString *lastError = self.lastErrorMessage;
+    if (lastError) d[@"lastError"] = lastError;
     return d;
 }
 

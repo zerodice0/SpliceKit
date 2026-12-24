@@ -4,441 +4,172 @@
 //
 
 #import "SpliceKitMontageInternal.h"
+#import "SpliceKitAssemblyInternal.h"
+#import "SpliceKitFlexMusicInternal.h"
+
+static NSString *SpliceKit_montageXML(NSArray<NSDictionary *> *plan, NSString *projectName, NSURL *songURL,
+                                     double totalDuration) {
+    NSMutableDictionary<NSString *, NSString *> *resourceIDs = [NSMutableDictionary dictionary];
+    for (NSDictionary *entry in plan) {
+        NSString *url = entry[@"mediaURL"];
+        if (url.length && !resourceIDs[url]) {
+            resourceIDs[url] = [NSString stringWithFormat:@"r%lu", (unsigned long)(101 + resourceIDs.count)];
+        }
+    }
+
+    NSString *fmtId = [@"fmt_" stringByAppendingString:[NSUUID.UUID.UUIDString substringToIndex:8]];
+    NSMutableString *xml = [NSMutableString stringWithString:
+        @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE fcpxml>\n\n"
+        @"<fcpxml version=\"1.14\">\n    <resources>\n"];
+    [xml appendFormat:@"        <format id=\"%@\" name=\"FFVideoFormat1080p24\" "
+        @"frameDuration=\"100/2400s\" width=\"1920\" height=\"1080\"/>\n", fmtId];
+    for (NSString *url in resourceIDs) {
+        NSString *resourceID = resourceIDs[url];
+        [xml appendFormat:@"        <asset id=\"%@\" name=\"%@\" hasVideo=\"1\" "
+            @"format=\"%@\" hasAudio=\"1\" videoSources=\"1\" "
+            @"audioSources=\"1\" audioChannels=\"2\" audioRate=\"44100\">\n"
+            @"            <media-rep kind=\"original-media\" src=\"%@\"/>\n"
+            @"        </asset>\n", resourceID, resourceID, fmtId, SpliceKit_escapeXMLString(url)];
+    }
+    if (songURL) {
+        [xml appendFormat:@"        <asset id=\"song_audio\" name=\"Music\" "
+            @"hasAudio=\"1\" audioSources=\"1\" audioChannels=\"2\" audioRate=\"44100\">\n"
+            @"            <media-rep kind=\"original-media\" src=\"%@\"/>\n"
+            @"        </asset>\n", SpliceKit_escapeXMLString(songURL.absoluteString)];
+    }
+
+    long long totalFrames = (long long)(totalDuration * 24);
+    [xml appendFormat:@"    </resources>\n    <library>\n        <event name=\"Montage\">\n"
+        @"            <project name=\"%@\">\n"
+        @"                <sequence format=\"%@\" duration=\"%lld00/2400s\" tcStart=\"0s\" "
+        @"tcFormat=\"NDF\" audioLayout=\"stereo\" audioRate=\"48k\">\n"
+        @"                    <spine>\n", SpliceKit_escapeXMLString(projectName), fmtId, totalFrames];
+
+    long long offset = 0;
+    for (NSDictionary *entry in plan) {
+        long long frames = MAX(1LL, (long long)([entry[@"durationSeconds"] doubleValue] * 24));
+        long long start = (long long)([entry[@"inSeconds"] doubleValue] * 24);
+        NSString *name = SpliceKit_escapeXMLString(entry[@"clipName"] ?: @"Clip");
+        NSString *url = entry[@"mediaURL"];
+        NSString *resourceID = url.length ? resourceIDs[url] : nil;
+        NSString *tag = resourceID ? @"asset-clip" : @"gap";
+        [xml appendFormat:@"                        <%@ name=\"%@\" offset=\"%lld00/2400s\" "
+            @"duration=\"%lld00/2400s\"", tag, name, offset, frames];
+        if (resourceID) [xml appendFormat:@" ref=\"%@\" start=\"%lld00/2400s\"", resourceID, start];
+        if (songURL && offset == 0) {
+            long long anchor = resourceID ? start : 0;
+            [xml appendFormat:@">\n                            <asset-clip ref=\"song_audio\" lane=\"-1\" "
+                @"name=\"Music\" offset=\"%lld00/2400s\" duration=\"%lld00/2400s\" start=\"0s\"/>\n"
+                @"                        </%@>\n", anchor, totalFrames, tag];
+        } else {
+            [xml appendString:@"/>\n"];
+        }
+        offset += frames;
+    }
+    [xml appendString:@"                    </spine>\n                </sequence>\n            </project>\n"
+        @"        </event>\n    </library>\n</fcpxml>\n"];
+    return xml;
+}
+
+static NSString *SpliceKit_writeMontageXML(NSString *xml, NSString *base, NSString **failure) {
+    NSString *path = [base stringByAppendingPathExtension:@"fcpxml"];
+    NSURL *url = [NSURL fileURLWithPath:path];
+    NSError *error = nil;
+    if (![xml writeToURL:url atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
+        *failure = error.localizedDescription ?: @"Could not write montage FCPXML";
+        return nil;
+    }
+
+    SpliceKit_executeOnMainThreadAsync(^{
+        id delegate = NSApp.delegate;
+        SEL openSel = @selector(openXMLDocumentWithURL:bundleURL:display:sender:);
+        if (![delegate respondsToSelector:openSel]) {
+            SpliceKit_log(@"Could not import montage FCPXML: %@", path);
+            return;
+        }
+        ((void (*)(id, SEL, id, id, BOOL, id))objc_msgSend)(delegate, openSel, url, nil, YES, nil);
+    });
+    return path;
+}
 
 // ---------- 8. montage.assemble ----------
 NSDictionary *SpliceKit_handleMontageAssemble(NSDictionary *params) {
     NSArray *editPlan = params[@"editPlan"];
-    NSString *projectName = params[@"projectName"] ?: @"SpliceKit Montage";
-    NSString *songFile = params[@"songFile"];
-
-    if (!editPlan || ![editPlan isKindOfClass:[NSArray class]] || editPlan.count == 0) {
+    if (![editPlan isKindOfClass:[NSArray class]] || editPlan.count == 0) {
         return @{@"error": @"editPlan array parameter required"};
     }
+    NSString *projectName = SpliceKit_jsonString(params[@"projectName"] ?: @"SpliceKit Montage");
+    NSString *songFile = SpliceKit_jsonString(params[@"songFile"] ?: @"");
+    if (!projectName || !songFile) return @{@"error": @"projectName and songFile must be strings"};
 
-    __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
-        @try {
-            // Collect unique media files from clip handles
-            NSMutableDictionary *mediaResources = [NSMutableDictionary dictionary];
-            NSMutableArray *spineClips = [NSMutableArray array];
-
-            int resourceIndex = 100; // Start at 100 to avoid ID collision with format
-            for (NSDictionary *entry in editPlan) {
-                NSString *resourceId = nil;
-                NSString *mediaURL = entry[@"mediaURL"] ?: @"";
-                NSString *clipName = entry[@"clipName"] ?: @"Clip";
-
-                // Deduplicate resources by media URL
-                if (mediaURL.length > 0 && mediaResources[mediaURL]) {
-                    resourceId = mediaResources[mediaURL][@"id"];
-                } else {
-                    resourceId = [NSString stringWithFormat:@"r%d", ++resourceIndex];
-                    if (mediaURL.length > 0) {
-                        mediaResources[mediaURL] = @{@"id": resourceId, @"url": mediaURL};
-                    }
-                }
-
-                double inSec = [entry[@"inSeconds"] doubleValue];
-                double durSec = [entry[@"durationSeconds"] doubleValue];
-                double tlStart = [entry[@"timelineStartSeconds"] doubleValue];
-
-                [spineClips addObject:@{
-                    @"resourceId": resourceId ?: @"r0",
-                    @"name": clipName,
-                    @"inSeconds": @(inSec),
-                    @"durationSeconds": @(durSec),
-                    @"timelineStartSeconds": @(tlStart),
-                    @"mediaURL": mediaURL
-                }];
-            }
-
-            // Build FCPXML 1.14 document (DTD-compliant, modeled after FCP's own export)
-            NSString *uid = [[[NSUUID UUID] UUIDString] substringToIndex:8];
-            NSString *fmtId = [NSString stringWithFormat:@"fmt_%@", uid];
-
-            NSMutableString *xml = [NSMutableString string];
-            [xml appendString:@"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"];
-            [xml appendString:@"<!DOCTYPE fcpxml>\n\n"];
-            [xml appendString:@"<fcpxml version=\"1.14\">\n"];
-            [xml appendString:@"    <resources>\n"];
-            [xml appendFormat:@"        <format id=\"%@\" name=\"FFVideoFormat1080p24\" "
-                                @"frameDuration=\"100/2400s\" width=\"1920\" height=\"1080\"/>\n", fmtId];
-
-            // Assets with media-rep children (required by DTD)
-            for (NSString *urlKey in mediaResources) {
-                NSDictionary *res = mediaResources[urlKey];
-                [xml appendFormat:@"        <asset id=\"%@\" name=\"%@\" hasVideo=\"1\" "
-                    @"format=\"%@\" hasAudio=\"1\" videoSources=\"1\" "
-                    @"audioSources=\"1\" audioChannels=\"2\" audioRate=\"44100\">\n",
-                    res[@"id"], res[@"id"], fmtId];
-                [xml appendFormat:@"            <media-rep kind=\"original-media\" src=\"%@\"/>\n",
-                    res[@"url"]];
-                [xml appendString:@"        </asset>\n"];
-            }
-
-            if (songFile.length > 0) {
-                NSURL *songURL = [NSURL fileURLWithPath:songFile];
-                [xml appendString:@"        <asset id=\"song_audio\" name=\"Music\" "
-                    @"hasAudio=\"1\" audioSources=\"1\" audioChannels=\"2\" "
-                    @"audioRate=\"44100\">\n"];
-                [xml appendFormat:@"            <media-rep kind=\"original-media\" src=\"%@\"/>\n",
-                    [songURL absoluteString]];
-                [xml appendString:@"        </asset>\n"];
-            }
-
-            [xml appendString:@"    </resources>\n"];
-            [xml appendString:@"    <library>\n"];
-            [xml appendFormat:@"        <event name=\"Montage\">\n"];
-
-            NSString *escapedProject = [[projectName
-                stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"]
-                stringByReplacingOccurrencesOfString:@"\"" withString:@"&quot;"];
-            [xml appendFormat:@"            <project name=\"%@\">\n", escapedProject];
-
-            // Calculate total duration
-            double totalDuration = 0;
-            for (NSDictionary *clip in spineClips) {
-                double end = [clip[@"timelineStartSeconds"] doubleValue] +
-                             [clip[@"durationSeconds"] doubleValue];
-                if (end > totalDuration) totalDuration = end;
-            }
-            int totalFrames = (int)(totalDuration * 2400 / 100); // 24fps = 100/2400s per frame
-
-            [xml appendFormat:@"                <sequence format=\"%@\" "
-                @"duration=\"%d00/2400s\" tcStart=\"0s\" tcFormat=\"NDF\" "
-                @"audioLayout=\"stereo\" audioRate=\"48k\">\n", fmtId, totalFrames];
-            [xml appendString:@"                    <spine>\n"];
-
-            // Add clips to spine — first clip gets the connected song audio
-            int offsetFrames = 0;
-            for (NSUInteger i = 0; i < spineClips.count; i++) {
-                NSDictionary *clip = spineClips[i];
-                double durSec = [clip[@"durationSeconds"] doubleValue];
-                double inSec = [clip[@"inSeconds"] doubleValue];
-
-                int durFrames = MAX(1, (int)(durSec * 2400 / 100));
-                int inFrames = (int)(inSec * 2400 / 100);
-
-                NSString *name = clip[@"name"];
-                NSString *escapedName = [[name stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"]
-                    stringByReplacingOccurrencesOfString:@"\"" withString:@"&quot;"];
-                escapedName = [escapedName stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"];
-
-                BOOL hasMedia = [clip[@"mediaURL"] length] > 0;
-                BOOL isFirst = (i == 0);
-                BOOL needsSongChild = isFirst && songFile.length > 0;
-
-                if (hasMedia) {
-                    if (needsSongChild) {
-                        // First clip — open tag, add connected song, close tag
-                        [xml appendFormat:@"                        <asset-clip ref=\"%@\" "
-                            @"name=\"%@\" offset=\"%d00/2400s\" "
-                            @"duration=\"%d00/2400s\" start=\"%d00/2400s\">\n",
-                            clip[@"resourceId"], escapedName, offsetFrames,
-                            durFrames, inFrames];
-                        // Connected song audio on lane -1
-                        [xml appendFormat:@"                            <asset-clip ref=\"song_audio\" "
-                            @"lane=\"-1\" name=\"Music\" offset=\"0s\" "
-                            @"duration=\"%d00/2400s\" start=\"0s\"/>\n", totalFrames];
-                        [xml appendString:@"                        </asset-clip>\n"];
-                    } else {
-                        [xml appendFormat:@"                        <asset-clip ref=\"%@\" "
-                            @"name=\"%@\" offset=\"%d00/2400s\" "
-                            @"duration=\"%d00/2400s\" start=\"%d00/2400s\"/>\n",
-                            clip[@"resourceId"], escapedName, offsetFrames,
-                            durFrames, inFrames];
-                    }
-                } else {
-                    if (needsSongChild) {
-                        [xml appendFormat:@"                        <gap name=\"%@\" "
-                            @"offset=\"%d00/2400s\" duration=\"%d00/2400s\">\n",
-                            escapedName, offsetFrames, durFrames];
-                        [xml appendFormat:@"                            <asset-clip ref=\"song_audio\" "
-                            @"lane=\"-1\" name=\"Music\" offset=\"0s\" "
-                            @"duration=\"%d00/2400s\" start=\"0s\"/>\n", totalFrames];
-                        [xml appendString:@"                        </gap>\n"];
-                    } else {
-                        [xml appendFormat:@"                        <gap name=\"%@\" "
-                            @"offset=\"%d00/2400s\" duration=\"%d00/2400s\"/>\n",
-                            escapedName, offsetFrames, durFrames];
-                    }
-                }
-
-                offsetFrames += durFrames;
-            }
-
-            [xml appendString:@"                    </spine>\n"];
-            [xml appendString:@"                </sequence>\n"];
-            [xml appendString:@"            </project>\n"];
-            [xml appendString:@"        </event>\n"];
-            [xml appendString:@"    </library>\n"];
-            [xml appendString:@"</fcpxml>\n"];
-
-            // Write and import FCPXML
-            NSString *xmlPath = [NSTemporaryDirectory()
-                stringByAppendingPathComponent:@"splicekit_montage.fcpxml"];
-            NSData *data = [xml dataUsingEncoding:NSUTF8StringEncoding];
-            [data writeToFile:xmlPath atomically:YES];
-            NSURL *xmlURL = [NSURL fileURLWithPath:xmlPath];
-
-            // Set result immediately, then dispatch import async (it can show modal progress)
-            result = @{
-                @"status": @"ok",
-                @"projectName": projectName,
-                @"clipCount": @(spineClips.count),
-                @"totalDurationSeconds": @(totalDuration),
-                @"hasSongAudio": @(songFile.length > 0),
-                @"fcpxmlPath": xmlPath,
-                @"message": @"Montage FCPXML written. Importing..."
-            };
-
-            // Import asynchronously on the next run loop iteration
-            NSURL *importURL = [xmlURL copy];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                id app = ((id (*)(id, SEL))objc_msgSend)(
-                    objc_getClass("NSApplication"), @selector(sharedApplication));
-                id delegate = ((id (*)(id, SEL))objc_msgSend)(app, @selector(delegate));
-                SEL openSel = NSSelectorFromString(@"openXMLDocumentWithURL:bundleURL:display:sender:");
-                if ([delegate respondsToSelector:openSel]) {
-                    ((void (*)(id, SEL, id, id, BOOL, id))objc_msgSend)(
-                        delegate, openSel, importURL, nil, YES, nil);
-                }
-            });
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
+    double totalDuration = 0, spineDuration = 0;
+    for (id item in editPlan) {
+        if (![item isKindOfClass:[NSDictionary class]]) return @{@"error": @"Each editPlan entry must be an object"};
+        NSDictionary *entry = item;
+        NSNumber *start = SpliceKit_jsonNumber(entry[@"timelineStartSeconds"] ?: @0);
+        NSNumber *duration = SpliceKit_jsonNumber(entry[@"durationSeconds"] ?: @0);
+        NSNumber *sourceIn = SpliceKit_jsonNumber(entry[@"inSeconds"] ?: @0);
+        if (!start || !duration || !sourceIn || start.doubleValue < 0 || duration.doubleValue < 0 ||
+            !(sourceIn.doubleValue >= 0 && sourceIn.doubleValue < 0x1p63 / 24.0)) {
+            return @{@"error": @"Edit plan times must be finite, nonnegative seconds within the supported range"};
         }
-    });
-    return result ?: @{@"error": @"Failed to assemble montage"};
+        if (!SpliceKit_jsonString(entry[@"mediaURL"] ?: @"") || !SpliceKit_jsonString(entry[@"clipName"] ?: @"")) {
+            return @{@"error": @"Edit plan mediaURL and clipName must be strings"};
+        }
+        totalDuration = MAX(totalDuration, start.doubleValue + duration.doubleValue);
+        spineDuration += MAX(1.0 / 24.0, duration.doubleValue);
+    }
+    NSString *failure = SpliceKit_flexMusicDurationError(totalDuration) ?: SpliceKit_flexMusicDurationError(spineDuration);
+    if (failure) return @{@"error": failure};
+    NSURL *songURL = songFile.length ? [NSURL fileURLWithPath:songFile] : nil;
+    NSString *base = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [@"splicekit_montage_" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    NSString *xml = SpliceKit_montageXML(editPlan, projectName, songURL, totalDuration);
+    NSString *path = SpliceKit_writeMontageXML(xml, base, &failure);
+    if (!path) return @{@"error": failure};
+    return @{@"status": @"ok", @"projectName": projectName, @"clipCount": @(editPlan.count),
+             @"totalDurationSeconds": @(totalDuration), @"hasSongAudio": @(songURL != nil),
+             @"fcpxmlPath": path, @"message": @"Montage FCPXML written. Importing..."};
 }
 
-static BOOL SpliceKit_renderAutomaticMontageSong(id rendition, NSString *__strong *tempSongPathOut) {
-    // Step 4: Render song to temp file
-    NSString *tempSongPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
-        [NSString stringWithFormat:@"splicekit_montage_song_%@.m4a",
-         [[NSUUID UUID] UUIDString]]];
-
-    SEL compSel = NSSelectorFromString(@"avCompositionWithAudioMix:includeShortenedOutroFadeOut:");
-    id composition = nil;
-    id audioMix = nil;
-    if ([rendition respondsToSelector:compSel]) {
-        __unsafe_unretained id mixRef = nil;
-        composition = ((id (*)(id, SEL, __unsafe_unretained id *, BOOL))objc_msgSend)(
-            rendition, compSel, &mixRef, YES);
-        audioMix = mixRef;
-    }
-    if (!composition) {
-        SEL simpleCompSel = NSSelectorFromString(@"avComposition");
-        if ([rendition respondsToSelector:simpleCompSel])
-            composition = ((id (*)(id, SEL))objc_msgSend)(rendition, simpleCompSel);
-    }
-
-    BOOL songRendered = NO;
-    if (composition) {
-        [[NSFileManager defaultManager] removeItemAtPath:tempSongPath error:nil];
-        Class exportClass = objc_getClass("AVAssetExportSession");
-        SEL exportInitSel = NSSelectorFromString(@"exportSessionWithAsset:presetName:");
-        id exportSession = ((id (*)(id, SEL, id, id))objc_msgSend)(
-            (id)exportClass, exportInitSel, composition, @"AVAssetExportPresetAppleM4A");
-        if (exportSession) {
-            NSURL *outURL = [NSURL fileURLWithPath:tempSongPath];
-            ((void (*)(id, SEL, id))objc_msgSend)(exportSession,
-                @selector(setOutputURL:), outURL);
-            ((void (*)(id, SEL, id))objc_msgSend)(exportSession,
-                NSSelectorFromString(@"setOutputFileType:"), @"com.apple.m4a-audio");
-            if (audioMix) {
-                ((void (*)(id, SEL, id))objc_msgSend)(exportSession,
-                    NSSelectorFromString(@"setAudioMix:"), audioMix);
-            }
-            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            __block BOOL expOK = NO;
-            ((void (*)(id, SEL, void(^)(void)))objc_msgSend)(exportSession,
-                NSSelectorFromString(@"exportAsynchronouslyWithCompletionHandler:"),
-                ^{
-                    NSInteger status = ((NSInteger (*)(id, SEL))objc_msgSend)(
-                        exportSession, NSSelectorFromString(@"status"));
-                    expOK = (status == 3);
-                    dispatch_semaphore_signal(sem);
-                });
-            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
-            songRendered = expOK;
+NSDictionary *SpliceKit_writeAutomaticMontage(const SpliceKit_AutoMontage *montage) {
+    NSMutableDictionary<NSString *, NSString *> *urls = [NSMutableDictionary dictionary];
+    NSProcessInfo *clock = NSProcessInfo.processInfo;
+    NSTimeInterval lookupDeadline = clock.systemUptime + 20;
+    NSMutableArray *plan = montage->editPlan;
+    for (NSMutableDictionary *entry in plan) {
+        NSString *handle = entry[@"clipHandle"];
+        NSString *url = urls[handle];
+        if (!url) {
+            if (clock.systemUptime >= lookupDeadline) return @{@"error": @"Montage media lookup exceeded 20 seconds"};
+            id clip = SpliceKit_resolveHandle(handle);
+            BOOL timedOut = NO;
+            url = SpliceKit_getMediaURLForClipWithTimeoutStatus(clip, &timedOut) ?: @"";
+            if (clock.systemUptime >= lookupDeadline) return @{@"error": @"Montage media lookup exceeded 20 seconds"};
+            if (timedOut) SpliceKit_log(@"Montage media lookup timed out for '%@'; leaving a gap", entry[@"clipName"]);
+            urls[handle] = url;
         }
+        entry[@"mediaURL"] = url;
     }
 
-    *tempSongPathOut = tempSongPath;
-    return songRendered;
-}
-
-void SpliceKit_writeAutomaticMontage(const SpliceKit_AutoMontage *montage, NSDictionary *__strong *result) {
-    NSString *style = montage->style;
-    NSString *projectName = montage->projectName;
-    double montageDuration = montage->montageDuration;
-    NSArray *sortedCuts = montage->sortedCuts;
-    NSMutableArray *editPlan = montage->editPlan;
-    NSString *tempSongPath = nil;
-    BOOL songRendered = SpliceKit_renderAutomaticMontageSong(montage->rendition, &tempSongPath);
-
-    // Step 5: Assemble montage via FCPXML
-    NSMutableDictionary *mediaResources = [NSMutableDictionary dictionary];
-    NSMutableArray *spineClips = [NSMutableArray array];
-    int resIdx = 100;
-
-    for (NSDictionary *entry in editPlan) {
-        NSString *clipHandle = entry[@"clipHandle"];
-        id clip = clipHandle ? SpliceKit_resolveHandle(clipHandle) : nil;
-        NSString *mediaURL = @"";
-
-        if (clip) {
-            NSString *resolved = SpliceKit_getMediaURLForClip(clip);
-            if (resolved) mediaURL = resolved;
-        }
-
-        NSString *resId = nil;
-        if (mediaURL.length > 0 && mediaResources[mediaURL]) {
-            resId = mediaResources[mediaURL][@"id"];
-        } else if (mediaURL.length > 0) {
-            resId = [NSString stringWithFormat:@"r%d", ++resIdx];
-            mediaResources[mediaURL] = @{@"id": resId, @"url": mediaURL};
-        }
-
-        [spineClips addObject:@{
-            @"resourceId": resId ?: @"r0",
-            @"name": entry[@"clipName"] ?: @"Clip",
-            @"inSeconds": entry[@"inSeconds"] ?: @0,
-            @"durationSeconds": entry[@"durationSeconds"] ?: @0,
-            @"timelineStartSeconds": entry[@"timelineStartSeconds"] ?: @0,
-            @"mediaURL": mediaURL
-        }];
+    NSString *base = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [@"splicekit_montage_auto_" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    NSURL *songURL = [NSURL fileURLWithPath:[base stringByAppendingPathExtension:@"m4a"]];
+    NSString *renderError = SpliceKit_exportFlexMusicRendition(montage->rendition, songURL, NO);
+    if (renderError) {
+        SpliceKit_log(@"Could not render the montage soundtrack: %@", renderError);
+        songURL = nil;
     }
 
-    // Build DTD-compliant FCPXML 1.14
-    NSString *uid = [[[NSUUID UUID] UUIDString] substringToIndex:8];
-    NSString *fmtId = [NSString stringWithFormat:@"fmt_%@", uid];
-
-    NSMutableString *xml = [NSMutableString string];
-    [xml appendString:@"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"];
-    [xml appendString:@"<!DOCTYPE fcpxml>\n\n"];
-    [xml appendString:@"<fcpxml version=\"1.14\">\n"];
-    [xml appendString:@"    <resources>\n"];
-    [xml appendFormat:@"        <format id=\"%@\" name=\"FFVideoFormat1080p24\" "
-                        @"frameDuration=\"100/2400s\" width=\"1920\" height=\"1080\"/>\n", fmtId];
-    for (NSString *urlKey in mediaResources) {
-        NSDictionary *res = mediaResources[urlKey];
-        [xml appendFormat:@"        <asset id=\"%@\" name=\"%@\" hasVideo=\"1\" "
-            @"format=\"%@\" hasAudio=\"1\" videoSources=\"1\" "
-            @"audioSources=\"1\" audioChannels=\"2\" audioRate=\"44100\">\n",
-            res[@"id"], res[@"id"], fmtId];
-        [xml appendFormat:@"            <media-rep kind=\"original-media\" src=\"%@\"/>\n",
-            res[@"url"]];
-        [xml appendString:@"        </asset>\n"];
+    NSString *failure = nil;
+    NSString *xml = SpliceKit_montageXML(plan, montage->projectName, songURL, montage->montageDuration);
+    NSString *path = SpliceKit_writeMontageXML(xml, base, &failure);
+    if (!path) {
+        if (songURL) [NSFileManager.defaultManager removeItemAtURL:songURL error:NULL];
+        return @{@"error": failure};
     }
-    if (songRendered) {
-        NSURL *songURL = [NSURL fileURLWithPath:tempSongPath];
-        [xml appendString:@"        <asset id=\"song_audio\" name=\"Music\" "
-            @"hasAudio=\"1\" audioSources=\"1\" audioChannels=\"2\" "
-            @"audioRate=\"44100\">\n"];
-        [xml appendFormat:@"            <media-rep kind=\"original-media\" src=\"%@\"/>\n",
-            [songURL absoluteString]];
-        [xml appendString:@"        </asset>\n"];
-    }
-    [xml appendString:@"    </resources>\n"];
-
-    int totalFrames = (int)(montageDuration * 2400 / 100);
-    NSString *escapedProject = [[projectName
-        stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"]
-        stringByReplacingOccurrencesOfString:@"\"" withString:@"&quot;"];
-
-    [xml appendString:@"    <library>\n"];
-    [xml appendFormat:@"        <event name=\"Montage\">\n"];
-    [xml appendFormat:@"            <project name=\"%@\">\n", escapedProject];
-    [xml appendFormat:@"                <sequence format=\"%@\" "
-        @"duration=\"%d00/2400s\" tcStart=\"0s\" tcFormat=\"NDF\" "
-        @"audioLayout=\"stereo\" audioRate=\"48k\">\n", fmtId, totalFrames];
-    [xml appendString:@"                    <spine>\n"];
-
-    int offsetFrames = 0;
-    for (NSUInteger i = 0; i < spineClips.count; i++) {
-        NSDictionary *sc = spineClips[i];
-        double dur = [sc[@"durationSeconds"] doubleValue];
-        double inSec = [sc[@"inSeconds"] doubleValue];
-
-        int durFrames = MAX(1, (int)(dur * 2400 / 100));
-        int inFrames = (int)(inSec * 2400 / 100);
-        NSString *name = sc[@"name"];
-        NSString *escaped = [[name stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"]
-            stringByReplacingOccurrencesOfString:@"\"" withString:@"&quot;"];
-        escaped = [escaped stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"];
-
-        BOOL hasMedia = [sc[@"mediaURL"] length] > 0;
-        BOOL needsSong = (i == 0) && songRendered;
-
-        if (hasMedia) {
-            if (needsSong) {
-                [xml appendFormat:@"                        <asset-clip ref=\"%@\" "
-                    @"name=\"%@\" offset=\"%d00/2400s\" "
-                    @"duration=\"%d00/2400s\" start=\"%d00/2400s\">\n",
-                    sc[@"resourceId"], escaped, offsetFrames, durFrames, inFrames];
-                [xml appendFormat:@"                            <asset-clip ref=\"song_audio\" "
-                    @"lane=\"-1\" name=\"Music\" offset=\"0s\" "
-                    @"duration=\"%d00/2400s\" start=\"0s\"/>\n", totalFrames];
-                [xml appendString:@"                        </asset-clip>\n"];
-            } else {
-                [xml appendFormat:@"                        <asset-clip ref=\"%@\" "
-                    @"name=\"%@\" offset=\"%d00/2400s\" "
-                    @"duration=\"%d00/2400s\" start=\"%d00/2400s\"/>\n",
-                    sc[@"resourceId"], escaped, offsetFrames, durFrames, inFrames];
-            }
-        } else {
-            if (needsSong) {
-                [xml appendFormat:@"                        <gap name=\"%@\" "
-                    @"offset=\"%d00/2400s\" duration=\"%d00/2400s\">\n",
-                    escaped, offsetFrames, durFrames];
-                [xml appendFormat:@"                            <asset-clip ref=\"song_audio\" "
-                    @"lane=\"-1\" name=\"Music\" offset=\"0s\" "
-                    @"duration=\"%d00/2400s\" start=\"0s\"/>\n", totalFrames];
-                [xml appendString:@"                        </gap>\n"];
-            } else {
-                [xml appendFormat:@"                        <gap name=\"%@\" "
-                    @"offset=\"%d00/2400s\" duration=\"%d00/2400s\"/>\n",
-                    escaped, offsetFrames, durFrames];
-            }
-        }
-        offsetFrames += durFrames;
-    }
-
-    [xml appendString:@"                    </spine>\n"];
-    [xml appendString:@"                </sequence>\n"];
-    [xml appendString:@"            </project>\n"];
-    [xml appendString:@"        </event>\n"];
-    [xml appendString:@"    </library>\n"];
-    [xml appendString:@"</fcpxml>\n"];
-
-    NSString *xmlPath = [NSTemporaryDirectory()
-        stringByAppendingPathComponent:@"splicekit_montage_auto.fcpxml"];
-    NSData *data = [xml dataUsingEncoding:NSUTF8StringEncoding];
-    [data writeToFile:xmlPath atomically:YES];
-    NSURL *xmlURL = [NSURL fileURLWithPath:xmlPath];
-
-    *result = @{
-        @"status": @"ok",
-        @"projectName": projectName,
-        @"clipCount": @(spineClips.count),
-        @"totalDurationSeconds": @(montageDuration),
-        @"songRendered": @(songRendered),
-        @"style": style,
-        @"cutPoints": @(sortedCuts.count),
-        @"fcpxmlPath": xmlPath,
-        @"message": @"Auto montage FCPXML written. Importing..."
-    };
-
-    NSURL *importURL = [xmlURL copy];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        id app = ((id (*)(id, SEL))objc_msgSend)(
-            objc_getClass("NSApplication"), @selector(sharedApplication));
-        id delegate = ((id (*)(id, SEL))objc_msgSend)(app, @selector(delegate));
-        SEL openSel = NSSelectorFromString(@"openXMLDocumentWithURL:bundleURL:display:sender:");
-        if ([delegate respondsToSelector:openSel]) {
-            ((void (*)(id, SEL, id, id, BOOL, id))objc_msgSend)(
-                delegate, openSel, importURL, nil, YES, nil);
-        }
-    });
+    return @{@"status": @"ok", @"projectName": montage->projectName, @"clipCount": @(plan.count),
+             @"totalDurationSeconds": @(montage->montageDuration), @"songRendered": songURL ? @YES : @NO,
+             @"style": montage->style, @"cutPoints": @(montage->sortedCuts.count), @"fcpxmlPath": path,
+             @"message": @"Auto montage FCPXML written. Importing..."};
 }

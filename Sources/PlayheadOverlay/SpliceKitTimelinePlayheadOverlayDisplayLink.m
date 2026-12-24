@@ -54,7 +54,7 @@ BOOL PO_xForTime(NSView *timelineView, PO_CMTime t, double *outX) {
     if (![timelineView respondsToSelector:sel]) return NO;
     PO_TLKRange range = {0};
     @try {
-        range = ((PO_TLKRange (*)(id, SEL, PO_CMTime))PO_STRET)(timelineView, sel, t);
+        range = ((PO_TLKRange (*)(id, SEL, PO_CMTime))objc_msgSend)(timelineView, sel, t);
     } @catch (NSException *e) {
         return NO;
     }

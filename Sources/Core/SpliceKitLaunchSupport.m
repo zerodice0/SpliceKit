@@ -31,6 +31,22 @@ static void SpliceKit_safeInstallHandler(int sig, siginfo_t *info, void *ctx) {
     raise(sig);
 }
 
+static void SpliceKit_reportInstallException(const char *featureName, NSException *exception) {
+    SpliceKit_log(@"[SafeInstall] %s threw %@: %@", featureName ?: "unknown", exception.name, exception.reason);
+    NSString *feature = featureName ? [NSString stringWithUTF8String:featureName] : nil;
+    SpliceKit_sentryCaptureException(exception, @"runtime.safe_install.exception",
+                                    @{@"feature": feature ?: @"unknown"});
+}
+
+// Use normal ObjC unwinding for installers that don't need legacy signal recovery.
+void SpliceKit_guardInstall(const char *featureName, dispatch_block_t block) {
+    @try {
+        block();
+    } @catch (NSException *exception) {
+        SpliceKit_reportInstallException(featureName, exception);
+    }
+}
+
 BOOL SpliceKit_safeInstall(const char *featureName, void (^block)(void)) {
     NSString *feature = featureName ? [NSString stringWithUTF8String:featureName] : @"unknown";
     struct sigaction sa, prevSEGV, prevBUS;
@@ -54,11 +70,7 @@ BOOL SpliceKit_safeInstall(const char *featureName, void (^block)(void)) {
             sSafeInstallActive = 0;
             sigaction(SIGSEGV, &prevSEGV, NULL);
             sigaction(SIGBUS,  &prevBUS,  NULL);
-            SpliceKit_log(@"[SafeInstall] %s threw %@: %@ — feature disabled",
-                          featureName, e.name, e.reason);
-            SpliceKit_sentryCaptureException(e,
-                                             @"runtime.safe_install.exception",
-                                             @{@"feature": feature});
+            SpliceKit_reportInstallException(featureName, e);
             return NO;
         }
         sSafeInstallActive = 0;

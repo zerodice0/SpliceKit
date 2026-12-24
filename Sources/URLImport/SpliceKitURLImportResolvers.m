@@ -31,16 +31,14 @@ static NSString *SpliceKitURLImportProviderDependencyMessage(NSString *provider,
 
 static NSDictionary *SpliceKitURLImportProviderMetadata(NSString *ytDLP,
                                                         NSURL *url,
-                                                        NSString *provider,
+                                                        SpliceKitURLImportJob *job,
                                                         NSString **outError) {
     if (ytDLP.length == 0 || !url) {
         if (outError) *outError = @"Provider metadata check could not start.";
         return nil;
     }
 
-    NSTask *task = [[NSTask alloc] init];
-    task.executableURL = [NSURL fileURLWithPath:ytDLP];
-    task.arguments = @[
+    NSArray *arguments = @[
         @"--skip-download",
         @"--no-playlist",
         @"--no-warnings",
@@ -48,29 +46,9 @@ static NSDictionary *SpliceKitURLImportProviderMetadata(NSString *ytDLP,
         url.absoluteString ?: @""
     ];
 
-    NSPipe *pipe = [NSPipe pipe];
-    task.standardOutput = pipe;
-    task.standardError = pipe;
-
-    NSError *launchError = nil;
-    if (![task launchAndReturnError:&launchError]) {
-        if (outError) {
-            *outError = launchError.localizedDescription ?: @"Could not launch yt-dlp metadata check.";
-        }
-        return nil;
-    }
-
-    [task waitUntilExit];
-    NSData *data = [[pipe fileHandleForReading] readDataToEndOfFile];
+    NSData *data = SpliceKitURLImportRunTool(ytDLP, arguments, 30, NO, job, nil, outError);
+    if (!data) return nil;
     NSString *output = SpliceKitURLImportTrimmedString(SpliceKitURLImportStringFromData(data));
-    if (task.terminationStatus != 0) {
-        if (outError) {
-            *outError = output.length > 0
-                ? output
-                : [NSString stringWithFormat:@"%@ metadata check failed.", provider ?: @"Provider"];
-        }
-        return nil;
-    }
 
     NSArray<NSString *> *lines = [output componentsSeparatedByCharactersInSet:
         [NSCharacterSet newlineCharacterSet]];
@@ -151,21 +129,13 @@ static void SpliceKitURLImportResolveProviderURL(NSString *provider,
                                                  SpliceKitURLImportJob *job,
                                                  SpliceKitURLImportResolverProgressBlock progress,
                                                  SpliceKitURLImportResolverCompletionBlock completion) {
-    NSString *ytDLP = SpliceKitURLImportYTDLPPath();
-    NSString *ffmpeg = SpliceKitURLImportFFmpegPath();
-    if (ytDLP.length == 0 || ffmpeg.length == 0) {
-        completion(nil, nil, nil, SpliceKitURLImportProviderDependencyMessage(provider, ytDLP, ffmpeg));
-        return;
-    }
-
-    if (progress) {
-        progress([NSString stringWithFormat:@"Resolving %@ stream...", provider ?: @"provider"], 0.04);
-    }
-    SpliceKit_log(@"[URLImport] Starting %@ resolve for %@", provider ?: @"provider", url.absoluteString ?: @"");
-
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        if (job.cancelled) {
-            completion(nil, nil, nil, @"URL import was cancelled.");
+        @try {
+        if (job.cancelled) return;
+        NSString *ytDLP = SpliceKitURLImportYTDLPPath();
+        NSString *ffmpeg = SpliceKitURLImportFFmpegPath();
+        if (!ytDLP.length || !ffmpeg.length) {
+            completion(nil, nil, nil, SpliceKitURLImportProviderDependencyMessage(provider, ytDLP, ffmpeg));
             return;
         }
         NSString *resolvedTitle = nil;
@@ -175,7 +145,8 @@ static void SpliceKitURLImportResolveProviderURL(NSString *provider,
         }
 
         NSString *metadataError = nil;
-        NSDictionary *metadata = SpliceKitURLImportProviderMetadata(ytDLP, url, provider, &metadataError);
+        NSDictionary *metadata = SpliceKitURLImportProviderMetadata(ytDLP, url, job, &metadataError);
+        if (job.cancelled) return;
         NSString *liveStatus = [SpliceKitURLImportTrimmedString(metadata[@"live_status"]) lowercaseString];
         NSString *isLive = [SpliceKitURLImportTrimmedString(metadata[@"is_live"]) lowercaseString];
         NSString *wasLive = [SpliceKitURLImportTrimmedString(metadata[@"was_live"]) lowercaseString];
@@ -223,6 +194,7 @@ static void SpliceKitURLImportResolveProviderURL(NSString *provider,
             : @"b[ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b";
         NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObjects:
             @"--newline",
+            @"--progress",
             @"--no-playlist",
             @"--restrict-filenames",
             @"--no-warnings",
@@ -233,29 +205,11 @@ static void SpliceKitURLImportResolveProviderURL(NSString *provider,
             url.absoluteString ?: @"",
             nil];
 
-        NSTask *task = [[NSTask alloc] init];
-        task.executableURL = [NSURL fileURLWithPath:ytDLP];
-        task.arguments = args;
-
-        NSPipe *pipe = [NSPipe pipe];
-        task.standardOutput = pipe;
-        task.standardError = pipe;
-
-        NSMutableString *logBuffer = [NSMutableString string];
         __block double lastMappedProgress = 0.08;
         __block BOOL sawFragmentedDownload = NO;
-        NSFileHandle *readHandle = [pipe fileHandleForReading];
-        readHandle.readabilityHandler = ^(NSFileHandle *handle) {
-            NSData *data = [handle availableData];
-            if (data.length == 0) return;
-
+        NSString *downloadError = nil;
+        NSData *downloadOutput = SpliceKitURLImportRunTool(ytDLP, args, 1800, YES, job, ^(NSData *data) {
             NSString *chunk = SpliceKitURLImportStringFromData(data);
-            if (chunk.length == 0) return;
-
-            @synchronized (logBuffer) {
-                [logBuffer appendString:chunk];
-            }
-
             NSArray<NSString *> *lines = [chunk componentsSeparatedByCharactersInSet:
                 [NSCharacterSet newlineCharacterSet]];
             for (NSString *rawLine in lines) {
@@ -295,74 +249,24 @@ static void SpliceKitURLImportResolveProviderURL(NSString *provider,
                     if (progress) progress(@"Converting provider download to MP4...", lastMappedProgress);
                 }
             }
-        };
-
-        task.terminationHandler = ^(__unused NSTask *finishedTask) {
-            readHandle.readabilityHandler = nil;
-            NSData *tail = [readHandle readDataToEndOfFile];
-            if (tail.length > 0) {
-                NSString *tailString = SpliceKitURLImportStringFromData(tail);
-                @synchronized (logBuffer) {
-                    [logBuffer appendString:tailString ?: @""];
-                }
-            }
-
-            @synchronized (job) {
-                job.resolverTask = nil;
-            }
-
-            if (job.cancelled) {
-                completion(nil, resolvedTitle, nil, @"URL import was cancelled.");
-                return;
-            }
-
-            NSString *fullLog = nil;
-            @synchronized (logBuffer) {
-                fullLog = [logBuffer copy];
-            }
-            NSString *trimmedLog = SpliceKitURLImportTrimmedString(fullLog);
-
-            if (task.terminationStatus != 0) {
-                NSString *detail = trimmedLog.length > 0
-                    ? trimmedLog
-                    : [NSString stringWithFormat:@"%@ download failed through yt-dlp.", provider ?: @"Provider"];
-                SpliceKit_log(@"[URLImport] %@ download failed: %@", provider ?: @"Provider", detail);
-                completion(nil, resolvedTitle, nil, detail);
-                return;
-            }
-
-            NSString *downloadedFile = SpliceKitURLImportDownloadedFileMatchingPrefix(downloadsDir, prefix);
-            if (downloadedFile.length == 0) {
-                SpliceKit_log(@"[URLImport] %@ download completed but no file matched prefix %@", provider ?: @"Provider", prefix);
-                completion(nil, resolvedTitle, nil,
-                           @"yt-dlp finished, but SpliceKit could not locate the downloaded file in its cache.");
-                return;
-            }
-
-            SpliceKit_log(@"[URLImport] %@ download complete: %@", provider ?: @"Provider", downloadedFile);
-            if (progress) {
-                double finalDownloadProgress = sawFragmentedDownload ? 0.84 : 0.76;
-                progress(@"Provider download complete. Inspecting media...", finalDownloadProgress);
-            }
-            completion(nil, resolvedTitle, downloadedFile, nil);
-        };
-
-        NSError *launchError = nil;
-        @synchronized (job) {
-            job.resolverTask = task;
-        }
-        SpliceKit_log(@"[URLImport] Launching %@ download task via yt-dlp for %@",
-                      provider ?: @"provider", url.absoluteString ?: @"");
-        if (![task launchAndReturnError:&launchError]) {
-            readHandle.readabilityHandler = nil;
-            @synchronized (job) {
-                job.resolverTask = nil;
-            }
-            completion(nil,
-                       resolvedTitle,
-                       nil,
-                       launchError.localizedDescription ?: @"Could not launch yt-dlp download task.");
+        }, &downloadError);
+        if (job.cancelled) return;
+        if (!downloadOutput) {
+            completion(nil, resolvedTitle, nil, downloadError ?: @"Provider download failed.");
             return;
+        }
+
+        NSString *downloadedFile = SpliceKitURLImportDownloadedFileMatchingPrefix(downloadsDir, prefix);
+        if (!downloadedFile.length) {
+            completion(nil, resolvedTitle, nil, @"yt-dlp finished, but SpliceKit could not locate the downloaded file in its cache.");
+            return;
+        }
+
+        SpliceKit_log(@"[URLImport] %@ download complete: %@", provider ?: @"Provider", downloadedFile);
+        if (progress) progress(@"Provider download complete. Inspecting media...", sawFragmentedDownload ? 0.84 : 0.76);
+        completion(nil, resolvedTitle, downloadedFile, nil);
+        } @catch (NSException *exception) {
+            [[SpliceKitURLImportService sharedService] failJob:job exception:exception];
         }
     });
 }

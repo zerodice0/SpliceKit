@@ -8,11 +8,13 @@
 @implementation SpliceKitTranscriptPanel (ParakeetBatch)
 
 - (BOOL)transcribeParakeetBatch:(SpliceKitTranscriptionBatch *)batch binaryPath:(NSString *)binaryPath
-                          model:(NSString *)model speakers:(BOOL)speakers hadCoreMLWarning:(BOOL *)hadCoreMLWarning {
-    NSString *manifestPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"splicekit_batch.json"];
+                         model:(NSString *)model speakers:(BOOL)speakers job:(NSObject *)job
+              hadCoreMLWarning:(BOOL *)hadCoreMLWarning {
+    NSString *name = [NSString stringWithFormat:@"splicekit_batch_%@.json", NSUUID.UUID.UUIDString];
+    NSString *manifestPath = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
     NSData *manifestData = [NSJSONSerialization dataWithJSONObject:batch.manifestEntries options:0 error:nil];
     if (![manifestData writeToFile:manifestPath atomically:YES]) {
-        [self setErrorState:@"Could not write the Parakeet batch manifest."];
+        [self failTranscriptionForJob:job error:@"Could not write the Parakeet batch manifest."];
         return NO;
     }
     SpliceKitTranscriptDiag_logBatchManifest(batch.manifestEntries);
@@ -44,11 +46,11 @@
                     double frac = [parts[1] doubleValue];
                     NSString *msg = [[parts subarrayWithRange:NSMakeRange(2, parts.count - 2)]
                         componentsJoinedByString:@":"];
-                    dispatch_async(dispatch_get_main_queue(), ^{
+                    [self enqueueTranscriptionUpdateForJob:job update:^{
                         self.progressBar.indeterminate = NO;
                         self.progressBar.doubleValue = frac;
                         [self updateStatusUI:[NSString stringWithFormat:@"Parakeet: %@", msg]];
-                    });
+                    }];
                 }
             } else if ([line hasPrefix:@"ERROR:"]) {
                 NSString *errMsg = [line substringFromIndex:6];
@@ -56,17 +58,17 @@
                 // Show actionable errors in the UI too
                 if ([errMsg containsString:@"Network"] || [errMsg containsString:@"network"] ||
                     [errMsg containsString:@"connect"] || [errMsg containsString:@"internet"]) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
+                    [self enqueueTranscriptionUpdateForJob:job update:^{
                         [self updateStatusUI:@"Parakeet: Network error — check internet connection"];
-                    });
+                    }];
                 } else if ([errMsg containsString:@"rate-limited"] || [errMsg containsString:@"rate limit"]) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
+                    [self enqueueTranscriptionUpdateForJob:job update:^{
                         [self updateStatusUI:@"Parakeet: Download rate-limited — wait a few minutes and retry"];
-                    });
+                    }];
                 } else if ([errMsg containsString:@"disk"] || [errMsg containsString:@"space"]) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
+                    [self enqueueTranscriptionUpdateForJob:job update:^{
                         [self updateStatusUI:@"Parakeet: Not enough disk space (~475 MB needed)"];
-                    });
+                    }];
                 } else if ([errMsg containsString:@"INFO:"]) {
                     // Informational, just log
                 } else if ([errMsg containsString:@"TIP:"]) {
@@ -90,7 +92,7 @@
         } else if ([e.reason containsString:@"Permission"]) {
             hint = @"\n\nTry: chmod +x ~/Applications/SpliceKit/tools/parakeet-transcriber";
         }
-        [self setErrorState:[NSString stringWithFormat:@"Could not launch Parakeet transcriber: %@%@", e.reason, hint]];
+        [self failTranscriptionForJob:job error:[NSString stringWithFormat:@"Could not launch Parakeet transcriber: %@%@", e.reason, hint]];
         return NO;
     } @finally {
         [[NSFileManager defaultManager] removeItemAtPath:manifestPath error:nil];
@@ -188,7 +190,7 @@
 
         SpliceKit_log(@"[Transcript] User-facing error: %@", userError);
         SpliceKit_log(@"[Transcript] ─── End of Parakeet error ───");
-        [self setErrorState:userError];
+        [self failTranscriptionForJob:job error:userError];
         return NO;
     }
 
@@ -201,7 +203,7 @@
 
     if (jsonData.length == 0) {
         SpliceKit_log(@"[Transcript] ERROR: Parakeet produced no output (0 bytes on stdout)");
-        [self setErrorState:@"Parakeet produced no output. The audio may be silent or too short. Try a longer clip."];
+        [self failTranscriptionForJob:job error:@"Parakeet produced no output. The audio may be silent or too short. Try a longer clip."];
         return NO;
     }
 
@@ -230,7 +232,7 @@
         NSString *preview = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding] ?: @"(binary data)";
         if (preview.length > 500) preview = [preview substringToIndex:500];
         SpliceKit_log(@"[Transcript] Raw output preview: %@", preview);
-        [self setErrorState:@"Parakeet returned unexpected output. Check the log for details."];
+        [self failTranscriptionForJob:job error:@"Parakeet returned unexpected output. Check the log for details."];
         return NO;
     }
 

@@ -153,7 +153,24 @@ void SpliceKit_executeOnMainThread(dispatch_block_t block) {
 }
 
 void SpliceKit_executeOnMainThreadAsync(dispatch_block_t block) {
-    dispatch_async(dispatch_get_main_queue(), block);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        // Nothing above this block would catch the exception, so it would end Final Cut Pro.
+        @try {
+            block();
+        } @catch (NSException *e) {
+            SpliceKit_log(@"Exception in main-thread work: %@ - %@", e.name, e.reason);
+        }
+    });
+}
+
+#pragma mark - JSON Values
+
+NSString *SpliceKit_jsonString(id value) {
+    return [value isKindOfClass:[NSString class]] ? value : nil;
+}
+
+NSNumber *SpliceKit_jsonNumber(id value) {
+    return [value isKindOfClass:[NSNumber class]] && isfinite([value doubleValue]) ? value : nil;
 }
 
 void SpliceKit_scheduleRPCOnMain(dispatch_block_t block) {

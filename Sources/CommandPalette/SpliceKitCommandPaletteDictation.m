@@ -19,7 +19,7 @@
 - (void)requestDictationPermissions:(void (^)(BOOL, NSString *))completion {
     [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
         if (status != SFSpeechRecognizerAuthorizationStatusAuthorized) {
-            dispatch_async(dispatch_get_main_queue(), ^{
+            SpliceKit_executeOnMainThreadAsync(^{
                 completion(NO, @"Speech recognition permission is disabled for this Final Cut Pro build.");
             });
             return;
@@ -27,18 +27,18 @@
 
         AVAuthorizationStatus micStatus = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
         if (micStatus == AVAuthorizationStatusAuthorized) {
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(YES, nil); });
+            SpliceKit_executeOnMainThreadAsync(^{ completion(YES, nil); });
             return;
         }
         if (micStatus == AVAuthorizationStatusDenied || micStatus == AVAuthorizationStatusRestricted) {
-            dispatch_async(dispatch_get_main_queue(), ^{
+            SpliceKit_executeOnMainThreadAsync(^{
                 completion(NO, @"Microphone permission is disabled for this Final Cut Pro build.");
             });
             return;
         }
 
         [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
-            dispatch_async(dispatch_get_main_queue(), ^{
+            SpliceKit_executeOnMainThreadAsync(^{
                 completion(granted, granted ? nil : @"Microphone permission is required for palette dictation.");
             });
         }];
@@ -50,78 +50,85 @@
 
     __weak typeof(self) weakSelf = self;
     [self requestDictationPermissions:^(BOOL granted, NSString *message) {
+        SpliceKitCommandPalette *palette = weakSelf;
+        if (!palette || palette.dictationActive) return;
         if (!granted) {
-            weakSelf.aiError = message;
-            [weakSelf updateStatusLabel];
+            palette.aiError = message;
+            [palette updateStatusLabel];
             return;
         }
 
-        [weakSelf stopDictation];
+        @try {
+            SFSpeechRecognizer *recognizer = [[SFSpeechRecognizer alloc] initWithLocale:[NSLocale currentLocale]];
+            if (!recognizer.isAvailable) {
+                palette.aiError = @"Apple speech dictation is unavailable right now.";
+                [palette updateStatusLabel];
+                return;
+            }
 
-        weakSelf.dictationRecognizer = [[SFSpeechRecognizer alloc] initWithLocale:[NSLocale currentLocale]];
-        if (!weakSelf.dictationRecognizer || !weakSelf.dictationRecognizer.isAvailable) {
-            weakSelf.aiError = @"Apple speech dictation is unavailable right now.";
-            [weakSelf updateStatusLabel];
-            return;
+            AVAudioEngine *engine = [[AVAudioEngine alloc] init];
+            AVAudioInputNode *inputNode = engine.inputNode;
+            AVAudioFormat *format = [inputNode outputFormatForBus:0];
+            double sampleRate = format.sampleRate;
+            if (!isfinite(sampleRate) || sampleRate <= 0 || format.channelCount == 0) {
+                palette.aiError = @"No audio input device is available for dictation.";
+                [palette updateStatusLabel];
+                return;
+            }
+
+            SFSpeechAudioBufferRecognitionRequest *request = [[SFSpeechAudioBufferRecognitionRequest alloc] init];
+            request.shouldReportPartialResults = YES;
+            request.requiresOnDeviceRecognition = YES;
+            request.taskHint = SFSpeechRecognitionTaskHintDictation;
+            SEL punctuationSel = NSSelectorFromString(@"setAddsPunctuation:");
+            if ([request respondsToSelector:punctuationSel]) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(request, punctuationSel, YES);
+            }
+
+            palette.dictationAudioEngine = engine;
+            palette.dictationRecognizer = recognizer;
+            palette.dictationRequest = request;
+            [inputNode installTapOnBus:0 bufferSize:1024 format:format
+                                 block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
+                [request appendAudioPCMBuffer:buffer];
+            }];
+            palette.dictationTapInstalled = YES;
+
+            NSError *startError = nil;
+            [engine prepare];
+            if (![engine startAndReturnError:&startError]) {
+                palette.aiError = startError.localizedDescription ?: @"Could not start audio engine for dictation.";
+                [palette stopDictation];
+                return;
+            }
+
+            palette.dictationSeedQuery = [palette.searchField.stringValue stringByTrimmingCharactersInSet:
+                                          [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            palette.dictationTask = [recognizer recognitionTaskWithRequest:request
+                resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
+                    SpliceKit_executeOnMainThreadAsync(^{
+                        SpliceKitCommandPalette *activePalette = weakSelf;
+                        if (activePalette.dictationRequest != request) return;
+                        if (result) {
+                            [activePalette handleDictationText:result.bestTranscription.formattedString
+                                                        final:result.isFinal];
+                        }
+                        if (error) {
+                            activePalette.aiError = error.localizedDescription ?: @"Voice dictation stopped unexpectedly.";
+                        }
+                        if (error || result.isFinal) [activePalette stopDictation];
+                    });
+                }];
+            palette.dictationActive = YES;
+            palette.aiError = nil;
+            [palette updateStatusLabel];
+            [palette updateHeroStageAnimated:YES];
+            [palette.panel makeFirstResponder:palette.searchField];
+        } @catch (NSException *e) {
+            SpliceKit_log(@"[Dictation] Setup failed: %@", e.reason ?: e.name);
+            palette.aiError = @"Could not start audio engine for dictation.";
+            [palette stopDictation];
         }
-
-        weakSelf.dictationSeedQuery = [weakSelf.searchField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        weakSelf.dictationRequest = [[SFSpeechAudioBufferRecognitionRequest alloc] init];
-        weakSelf.dictationRequest.shouldReportPartialResults = YES;
-        weakSelf.dictationRequest.requiresOnDeviceRecognition = YES;
-        weakSelf.dictationRequest.taskHint = SFSpeechRecognitionTaskHintDictation;
-        SEL punctuationSel = NSSelectorFromString(@"setAddsPunctuation:");
-        if ([weakSelf.dictationRequest respondsToSelector:punctuationSel]) {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(weakSelf.dictationRequest, punctuationSel, YES);
-        }
-
-        weakSelf.dictationAudioEngine = [[AVAudioEngine alloc] init];
-        AVAudioInputNode *inputNode = weakSelf.dictationAudioEngine.inputNode;
-        if (!inputNode) {
-            weakSelf.aiError = @"No audio input device is available for dictation.";
-            [weakSelf updateStatusLabel];
-            return;
-        }
-
-        AVAudioFormat *format = [inputNode outputFormatForBus:0];
-        [inputNode removeTapOnBus:0];
-        [inputNode installTapOnBus:0
-                        bufferSize:1024
-                            format:format
-                             block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
-            [weakSelf.dictationRequest appendAudioPCMBuffer:buffer];
-        }];
-
-        NSError *startError = nil;
-        [weakSelf.dictationAudioEngine prepare];
-        if (![weakSelf.dictationAudioEngine startAndReturnError:&startError]) {
-            [inputNode removeTapOnBus:0];
-            weakSelf.aiError = startError.localizedDescription ?: @"Could not start audio engine for dictation.";
-            [weakSelf updateStatusLabel];
-            return;
-        }
-
-        weakSelf.dictationActive = YES;
-        weakSelf.aiError = nil;
-        [weakSelf updateStatusLabel];
-        [weakSelf updateHeroStageAnimated:YES];
-        [weakSelf.panel makeFirstResponder:weakSelf.searchField];
-
-        weakSelf.dictationTask = [weakSelf.dictationRecognizer recognitionTaskWithRequest:weakSelf.dictationRequest
-                                                                            resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (result) {
-                    [weakSelf handleDictationText:result.bestTranscription.formattedString
-                                            final:result.isFinal];
-                }
-                if (error) {
-                    weakSelf.aiError = error.localizedDescription ?: @"Voice dictation stopped unexpectedly.";
-                }
-                if (error || result.isFinal) {
-                    [weakSelf stopDictation];
-                }
-            });
-        }];
     }];
 }
 
@@ -144,22 +151,37 @@
 }
 
 - (void)stopDictation {
-    if (self.dictationAudioEngine) {
-        AVAudioInputNode *inputNode = self.dictationAudioEngine.inputNode;
-        [inputNode removeTapOnBus:0];
-        if (self.dictationAudioEngine.isRunning) {
-            [self.dictationAudioEngine stop];
-        }
-    }
+    AVAudioEngine *engine = self.dictationAudioEngine;
+    SFSpeechAudioBufferRecognitionRequest *request = self.dictationRequest;
+    SFSpeechRecognitionTask *task = self.dictationTask;
+    BOOL tapInstalled = self.dictationTapInstalled;
 
-    [self.dictationRequest endAudio];
-    [self.dictationTask cancel];
     self.dictationTask = nil;
     self.dictationRequest = nil;
-    self.dictationRecognizer = nil;
     self.dictationAudioEngine = nil;
+    self.dictationTapInstalled = NO;
     self.dictationSeedQuery = nil;
     self.dictationActive = NO;
+
+    @try {
+        @try {
+            if (tapInstalled) [engine.inputNode removeTapOnBus:0];
+        } @finally {
+            if (engine.isRunning) [engine stop];
+        }
+    } @catch (NSException *e) {
+        SpliceKit_log(@"[Dictation] Audio cleanup failed: %@", e.reason ?: e.name);
+    }
+    @try {
+        @try {
+            [request endAudio];
+        } @finally {
+            [task cancel];
+        }
+    } @catch (NSException *e) {
+        SpliceKit_log(@"[Dictation] Recognition cleanup failed: %@", e.reason ?: e.name);
+    }
+    self.dictationRecognizer = nil;
     [self updateStatusLabel];
     [self updateHeroStageAnimated:YES];
 }

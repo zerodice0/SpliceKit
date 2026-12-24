@@ -36,20 +36,28 @@ if not words or #words == 0 then
     return
 end
 
--- Words available — generate captions
+local function caption_request(method, params)
+    local result = sk.rpc(method, params)
+    if result and not result.error then return true end
+    local err = result and result.error
+    if type(err) == "table" then err = err.message end
+    sk.alert("Captions", method .. " failed:\n" .. tostring(err or "Unknown error"))
+    return false
+end
+
+-- Supply existing words before opening the panel so it does not transcribe again.
+if not caption_request("captions.setWords", {words = words}) then return end
+if not caption_request("captions.open", {style = "bold_pop"}) then return end
+if not caption_request("captions.setGrouping", {mode = "social"}) then return end
 sk.toast("Generating captions (" .. #words .. " words)...")
-sk.rpc("captions.open", {style = "bold_pop"})
-sk.sleep(1)
-sk.rpc("captions.setWords", {words = words})
-sk.rpc("captions.setStyle", {preset_id = "bold_pop", position = "bottom"})
-sk.rpc("captions.setGrouping", {mode = "social"})
-sk.rpc("captions.generate", {style = "bold_pop"})
+if not caption_request("captions.generate", {style = "bold_pop"}) then return end
 
 -- Wait for generation
 for i = 1, 30 do
     sk.sleep(1)
     local state = sk.rpc("captions.getState", {})
-    if state and state.status == "ready" then
+    if state and state.status == "ready" and state.lastGenerateResult and
+        state.lastGenerateResult.status == "ok" then
         sk.alert("Captions", "Captions generated and placed on timeline")
         return
     end

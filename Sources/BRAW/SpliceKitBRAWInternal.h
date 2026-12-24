@@ -158,6 +158,7 @@ BOOL SpliceKitBRAWProbeScaledDimsForPath(NSString *path,
 
 #if SPLICEKIT_HAS_BRAW_SDK
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 
 #pragma GCC visibility push(hidden)
@@ -166,30 +167,36 @@ struct SpliceKitBRAWHostDecodeContext {
     std::mutex mutex;
     std::condition_variable cv;
     bool finished { false };
-    HRESULT readResult { E_FAIL };
     HRESULT processResult { E_FAIL };
     std::string error;
     std::vector<uint8_t> bytes;
     uint32_t width { 0 };
     uint32_t height { 0 };
-    uint32_t resourceSizeBytes { 0 };
     BlackmagicRawResolutionScale scale { blackmagicRawResolutionScaleHalf };
     BlackmagicRawResourceFormat format { blackmagicRawResourceFormatRGBAU8 };
     bool remapImmersiveFisheyeToEquirect { false };
     double fisheyeHalfFovRadians { M_PI_2 };
     double fisheyeLensRadiusScale { 1.0 };
 
-    // Zero-copy Metal target: if set, ProcessComplete blits the SDK's MTLBuffer
-    // directly into this CVPixelBuffer's IOSurface-backed MTLTexture instead of
-    // copying bytes through CPU memory.
+    // Only the waiting decoder uses the destination, after the SDK finishes.
+    bool dimensionsOnly { false };
+    IBlackmagicRawProcessedImage *image { nullptr };
+    IBlackmagicRawJob *imageJob { nullptr };
     CVPixelBufferRef destPixelBuffer { nullptr };
     CFDictionaryRef rawSettings { nullptr };
     IBlackmagicRawClipProcessingAttributes *clipProcessingAttributes { nullptr };
+
+    ~SpliceKitBRAWHostDecodeContext() {
+        if (image) image->Release();
+        if (imageJob) imageJob->Release();
+        if (clipProcessingAttributes) clipProcessingAttributes->Release();
+        if (rawSettings) CFRelease(rawSettings);
+    }
 };
 
 class SpliceKitBRAWHostDecodeCallback : public IBlackmagicRawCallback {
 public:
-    void Bind(SpliceKitBRAWHostDecodeContext *ctx) {
+    void Bind(const std::shared_ptr<SpliceKitBRAWHostDecodeContext> &ctx) {
         std::lock_guard<std::mutex> lock(_mutex);
         _context = ctx;
     }
@@ -200,9 +207,7 @@ public:
 
     void ReadComplete(IBlackmagicRawJob *job, HRESULT result, IBlackmagicRawFrame *frame) override;
 
-    void DecodeComplete(IBlackmagicRawJob *job, HRESULT) override {
-        if (job) job->Release();
-    }
+    void DecodeComplete(IBlackmagicRawJob *, HRESULT) override {}
 
     void ProcessComplete(IBlackmagicRawJob *job, HRESULT result, IBlackmagicRawProcessedImage *processedImage) override;
 
@@ -230,11 +235,11 @@ public:
     ULONG STDMETHODCALLTYPE Release(void) override { return 1; }
 
 private:
-    SpliceKitBRAWHostDecodeContext *Snapshot() {
+    std::shared_ptr<SpliceKitBRAWHostDecodeContext> Snapshot() {
         std::lock_guard<std::mutex> lock(_mutex);
         return _context;
     }
-    void Fail(SpliceKitBRAWHostDecodeContext *ctx, const char *msg, HRESULT hr) {
+    void Fail(const std::shared_ptr<SpliceKitBRAWHostDecodeContext> &ctx, const char *msg, HRESULT hr) {
         std::lock_guard<std::mutex> lock(ctx->mutex);
         ctx->error = msg;
         ctx->processResult = hr;
@@ -243,7 +248,7 @@ private:
     }
 
     std::mutex _mutex;
-    SpliceKitBRAWHostDecodeContext *_context { nullptr };
+    std::shared_ptr<SpliceKitBRAWHostDecodeContext> _context;
 };
 
 struct SpliceKitBRAWHostClipEntry {
@@ -262,12 +267,13 @@ struct SpliceKitBRAWHostClipEntry {
 
 // SpliceKitBRAWHostDecoderCallback.mm
 bool SpliceKitBRAWRunDecodeJob(SpliceKitBRAWHostClipEntry *entry,
-    SpliceKitBRAWHostDecodeContext &ctx,
+    const std::shared_ptr<SpliceKitBRAWHostDecodeContext> &context,
     uint32_t frameIndex,
     int eyeIndex /* -1 = monoscopic */);
 
 // SpliceKitBRAWHostDecoderClipCache.mm
 SpliceKitBRAWHostClipEntry *SpliceKitBRAWHostAcquireEntry(NSString *path, std::string &error);
+void SpliceKitBRAWHostRetireEntry(SpliceKitBRAWHostClipEntry *entry);
 dispatch_queue_t SpliceKitBRAWWorkQueue(void);
 BlackmagicRawResolutionScale SpliceKitBRAWScaleForHint(uint32_t scaleHint);
 

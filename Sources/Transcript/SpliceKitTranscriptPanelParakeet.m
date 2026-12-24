@@ -74,15 +74,15 @@
     task.standardOutput = outputPipe;
     task.standardError = outputPipe;
 
+    NSData *outputData;
     @try {
         [task launch];
+        outputData = [outputPipe.fileHandleForReading readDataToEndOfFile];
         [task waitUntilExit];
     } @catch (NSException *e) {
-        SpliceKit_log(@"[Transcript] Failed to launch swift build: %@", e.reason);
+        SpliceKit_log(@"[Transcript] Could not run swift build: %@", e.reason);
         return NO;
     }
-
-    NSData *outputData = [outputPipe.fileHandleForReading readDataToEndOfFile];
     NSString *output = [[NSString alloc] initWithData:outputData encoding:NSUTF8StringEncoding];
 
     if (task.terminationStatus != 0) {
@@ -108,12 +108,8 @@
     return YES;
 }
 
-- (void)performParakeetTranscription {
-    SpliceKit_log(@"[Transcript] ────────────────────────────────────────");
-    SpliceKit_log(@"[Transcript] Starting Parakeet transcription (FluidAudio on-device)");
-    SpliceKit_log(@"[Transcript] Model: Parakeet %@, Speakers: %@",
-        self.parakeetModelVersion ?: @"v3",
-        self.speakerDetectionEnabled ? @"ON" : @"OFF");
+- (void)performParakeetTranscriptionForJob:(NSObject *)job model:(NSString *)model speakers:(BOOL)speakers {
+    SpliceKit_log(@"[Transcript] Starting Parakeet %@ (speakers %@)", model, speakers ? @"ON" : @"OFF");
 
     // Diagnostic: system info and environment
     NSDate *diagStartTime = [NSDate date];
@@ -123,21 +119,19 @@
     NSString *binaryPath = [self parakeetTranscriberPath];
     if (!binaryPath) {
         SpliceKit_log(@"[Transcript] Pre-built binary not found, attempting to build from source...");
-        __block BOOL buildOK = NO;
-        buildOK = [self buildParakeetTranscriberWithStatus:^(NSString *status) {
-            dispatch_async(dispatch_get_main_queue(), ^{
+        BOOL buildOK = [self buildParakeetTranscriberWithStatus:^(NSString *status) {
+            [self enqueueTranscriptionUpdateForJob:job update:^{
                 [self updateStatusUI:status];
                 self.progressBar.indeterminate = YES;
-            });
+            }];
         }];
         if (!buildOK) {
             NSString *xcodeCheck = @"";
             NSTask *xcTask = [[NSTask alloc] init];
             xcTask.launchPath = @"/usr/bin/xcode-select";
             xcTask.arguments = @[@"-p"];
-            NSPipe *xcPipe = [NSPipe pipe];
-            xcTask.standardOutput = xcPipe;
-            xcTask.standardError = xcPipe;
+            xcTask.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+            xcTask.standardError = xcTask.standardOutput;
             @try {
                 [xcTask launch];
                 [xcTask waitUntilExit];
@@ -155,14 +149,14 @@
                 @"     %@/Applications/SpliceKit/tools/parakeet-transcriber\n\n"
                 @"You can also switch to \"Apple Speech\" engine in the dropdown above.%@",
                 home, xcodeCheck];
-            [self setErrorState:msg];
+            [self failTranscriptionForJob:job error:msg];
             SpliceKit_log(@"[Transcript] ERROR: Parakeet transcriber not found and could not be built.");
             SpliceKit_log(@"[Transcript] FIX: Re-run SpliceKit patcher, or copy binary to ~/Applications/SpliceKit/tools/");
             return;
         }
         binaryPath = [self parakeetTranscriberPath];
         if (!binaryPath) {
-            [self setErrorState:@"Parakeet transcriber binary not found after build. Try switching to Apple Speech engine."];
+            [self failTranscriptionForJob:job error:@"Parakeet transcriber binary not found after build. Try switching to Apple Speech engine."];
             return;
         }
     }
@@ -173,18 +167,20 @@
     // Verify the binary is executable
     if (![[NSFileManager defaultManager] isExecutableFileAtPath:binaryPath]) {
         SpliceKit_log(@"[Transcript] ERROR: parakeet-transcriber exists but is not executable");
-        [self setErrorState:@"Parakeet binary is not executable. Try: chmod +x ~/Applications/SpliceKit/tools/parakeet-transcriber"];
+        [self failTranscriptionForJob:job error:@"Parakeet binary is not executable. Try: chmod +x ~/Applications/SpliceKit/tools/parakeet-transcriber"];
         return;
     }
 
     // Collect clips from timeline (reuse existing logic)
     __block NSArray *clips = nil;
+    __block NSString *timelineError = @"Could not read the active timeline.";
 
     SpliceKit_executeOnMainThread(^{
+        if (self.transcriptionJob != job) return;
         @try {
             id timeline = [self getActiveTimelineModule];
             if (!timeline) {
-                [self setErrorState:@"No active timeline. Open a project first."];
+                timelineError = @"No active timeline. Open a project first.";
                 return;
             }
 
@@ -198,7 +194,10 @@
             }
 
             id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
-            if (!sequence) { [self setErrorState:@"No sequence in timeline."]; return; }
+            if (sequence != self.transcriptionSequence) {
+                timelineError = @"Project changed during transcription.";
+                return;
+            }
 
             id primaryObj = [sequence respondsToSelector:@selector(primaryObject)]
                 ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject))
@@ -208,20 +207,14 @@
             clips = [self collectClipInfosForSequence:sequence
                                          primaryObject:primaryObj
                                           errorMessage:&collectError];
-            if (!clips) {
-                [self setErrorState:collectError ?: @"No items on timeline."];
-                return;
-            }
+            timelineError = collectError ?: @"No items on timeline.";
         } @catch (NSException *e) {
-            [self setErrorState:[NSString stringWithFormat:@"Error reading timeline: %@", e.reason]];
+            timelineError = [NSString stringWithFormat:@"Error reading timeline: %@", e.reason];
         }
     });
 
-    if (!clips || clips.count == 0) {
-        if (self.status != SpliceKitTranscriptStatusError) {
-            [self setErrorState:@"No media clips found on timeline. Make sure you have a project open with clips."];
-            SpliceKit_log(@"[Transcript] No clips found. Is a project/timeline open?");
-        }
+    if (clips.count == 0) {
+        [self failTranscriptionForJob:job error:timelineError];
         return;
     }
 
@@ -290,86 +283,39 @@
         } else if (skippedNoMedia > 0) {
             reason = @"No clips with source media files found. The timeline may only contain gaps, generators, or titles.";
         }
-        [self setErrorState:reason];
+        [self failTranscriptionForJob:job error:reason];
         SpliceKit_log(@"[Transcript] %@", reason);
         return;
     }
 
-    [self.mutableWords removeAllObjects];
-    [self.mutableSilences removeAllObjects];
-
-    dispatch_async(dispatch_get_main_queue(), ^{
+    [self enqueueTranscriptionUpdateForJob:job update:^{
         [self updateStatusUI:[NSString stringWithFormat:@"Transcribing %lu clips with Parakeet...",
             (unsigned long)transcribableClips.count]];
         self.progressBar.hidden = NO;
         self.progressBar.indeterminate = NO;
         self.progressBar.doubleValue = 0;
-    });
-
-    NSString *model = self.parakeetModelVersion ?: @"v3";
-    BOOL speakers = self.speakerDetectionEnabled;
+    }];
     SpliceKitTranscriptionBatch *batch = [[SpliceKitTranscriptionBatch alloc]
         initWithClips:transcribableClips engine:@"parakeet-transcriber" model:model speakers:speakers toolPath:binaryPath];
     BOOL hadCoreMLWarning = NO;
     if (batch.manifestEntries.count &&
-        ![self transcribeParakeetBatch:batch binaryPath:binaryPath model:model speakers:speakers
-                       hadCoreMLWarning:&hadCoreMLWarning]) return;
-    NSUInteger totalWords;
-    @synchronized (self.mutableWords) {
-        [batch appendWordsForClips:transcribableClips to:self.mutableWords forTranscript:YES];
-        totalWords = self.mutableWords.count;
-    }
+        ![self transcribeParakeetBatch:batch binaryPath:binaryPath model:model speakers:speakers job:job
+                     hadCoreMLWarning:&hadCoreMLWarning]) return;
+    NSMutableArray<SpliceKitTranscriptWord *> *words = [NSMutableArray array];
+    [batch appendWordsForClips:transcribableClips to:words forTranscript:YES];
 
-    if (hadCoreMLWarning && totalWords == 0) {
+    if (hadCoreMLWarning && words.count == 0) {
         SpliceKit_log(@"[Transcript] ERROR: CoreML returned 0 words due to E5RT shape error. "
                        "This is a macOS CoreML compatibility issue with the current model.");
-        [self setErrorState:@"CoreML model error (0 words). Try: (1) update macOS, "
-                            "(2) switch to a different engine (Apple Speech or FCP Native), "
-                            "or (3) delete ~/Library/Application Support/FluidAudio/Models/ and retry."];
+        [self failTranscriptionForJob:job error:@"CoreML model error (0 words). Try: (1) update macOS, "
+                                                "(2) switch to a different engine (Apple Speech or FCP Native), "
+                                                "or (3) delete ~/Library/Application Support/FluidAudio/Models/ and retry."];
         return;
     }
     if (hadCoreMLWarning) [batch logUncachedFilesWithoutWords];
 
-    // Finalize — sort, index, detect silences, build UI
-    dispatch_async(dispatch_get_main_queue(), ^{
-        @synchronized (self.mutableWords) {
-            [self.mutableWords sortUsingComparator:^NSComparisonResult(SpliceKitTranscriptWord *a, SpliceKitTranscriptWord *b) {
-                if (a.startTime < b.startTime) return NSOrderedAscending;
-                if (a.startTime > b.startTime) return NSOrderedDescending;
-                return NSOrderedSame;
-            }];
-            for (NSUInteger i = 0; i < self.mutableWords.count; i++) {
-                self.mutableWords[i].wordIndex = i;
-            }
-        }
-
-        [self detectSilences];
-        [self assignSpeakers];
-
-        self.status = SpliceKitTranscriptStatusReady;
-        [self rebuildTextView];
-        [self startPlayheadTimer];
-
-        self.spinner.hidden = YES;
-        [self.spinner stopAnimation:nil];
-        self.progressBar.hidden = YES;
-        self.refreshButton.enabled = YES;
-        self.deleteSilencesButton.enabled = (self.mutableSilences.count > 0);
-
-        [self updateStatusUI:[NSString stringWithFormat:@"%lu words, %lu pauses (Parakeet)",
-            (unsigned long)self.mutableWords.count, (unsigned long)self.mutableSilences.count]];
-
-        SpliceKit_log(@"[Transcript] Parakeet transcription complete: %lu words, %lu silences",
-            (unsigned long)self.mutableWords.count, (unsigned long)self.mutableSilences.count);
-        SpliceKitTranscriptDiag_logSummary(
-            [NSString stringWithFormat:@"Parakeet %@", model],
-            -[diagStartTime timeIntervalSinceNow],
-            self.mutableWords.count,
-            self.mutableSilences.count,
-            transcribableClips.count,
-            self.errorMessage);
-        [[NSNotificationCenter defaultCenter] postNotificationName:@"SpliceKitTranscriptDidComplete" object:self];
-    });
+    [self finishTranscriptionForJob:job words:words engineName:[@"Parakeet " stringByAppendingString:model]
+                           startTime:diagStartTime clipCount:transcribableClips.count];
 }
 
 @end

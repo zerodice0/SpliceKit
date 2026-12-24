@@ -29,16 +29,13 @@ BOOL SpliceKit_isTimelinePerformanceModeEnabled(void) {
 }
 
 void SpliceKit_setTimelinePerformanceModeEnabled(BOOL enabled) {
-    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kDefTimelinePerfMode];
-
-    // Apply to each sub-feature. Keeping sub-toggles individually settable
-    // afterwards is intentional — someone can narrow down which one regressed
-    // by flipping one off without killing the whole experiment.
-    SpliceKit_setTimelineInteractionSuspendEnabled(enabled);
-    SpliceKit_setTimelinePlayheadOverlayEnabled(enabled);
-    SpliceKit_setTLKOptimizedReloadEnabled(enabled);
-
-    SpliceKit_log(@"[PerfMode] Timeline Performance Mode %@", enabled ? @"ON" : @"OFF");
+    SpliceKit_executeOnMainThread(^{
+        [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kDefTimelinePerfMode];
+        SpliceKit_setTimelineInteractionSuspendEnabled(enabled);
+        SpliceKit_setTimelinePlayheadOverlayEnabled(enabled);
+        SpliceKit_setTLKOptimizedReloadEnabled(enabled);
+        SpliceKit_log(@"[PerfMode] Timeline Performance Mode %@", enabled ? @"ON" : @"OFF");
+    });
 }
 
 // Called from appDidLaunch. Applies whatever the user last set — defaulting

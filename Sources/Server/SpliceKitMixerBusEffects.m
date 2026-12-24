@@ -3,7 +3,7 @@
 //  Summarizes bus targets and edits their effect stacks.
 //
 
-#import "SpliceKitServerInternal.h"
+#import "SpliceKitMixerBusEffectsInternal.h"
 
 NSDictionary *SpliceKit_mixerEffectSummary(id effect, NSUInteger index) {
     NSMutableDictionary *summary = [NSMutableDictionary dictionary];
@@ -123,13 +123,28 @@ BOOL SpliceKit_mixerApplyAudioEffectIDToObjects(NSString *effectID,
         return NO;
     }
 
-    id command = ((id (*)(id, SEL))objc_msgSend)((id)cmdClass, @selector(alloc));
+    id timeline = SpliceKit_getActiveTimelineModule();
+    id sequence = [timeline respondsToSelector:@selector(sequence)]
+        ? ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence)) : nil;
+    NSString *busy = SpliceKit_openEditError(sequence);
+    if (busy) {
+        if (outError) *outError = busy;
+        return NO;
+    }
+    for (id object in targetObjects) {
+        if (!SpliceKit_mixerBusObjectIsOnSequence(object, sequence)) {
+            if (outError) *outError = @"Audio effect target is no longer on the active timeline";
+            return NO;
+        }
+    }
+
     SEL initSel = NSSelectorFromString(@"initWithEffectID:items:");
-    if (![command respondsToSelector:initSel]) {
+    if (![cmdClass instancesRespondToSelector:initSel]) {
         if (outError) *outError = @"FFAddEffectCommand does not expose initWithEffectID:items:";
         return NO;
     }
-    command = ((id (*)(id, SEL, id, id))objc_msgSend)(command, initSel, effectID, targetObjects);
+    typedef id (*InitCommand)(__attribute__((ns_consumed)) id, SEL, id, id) __attribute__((ns_returns_retained));
+    id command = ((InitCommand)objc_msgSend)([cmdClass alloc], initSel, effectID, targetObjects);
 
     Class selMgr = objc_getClass("PESelectionManager");
     id manager = selMgr ? ((id (*)(id, SEL))objc_msgSend)((id)selMgr, @selector(defaultSelectionManager)) : nil;
@@ -148,104 +163,111 @@ BOOL SpliceKit_mixerApplyAudioEffectIDToObjects(NSString *effectID,
     return ok;
 }
 
-BOOL SpliceKit_mixerSetEffectEnabledInStack(id effect, id effectStack, BOOL enabled) {
-    if (!effect || !effectStack) return NO;
-    SEL setEnabledSel = NSSelectorFromString(@"setEnabled:");
-    if (![effect respondsToSelector:setEnabledSel]) return NO;
+id SpliceKit_mixerBusStackOwner(id stack) {
+    return [stack isKindOfClass:objc_getClass("FFEffectStack")]
+        ? ((id (*)(id, SEL))objc_msgSend)(stack, @selector(anchoredObject)) : nil;
+}
 
-    @try {
-        SEL enabledSel = NSSelectorFromString(@"enabled");
-        if ([effect respondsToSelector:enabledSel]) {
-            BOOL currentEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(effect, enabledSel);
-            if (currentEnabled == enabled) return YES;
-        }
-    } @catch (NSException *e) {}
+BOOL SpliceKit_mixerBusObjectIsOnSequence(id object, id sequence) {
+    return sequence && [object isKindOfClass:objc_getClass("FFAnchoredObject")] &&
+        ((id (*)(id, SEL))objc_msgSend)(object, @selector(sequence)) == sequence;
+}
 
-    @try {
-        SEL beginSel = NSSelectorFromString(@"actionBegin:animationHint:deferUpdates:");
-        if ([effectStack respondsToSelector:beginSel]) {
-            ((void (*)(id, SEL, id, id, BOOL))objc_msgSend)(
-                effectStack, beginSel, enabled ? @"Enable Audio Effect" : @"Disable Audio Effect", nil, NO);
-        }
-    } @catch (NSException *e) {}
-
+static NSString *SpliceKit_mixerSetEffectEnabledInStack(id effect, BOOL enabled, BOOL *changed) {
+    SEL enabledSel = @selector(enabled), setEnabledSel = @selector(setEnabled:);
+    if (![effect respondsToSelector:enabledSel] || ![effect respondsToSelector:setEnabledSel]) {
+        return @"Resolved effect does not support enabling/disabling";
+    }
+    BOOL currentEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(effect, enabledSel);
+    if (currentEnabled == enabled) return nil;
     ((void (*)(id, SEL, BOOL))objc_msgSend)(effect, setEnabledSel, enabled);
-
-    @try {
-        SEL respondSel = NSSelectorFromString(@"_respondToEffectActivationOrEnabledStateChange");
-        if ([effect respondsToSelector:respondSel]) {
-            ((void (*)(id, SEL))objc_msgSend)(effect, respondSel);
-        }
-    } @catch (NSException *e) {}
-
-    @try {
-        SEL postSel = NSSelectorFromString(@"postEffectsChangedNotification");
-        if ([effectStack respondsToSelector:postSel]) {
-            ((void (*)(id, SEL))objc_msgSend)(effectStack, postSel);
-        }
-    } @catch (NSException *e) {}
-
-    @try {
-        SEL endSel = NSSelectorFromString(@"actionEnd:save:error:");
-        if ([effectStack respondsToSelector:endSel]) {
-            id err = nil;
-            ((BOOL (*)(id, SEL, id, BOOL, id *))objc_msgSend)(
-                effectStack, endSel, enabled ? @"Enable Audio Effect" : @"Disable Audio Effect", YES, &err);
-        }
-    } @catch (NSException *e) {}
-    return YES;
+    SEL respondSel = @selector(_respondToEffectActivationOrEnabledStateChange);
+    if ([effect respondsToSelector:respondSel]) ((void (*)(id, SEL))objc_msgSend)(effect, respondSel);
+    *changed = YES;
+    return nil;
 }
 
-BOOL SpliceKit_mixerRemoveEffectFromStackAtIndex(id effectStack, NSInteger effectIndex) {
-    if (!effectStack || effectIndex == NSNotFound || effectIndex < 0) return NO;
-    BOOL ok = NO;
-    @try {
-        SEL opRemoveSel = NSSelectorFromString(@"operationRemoveEffectAtIndex:error:");
-        if ([effectStack respondsToSelector:opRemoveSel]) {
-            id err = nil;
-            ok = ((BOOL (*)(id, SEL, NSUInteger, id *))objc_msgSend)(
-                effectStack, opRemoveSel, (NSUInteger)effectIndex, &err);
+static void SpliceKit_mixerUpdateObjectAfterBusEffectMutation(id object, id stack) {
+    if (SpliceKit_mixerEffectsInStack(stack).count == 0) {
+        if ([object respondsToSelector:@selector(setMixdownRoleGroup:)]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(object, @selector(setMixdownRoleGroup:), nil);
         }
-    } @catch (NSException *e) {}
-
-    if (!ok) {
-        @try {
-            SEL removeSel = NSSelectorFromString(@"removeEffectAtIndex:");
-            if ([effectStack respondsToSelector:removeSel]) {
-                ((void (*)(id, SEL, NSUInteger))objc_msgSend)(effectStack, removeSel, (NSUInteger)effectIndex);
-                ok = YES;
-            }
-        } @catch (NSException *e) {}
+    } else if ([object respondsToSelector:@selector(_updateMixdownRoleGroup)]) {
+        ((void (*)(id, SEL))objc_msgSend)(object, @selector(_updateMixdownRoleGroup));
     }
-
-    if (ok) {
-        @try {
-            SEL postSel = NSSelectorFromString(@"postEffectsChangedNotification");
-            if ([effectStack respondsToSelector:postSel]) {
-                ((void (*)(id, SEL))objc_msgSend)(effectStack, postSel);
-            }
-        } @catch (NSException *e) {}
-    }
-    return ok;
 }
 
-void SpliceKit_mixerUpdateObjectAfterBusEffectMutation(id object) {
-    if (!object) return;
-    id effectStack = SpliceKit_mixerBusEffectStackForObject(object);
-    NSArray *effects = SpliceKit_mixerEffectsInStack(effectStack);
-    if (effects.count == 0) {
-        @try {
-            SEL setMixdownSel = NSSelectorFromString(@"setMixdownRoleGroup:");
-            if ([object respondsToSelector:setMixdownSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(object, setMixdownSel, nil);
-            }
-        } @catch (NSException *e) {}
-    } else {
-        @try {
-            SEL updateSel = NSSelectorFromString(@"_updateMixdownRoleGroup");
-            if ([object respondsToSelector:updateSel]) {
-                ((void (*)(id, SEL))objc_msgSend)(object, updateSel);
-            }
-        } @catch (NSException *e) {}
+static void SpliceKit_mixerPostBusEffectsChanged(id stack) {
+    @try {
+        if ([stack respondsToSelector:@selector(postEffectsChangedNotification)]) {
+            ((void (*)(id, SEL))objc_msgSend)(stack, @selector(postEffectsChangedNotification));
+        }
+    } @catch (NSException *e) {
+        SpliceKit_log(@"[Mixer] Could not notify bus effect change: %@", e.reason);
     }
+}
+
+NSString *SpliceKit_mixerMutateBusEffects(NSArray<NSDictionary *> *changes, NSNumber *enabled) {
+    if (changes.count == 0) return nil;
+    NSMutableArray *changedStacks = [NSMutableArray arrayWithCapacity:changes.count];
+    NSString *name = enabled ? (enabled.boolValue ? @"Enable Audio Effect" : @"Disable Audio Effect") : @"Remove Audio Effect";
+    NSString *error = SpliceKit_performTimelineEdit(name, ^NSString *(id timeline, id sequence, id root) {
+        for (NSDictionary *change in changes) {
+            id stack = change[@"effectStack"];
+            id object = change[@"object"] ?: SpliceKit_mixerBusStackOwner(stack);
+            id effect = change[@"effect"];
+            if (!SpliceKit_mixerBusObjectIsOnSequence(object, sequence) ||
+                (SpliceKit_mixerBusStackOwner(stack) != object && SpliceKit_mixerBusEffectStackForObject(object) != stack)) {
+                return @"Effect stack is no longer on the active timeline";
+            }
+
+            NSArray *allEffects = [stack respondsToSelector:@selector(effects)]
+                ? ((id (*)(id, SEL))objc_msgSend)(stack, @selector(effects)) : nil;
+            NSUInteger index = [allEffects isKindOfClass:[NSArray class]]
+                ? [allEffects indexOfObjectIdenticalTo:effect] : NSNotFound;
+            if (index == NSNotFound) return @"Unable to locate effect in its stack";
+
+            if (enabled) {
+                BOOL changed = NO;
+                NSString *failure = SpliceKit_mixerSetEffectEnabledInStack(effect, enabled.boolValue, &changed);
+                if (failure) return failure;
+                if (!changed) continue;
+            } else {
+                SEL removeSel = @selector(operationRemoveEffectAtIndex:error:);
+                if (![stack respondsToSelector:removeSel]) return @"Effect stack does not support direct removal";
+                NSError *failure = nil;
+                if (!((BOOL (*)(id, SEL, NSUInteger, NSError **))objc_msgSend)(stack, removeSel, index, &failure)) {
+                    return failure.localizedDescription ?: @"Failed to remove resolved mixer bus effect";
+                }
+                SpliceKit_mixerUpdateObjectAfterBusEffectMutation(object, stack);
+            }
+            [changedStacks addObject:stack];
+        }
+        return nil;
+    });
+    if (error) return error;
+
+    for (id stack in changedStacks) SpliceKit_mixerPostBusEffectsChanged(stack);
+    return nil;
+}
+
+NSString *SpliceKit_mixerRefreshBusMixdown(NSArray *objects) {
+    NSMutableArray *routingTargets = nil;
+    for (id object in objects) {
+        if (![object respondsToSelector:@selector(_updateMixdownRoleGroup)]) continue;
+        if (!routingTargets) routingTargets = [NSMutableArray array];
+        [routingTargets addObject:object];
+    }
+    NSString *error = nil;
+    if (routingTargets.count > 0) {
+        error = SpliceKit_performTimelineEdit(@"Update Role Bus", ^NSString *(id timeline, id sequence, id root) {
+            for (id object in routingTargets) {
+                if (!SpliceKit_mixerBusObjectIsOnSequence(object, sequence)) return @"Audio effect target changed";
+                ((void (*)(id, SEL))objc_msgSend)(object, @selector(_updateMixdownRoleGroup));
+            }
+            return nil;
+        });
+    }
+    for (id object in objects) SpliceKit_mixerPostBusEffectsChanged(SpliceKit_mixerBusEffectStackForObject(object));
+    return error;
 }

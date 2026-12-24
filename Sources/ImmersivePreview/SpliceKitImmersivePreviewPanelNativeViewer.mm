@@ -5,7 +5,7 @@
 
 #import "SpliceKitImmersivePreviewPanelInternal.h"
 
-static id SKIPActivePlayerContainerModuleForPreview(void) {
+id SKIPActivePlayerContainerModuleForPreview(void) {
     if (![NSThread isMainThread]) return nil;
 
     @try {

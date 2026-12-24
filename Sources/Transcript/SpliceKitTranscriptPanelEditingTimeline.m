@@ -401,6 +401,13 @@ NSDictionary *SpliceKitTranscript_deleteTimelineSilenceRanges(id timeline, NSArr
 
 /// Moves a frame-aligned range on the primary storyline in a single undo step.
 - (NSDictionary *)moveWordsFromIndex:(NSUInteger)startIndex count:(NSUInteger)count toIndex:(NSUInteger)destIndex {
+    if (![NSThread isMainThread]) {
+        __block NSDictionary *result = nil;
+        SpliceKit_executeOnMainThread(^{
+            result = [self moveWordsFromIndex:startIndex count:count toIndex:destIndex];
+        });
+        return result ?: @{@"error": @"Timeline edit did not complete"};
+    }
     [self ensurePersistedStateLoaded];
     if (self.status != SpliceKitTranscriptStatusReady) {
         return @{@"error": self.errorMessage ?: @"No ready transcript"};

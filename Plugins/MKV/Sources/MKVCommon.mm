@@ -63,8 +63,9 @@ CFStringRef CopyStandardizedPathFromByteSource(MTPluginByteSourceRef byteSource)
     CFStringRef raw = MTPluginByteSourceCopyFileName(byteSource);
     if (!raw) return nullptr;
     NSString *path = [(__bridge NSString *)raw stringByStandardizingPath];
+    CFStringRef result = path ? (CFStringRef)CFRetain((__bridge CFStringRef)path) : nullptr;
     CFRelease(raw);
-    return path ? (CFStringRef)CFBridgingRetain(path) : nullptr;
+    return result;
 }
 
 // ---- Codec-type helpers --------------------------------------------------

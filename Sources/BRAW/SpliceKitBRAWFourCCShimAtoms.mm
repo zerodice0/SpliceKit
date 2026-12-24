@@ -227,6 +227,12 @@ static uint64_t SpliceKitBRAWReadMoovBuffer(NSString *path, uint8_t **outBuf, si
 
     FILE *f = fopen(path.UTF8String, "rb");
     if (!f) return 0;
+    struct stat info;
+    if (fstat(fileno(f), &info) != 0 || info.st_size < 8) {
+        fclose(f);
+        return 0;
+    }
+    const uint64_t fileSize = (uint64_t)info.st_size;
     uint64_t offset = 0;
     uint64_t moovFileOffset = 0;
     uint64_t moovSize = 0;
@@ -242,7 +248,7 @@ static uint64_t SpliceKitBRAWReadMoovBuffer(NSString *path, uint8_t **outBuf, si
                      | ((uint64_t)hdr[12] << 24) | ((uint64_t)hdr[13] << 16) | ((uint64_t)hdr[14] << 8) | hdr[15];
             hdrLen = 16;
         }
-        if (atomSize < hdrLen) break;
+        if (atomSize < hdrLen || atomSize > fileSize - offset) break;
         if (fourcc == 'moov') {
             moovFileOffset = offset;
             moovSize = atomSize;

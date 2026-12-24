@@ -11,13 +11,10 @@
 - (void)hidePanel;
 - (void)togglePanel;
 - (BOOL)isVisible;
-- (BOOL)showInViewerForCurrentSelection:(NSError **)error;
-- (BOOL)showLoadedInViewer:(NSError **)error;
+- (void)showInViewerForCurrentSelectionWithCompletion:(void (^)(BOOL ok, NSError *error))completion;
 - (void)hideInViewer;
 - (BOOL)isViewerVisible;
 
-- (BOOL)loadSelectedClipWithError:(NSError **)error;
-- (BOOL)loadClipAtPath:(NSString *)path error:(NSError **)error;
 - (void)loadClipAtPathAsync:(NSString *)path
                  completion:(void (^)(BOOL ok, NSError *error))completion;
 - (void)setFrameIndexValue:(NSInteger)frameIndex;

@@ -77,7 +77,7 @@ static NSUInteger SB_removeStoryline(id sequence, NSString *name) {
         if ([anchoredRaw isKindOfClass:[NSSet class]])
             anchored = [(NSSet *)anchoredRaw allObjects];
         else if ([anchoredRaw isKindOfClass:[NSArray class]])
-            anchored = anchoredRaw;
+            anchored = [anchoredRaw copy];
         if (!anchored.count) continue;
 
         for (id obj in anchored) {
@@ -279,15 +279,12 @@ NSDictionary *SpliceKit_handleStructureGenerateBlocks(NSDictionary *params) {
 // =================================================================
 NSDictionary *SpliceKit_handleStructureRemove(NSDictionary *params) {
     __block NSUInteger removed = 0;
-    __block NSDictionary *result = nil;
-
-    SpliceKit_executeOnMainThread(^{
-        id sequence = SB_currentSequence();
-        if (!sequence) { result = @{@"error": @"No active timeline"}; return; }
-        removed = SB_removeStoryline(sequence, kStructureStorylineName);
-    });
-
-    if (result) return result;
+    NSString *error = SpliceKit_performTimelineEdit(@"Remove Structure Blocks",
+        ^NSString *(__unused id timeline, id sequence, __unused id root) {
+            removed = SB_removeStoryline(sequence, kStructureStorylineName);
+            return nil;
+        });
+    if (error) return @{@"error": error};
     return @{
         @"status": @"ok",
         @"removed": @(removed),
@@ -298,19 +295,15 @@ NSDictionary *SpliceKit_handleStructureRemove(NSDictionary *params) {
 // Toggle Structure Blocks
 // =================================================================
 NSDictionary *SpliceKit_handleStructureToggle(NSDictionary *params) {
-    __block BOOL exists = NO;
+    __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
-        id sequence = SB_currentSequence();
-        if (sequence) exists = SB_hasStoryline(sequence);
-    });
-
-    if (exists) {
-        return SpliceKit_handleStructureRemove(params);
-    } else {
-        // Need sections to regenerate — check if they were passed
-        if (params[@"sections"]) {
-            return SpliceKit_handleStructureGenerateBlocks(params);
+        if (SB_hasStoryline(SB_currentSequence())) {
+            result = SpliceKit_handleStructureRemove(params);
+        } else if (params[@"sections"]) {
+            result = SpliceKit_handleStructureGenerateBlocks(params);
+        } else {
+            result = @{@"error": @"No structure blocks to toggle. Pass sections array to create."};
         }
-        return @{@"error": @"No structure blocks to toggle. Pass sections array to create."};
-    }
+    });
+    return result ?: @{@"error": @"Final Cut Pro did not start the edit"};
 }

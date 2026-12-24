@@ -18,7 +18,7 @@ void SpliceKitTranscriptDiag_logSystemInfo(void);
 
 #pragma mark - Binary Validation
 
-/// Validate the parakeet-transcriber binary: exists, executable, arch, codesign, size.
+/// Validate the parakeet-transcriber binary. Codesign runs synchronously; call off main.
 void SpliceKitTranscriptDiag_logBinaryInfo(NSString *binaryPath);
 
 #pragma mark - Timeline & Clip Collection

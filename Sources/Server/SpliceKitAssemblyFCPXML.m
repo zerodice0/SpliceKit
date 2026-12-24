@@ -5,27 +5,15 @@
 
 #import "SpliceKitAssemblyInternal.h"
 
-static NSString *SpliceKit_escapeXMLString(NSString *value) {
+NSString *SpliceKit_escapeXMLString(NSString *value) {
     NSString *escaped = value ?: @"";
     escaped = [escaped stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"];
     escaped = [escaped stringByReplacingOccurrencesOfString:@"\"" withString:@"&quot;"];
     escaped = [escaped stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"];
     escaped = [escaped stringByReplacingOccurrencesOfString:@">" withString:@"&gt;"];
-    return escaped;
-}
-
-static NSString *SpliceKit_fcpxmlTimeString(double seconds, SpliceKit_CMTime frameDuration) {
-    if (!isfinite(seconds) || seconds <= 0.000001) return @"0s";
-    if (frameDuration.timescale <= 0 || frameDuration.value <= 0) {
-        long long millis = llround(seconds * 1000.0);
-        return [NSString stringWithFormat:@"%lld/1000s", millis];
-    }
-
-    double frameSeconds = SpliceKit_secondsFromTime(frameDuration);
-    long long frames = llround(seconds / MAX(frameSeconds, 0.000001));
-    long long value = frames * frameDuration.value;
-    if (value == 0) value = frameDuration.value;
-    return [NSString stringWithFormat:@"%lld/%ds", value, frameDuration.timescale];
+    escaped = [escaped stringByReplacingOccurrencesOfString:@"\t" withString:@"&#9;"];
+    escaped = [escaped stringByReplacingOccurrencesOfString:@"\n" withString:@"&#10;"];
+    return [escaped stringByReplacingOccurrencesOfString:@"\r" withString:@"&#13;"];
 }
 
 static NSString *SpliceKit_fcpxmlTimeStringForFrameCount(long long frameCount,
@@ -48,13 +36,7 @@ NSString *SpliceKit_buildRandomClipAssemblyFCPXML(NSArray<NSMutableDictionary *>
     for (NSMutableDictionary *entry in plan) {
         if (![entry[@"status"] isEqualToString:@"planned"]) continue;
 
-        NSString *mediaURL = [entry[@"mediaURL"] isKindOfClass:[NSString class]] ? entry[@"mediaURL"] : @"";
-        if (mediaURL.length == 0) {
-            NSString *clipHandle = [entry[@"clipHandle"] isKindOfClass:[NSString class]] ? entry[@"clipHandle"] : @"";
-            id browserClip = clipHandle.length > 0 ? SpliceKit_resolveHandle(clipHandle) : nil;
-            mediaURL = SpliceKit_getMediaURLForClip(browserClip) ?: @"";
-            if (mediaURL.length > 0) entry[@"mediaURL"] = mediaURL;
-        }
+        NSString *mediaURL = entry[@"mediaURL"];
         if (mediaURL.length == 0) {
             if (errorOut) {
                 *errorOut = [NSString stringWithFormat:@"Clip '%@' is missing a browser media URL, so it cannot be assembled via FCPXML",
@@ -68,11 +50,6 @@ NSString *SpliceKit_buildRandomClipAssemblyFCPXML(NSArray<NSMutableDictionary *>
                 @"url": mediaURL,
             };
         }
-    }
-
-    if (songMediaURL.length == 0 && totalDurationFrames > 0) {
-        if (errorOut) *errorOut = @"The selected song does not expose a media URL, so it cannot be attached in the FCPXML build";
-        return nil;
     }
 
     NSString *uid = [[[NSUUID UUID] UUIDString] substringToIndex:8];

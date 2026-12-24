@@ -81,8 +81,10 @@ typedef struct { SpliceKitTranscript_CMTime start; SpliceKitTranscript_CMTime du
 @property (nonatomic, readwrite, copy) NSString *fullText;
 @property (nonatomic, readwrite, copy) NSString *errorMessage;
 
-// Transcription tracking
-@property (nonatomic, strong) NSMutableArray *pendingTranscriptions;
+// Transcription tracking (main thread)
+@property (nonatomic, strong) NSObject *transcriptionJob;
+@property (nonatomic, weak) id transcriptionSequence;
+@property (nonatomic) BOOL transcriptionHadSequence;
 @property (nonatomic) NSUInteger completedTranscriptions;
 @property (nonatomic) NSUInteger totalTranscriptions;
 @property (nonatomic) BOOL suppressTextViewCallbacks;
@@ -114,8 +116,20 @@ typedef struct { SpliceKitTranscript_CMTime start; SpliceKitTranscript_CMTime du
 @property (nonatomic, copy) NSString *lastRestoredSequenceKey;
 
 - (void)updateStatusUI:(NSString *)message;
-- (void)openSpeechRecognitionSettings;
 - (void)setErrorState:(NSString *)error;
+- (void)stopTranscriptionProgress;
+@end
+
+@interface SpliceKitTranscriptPanel (TranscriptionJobs)
+- (NSObject *)beginTranscriptionWithMessage:(NSString *)message;
+- (void)runTranscriptionWorkForJob:(NSObject *)job work:(dispatch_block_t)work;
+- (void)enqueueTranscriptionUpdateForJob:(NSObject *)job update:(dispatch_block_t)update;
+- (void)failTranscriptionForJob:(NSObject *)job error:(NSString *)error;
+- (void)finishTranscriptionForJob:(NSObject *)job
+                           words:(NSArray<SpliceKitTranscriptWord *> *)words
+                      engineName:(NSString *)engineName
+                       startTime:(NSDate *)startTime
+                       clipCount:(NSUInteger)clipCount;
 @end
 
 @interface SpliceKitTranscriptPanel (StateInternal)
@@ -137,26 +151,27 @@ typedef struct { SpliceKitTranscript_CMTime start; SpliceKitTranscript_CMTime du
 @end
 
 @interface SpliceKitTranscriptPanel (SpeechEnginesInternal)
-- (void)requestSpeechAuthorizationWithCompletion:(void(^)(BOOL authorized))completion;
-- (void)performFCPNativeTranscription;
-- (void)performAppleSpeechTranscription;
+- (void)requestSpeechAuthorizationForJob:(NSObject *)job completion:(void(^)(BOOL authorized))completion;
+- (void)performFCPNativeTranscriptionForJob:(NSObject *)job;
+- (void)performAppleSpeechTranscriptionForJob:(NSObject *)job speakers:(BOOL)speakers;
 - (void)transcribeAudioFile:(NSURL *)audioURL
               timelineStart:(double)timelineStart
                   trimStart:(double)trimStart
                trimDuration:(double)trimDuration
                  clipHandle:(NSString *)clipHandle
+                   speakers:(BOOL)speakers
+                        job:(NSObject *)job
                  completion:(void(^)(NSArray<SpliceKitTranscriptWord *> *, NSError *))completion;
 @end
 
 @interface SpliceKitTranscriptPanel (TimelineInternal)
 - (NSArray *)collectClipInfosForSequence:(id)sequence primaryObject:(id)primaryObject errorMessage:(NSString **)errorMessageOut;
-- (void)performTimelineTranscription;
 - (id)transcriptAssetCandidateForClipInfo:(NSDictionary *)clipInfo assetsSelector:(SEL)assetsSel;
 - (NSString *)mediaPathForTranscriptAsset:(id)asset;
 @end
 
 @interface SpliceKitTranscriptPanel (Parakeet)
-- (void)performParakeetTranscription;
+- (void)performParakeetTranscriptionForJob:(NSObject *)job model:(NSString *)model speakers:(BOOL)speakers;
 @end
 
 @interface SpliceKitTranscriptPanel (SilencesAndSpeakersInternal)
@@ -191,7 +206,6 @@ SpliceKitTranscriptSilence *SpliceKitTranscript_silenceFromDictionary(NSDictiona
 
 // SpliceKitTranscriptPanelSpeechEngines.m
 BOOL SpliceKitTranscript_isSpeakerDiarizationAvailable(void);
-void SpliceKitTranscript_loadSpeechFramework(void);
 
 // SpliceKitTranscriptPanelEditingTimeline.m
 NSValue *SpliceKitTranscript_timeRange(double start, double end);
@@ -216,7 +230,8 @@ double CMTimeToSeconds(SpliceKitTranscript_CMTime t);
 
 @interface SpliceKitTranscriptPanel (ParakeetBatch)
 - (BOOL)transcribeParakeetBatch:(SpliceKitTranscriptionBatch *)batch binaryPath:(NSString *)binaryPath
-                          model:(NSString *)model speakers:(BOOL)speakers hadCoreMLWarning:(BOOL *)hadCoreMLWarning;
+                         model:(NSString *)model speakers:(BOOL)speakers job:(NSObject *)job
+              hadCoreMLWarning:(BOOL *)hadCoreMLWarning;
 @end
 
 #endif

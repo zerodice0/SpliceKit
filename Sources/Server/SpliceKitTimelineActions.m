@@ -90,6 +90,12 @@ static NSDictionary *SpliceKit_sendTimelineAction(NSString *selectorName) {
                 return;
             }
 
+            NSString *error = SpliceKit_actionSignatureError(timeline, sel, NO);
+            if (error) {
+                result = @{@"error": error};
+                return;
+            }
+
             ((void (*)(id, SEL, id))objc_msgSend)(timeline, sel, nil);
             result = @{@"action": selectorName, @"status": @"ok"};
         } @catch (NSException *e) {
@@ -116,6 +122,12 @@ static NSDictionary *SpliceKit_sendEditorAction(NSString *selectorName) {
             if (![container respondsToSelector:sel]) {
                 result = @{@"error": [NSString stringWithFormat:
                     @"Editor container does not respond to %@", selectorName]};
+                return;
+            }
+
+            NSString *error = SpliceKit_actionSignatureError(container, sel, NO);
+            if (error) {
+                result = @{@"error": error};
                 return;
             }
 
@@ -184,7 +196,7 @@ static BOOL SpliceKit_tryTimelinePasteAction(NSString *action, NSDictionary *__s
 NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
     SpliceKit_installEffectDragSwizzlesNow();
 
-    NSString *action = params[@"action"];
+    NSString *action = SpliceKit_jsonString(params[@"action"]);
     if (!action) return @{@"error": @"action parameter required"};
 
     // dry_run=true: report what would fire without firing. Returns the resolved

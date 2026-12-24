@@ -12,7 +12,6 @@
 @property (nonatomic, assign) CVPixelBufferRef latestMaskBuffer;
 @property (nonatomic, assign, readwrite) BOOL supported;
 @property (nonatomic, assign, readwrite) BOOL usingSubjectLift;
-@property (nonatomic, copy, readwrite) NSString *lastError;
 @property (nonatomic, assign) NSUInteger frameCounter;
 @property (nonatomic, assign, readwrite) NSUInteger maskGeneration;
 @end
@@ -34,14 +33,10 @@
         _usingSubjectLift = YES;
     } else if (@available(macOS 12.0, *)) {
         _fallbackRequest = [[VNGeneratePersonSegmentationRequest alloc] init];
-        _fallbackRequest.qualityLevel = VNGeneratePersonSegmentationRequestQualityLevelAccurate;
+        _fallbackRequest.qualityLevel = VNGeneratePersonSegmentationRequestQualityLevelBalanced;
         _fallbackRequest.outputPixelFormat = kCVPixelFormatType_OneComponent8;
         _primaryRequest = _fallbackRequest;
         _supported = YES;
-        _usingSubjectLift = NO;
-    } else {
-        _supported = NO;
-        _lastError = @"Green Screen requires macOS 12 or newer.";
     }
 
     return self;
@@ -56,7 +51,6 @@
 
 - (void)reset {
     self.frameCounter = 0;
-    self.lastError = @"";
     if (self.latestMaskBuffer) {
         CVPixelBufferRelease(self.latestMaskBuffer);
         self.latestMaskBuffer = nil;
@@ -120,7 +114,6 @@
             }
             self.latestMaskBuffer = maskBuffer; // ownership transferred from runInference
             self.maskGeneration += 1;
-            self.lastError = @"";
         }
     }
 
@@ -147,14 +140,7 @@
         }
     }
 
-    NSError *error = nil;
-    BOOL ok = [self.requestHandler performRequests:@[self.primaryRequest]
-                                  onCMSampleBuffer:sampleBuffer
-                                             error:&error];
-    if (!ok || error) {
-        self.lastError = error.localizedDescription ?: @"Vision could not generate a person mask.";
-        return NULL;
-    }
+    if (![self.requestHandler performRequests:@[self.primaryRequest] onCMSampleBuffer:sampleBuffer error:NULL]) return NULL;
     VNPixelBufferObservation *observation = (VNPixelBufferObservation *)self.primaryRequest.results.firstObject;
     CVPixelBufferRef result = observation.pixelBuffer;
     if (result) CVPixelBufferRetain(result);
@@ -181,12 +167,8 @@
     NSDictionary *handlerOptions = @{};
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCIImage:scaled
                                                                             options:handlerOptions];
-    NSError *error = nil;
     VNGenerateForegroundInstanceMaskRequest *request = (VNGenerateForegroundInstanceMaskRequest *)self.primaryRequest;
-    if (![handler performRequests:@[request] error:&error]) {
-        self.lastError = error.localizedDescription ?: @"Subject Lift could not generate a mask.";
-        return NULL;
-    }
+    if (![handler performRequests:@[request] error:NULL]) return NULL;
 
     VNInstanceMaskObservation *observation = (VNInstanceMaskObservation *)request.results.firstObject;
     if (!observation) {
@@ -195,16 +177,9 @@
         return [self emptyMaskMatchingImageBuffer:imageBuffer];
     }
 
-    NSError *maskError = nil;
-    CVPixelBufferRef maskBuffer = [observation generateScaledMaskForImageForInstances:observation.allInstances
-                                                                     fromRequestHandler:handler
-                                                                                  error:&maskError];
-    if (!maskBuffer || maskError) {
-        self.lastError = maskError.localizedDescription ?: @"Subject Lift mask generation failed.";
-        return NULL;
-    }
-    // generateScaledMaskForImageForInstances: returns a retained buffer.
-    return maskBuffer;
+    return [observation generateScaledMaskForImageForInstances:observation.allInstances
+                                          fromRequestHandler:handler
+                                                       error:NULL];
 }
 
 - (CVPixelBufferRef)emptyMaskMatchingImageBuffer:(CVImageBufferRef)imageBuffer CF_RETURNS_RETAINED {

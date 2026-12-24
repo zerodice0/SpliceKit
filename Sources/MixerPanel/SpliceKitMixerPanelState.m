@@ -182,8 +182,6 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
             fv.state.lane = [info[@"lane"] integerValue];
             fv.state.clipHandle = info[@"clipHandle"];
             fv.state.volumeChannelHandle = info[@"volumeChannelHandle"];
-            fv.state.audioEffectStackHandle = info[@"audioEffectStackHandle"];
-            fv.state.effectStackHandle = info[@"effectStackHandle"];
             fv.state.busKind = info[@"busKind"];
             fv.state.busEffectStackHandle = info[@"busEffectStackHandle"];
             fv.state.busObjectCount = [info[@"busObjectCount"] integerValue];
@@ -221,12 +219,9 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
             fv.state.isMuted = NO;
             fv.state.isMuteMixed = NO;
             fv.state.isPlaying = NO;
-            fv.state.isRecordingAutomation = NO;
             fv.state.clipName = nil;
             fv.state.clipHandle = nil;
             fv.state.volumeChannelHandle = nil;
-            fv.state.audioEffectStackHandle = nil;
-            fv.state.effectStackHandle = nil;
             fv.state.busKind = nil;
             fv.state.busEffectStackHandle = nil;
             fv.state.busEffectNames = @[];
@@ -248,6 +243,7 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
 }
 
 - (void)clearAllFaders {
+    [self.masterFaderView finishTracking];
     self.masterFaderView.state.isActive = NO;
     self.masterFaderView.state.isAutomationArmed = NO;
     self.masterFaderView.state.isSoloed = NO;
@@ -269,7 +265,7 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
     [self.masterFaderView updateFromState];
 
     for (SpliceKitFaderView *fv in self.faderViews) {
-        [self finishUndoTransactionsForFader:fv];
+        [fv finishTracking];
         fv.state.isActive = NO;
         fv.state.isAutomationArmed = NO;
         fv.state.isSoloed = NO;
@@ -281,8 +277,6 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
         fv.state.clipName = nil;
         fv.state.clipHandle = nil;
         fv.state.volumeChannelHandle = nil;
-        fv.state.audioEffectStackHandle = nil;
-        fv.state.effectStackHandle = nil;
         fv.state.busKind = nil;
         fv.state.busEffectStackHandle = nil;
         fv.state.busEffectNames = @[];

@@ -9,11 +9,12 @@
 #import "SpliceKitServerInternal.h"
 
 typedef struct {
-    NSArray *clips;
-    NSMapTable<id, NSString *> *urlsByClip;
-    NSMutableDictionary<NSString *, NSNumber *> *firstIndexByURL;
-    NSMutableIndexSet *pendingURLIndexes;
+    NSArray<NSDictionary *> *clips;
+    NSMapTable<id, id> *urlsByClip;
+    NSMutableDictionary<NSString *, id> *firstClipByURL;
     NSUInteger nextURLIndex;
+    NSTimeInterval deadline;
+    BOOL stopped;
 } SpliceKit_BrowserClipLookup;
 
 typedef struct {
@@ -40,7 +41,7 @@ typedef struct {
     id timeline;
     id sequence;
     SpliceKit_CMTime frameDuration;
-    NSArray<NSDictionary *> *activeVisibleEntries;
+    NSString *sequenceName;
     NSDictionary *sourceEntry;
     id sourceItem;
     SpliceKit_CMTimeRange sourceClipRange;
@@ -50,7 +51,9 @@ typedef struct {
     NSString *sourceMediaURL;
     id sourceInsertObject;
     NSArray<NSNumber *> *sortedBoundaries;
-    NSArray *events;
+    id library;
+    id targetEvent;
+    NSString *targetEventName;
     NSArray<NSMutableDictionary *> *clipPool;
 } SpliceKit_AssemblyCandidates;
 
@@ -62,7 +65,9 @@ typedef struct {
 
 #pragma GCC visibility push(hidden)
 
-NSDictionary *SpliceKit_collectAssemblyCandidates(const SpliceKit_AssemblyOptions *options,
+NSDictionary *SpliceKit_snapshotAssemblyCandidates(const SpliceKit_AssemblyOptions *options,
+    SpliceKit_AssemblyCandidates *candidates);
+NSDictionary *SpliceKit_resolveAssemblyCandidates(const SpliceKit_AssemblyOptions *options,
     SpliceKit_AssemblyCandidates *candidates);
 NSDictionary *SpliceKit_planAssemblySegments(const SpliceKit_AssemblyOptions *options,
     SpliceKit_AssemblyCandidates *candidates, SpliceKit_AssemblyPlan *assemblyPlan);
@@ -70,6 +75,7 @@ NSDictionary *SpliceKit_buildAssembly(const SpliceKit_AssemblyOptions *options,
     SpliceKit_AssemblyCandidates *candidates, const SpliceKit_AssemblyPlan *assemblyPlan);
 
 // SpliceKitAssemblyFCPXML.m
+NSString *SpliceKit_escapeXMLString(NSString *value);
 NSString *SpliceKit_buildRandomClipAssemblyFCPXML(NSArray<NSMutableDictionary *> *plan,
     NSString *projectName,
     NSString *eventName,
@@ -81,10 +87,11 @@ NSString *SpliceKit_buildRandomClipAssemblyFCPXML(NSArray<NSMutableDictionary *>
 // SpliceKitAssemblyMedia.m
 BOOL SpliceKit_mediaURLLooksAudioOnly(NSString *urlString);
 NSArray *SpliceKit_copyBrowserClipsForEvent(id event);
-NSString *SpliceKit_assemblyMediaURLForClip(SpliceKit_BrowserClipLookup *lookup, id clip, BOOL *timedOut);
+// Nil on a lookup timeout; an empty string means the clip has no URL.
+NSString *SpliceKit_assemblyMediaURLForClip(SpliceKit_BrowserClipLookup *lookup, id clip);
 id SpliceKit_findBrowserClipMatchingMediaURL(SpliceKit_BrowserClipLookup *lookup,
     NSString *mediaURL, NSString *fallbackName);
-id SpliceKit_normalizeSourceObjectForInsertion(id sourceObject, SpliceKit_BrowserClipLookup *lookup);
+id SpliceKit_assemblyOrganizerItem(id sourceObject);
 
 #pragma GCC visibility pop
 

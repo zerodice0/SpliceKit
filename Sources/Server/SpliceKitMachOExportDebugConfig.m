@@ -4,6 +4,7 @@
 //
 
 #import "SpliceKitServerInternal.h"
+#import <math.h>
 
 NSDictionary *SpliceKit_handleDebugGetConfig(NSDictionary *params) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -232,11 +233,15 @@ NSDictionary *SpliceKit_changeDebugDefaults(NSDictionary *(*handler)(NSDictionar
 static id sFramerateMonitor = nil;
 
 NSDictionary *SpliceKit_handleDebugStartFramerateMonitor(NSDictionary *params) {
-    __block NSDictionary *result = nil;
-    float interval = [params[@"interval"] floatValue];
+    NSNumber *number = SpliceKit_jsonNumber(params[@"interval"]);
+    float interval = number.floatValue;
+    if (params[@"interval"] && (!number || !isfinite(interval))) {
+        return @{@"error": @"interval must be a finite number"};
+    }
     if (interval <= 0) interval = 2.0;
 
-    dispatch_sync(dispatch_get_main_queue(), ^{
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{
         Class hmdClass = NSClassFromString(@"HMDFramerate");
         if (!hmdClass) {
             result = @{@"error": @"HMDFramerate class not found"};
@@ -274,7 +279,7 @@ NSDictionary *SpliceKit_handleDebugStartFramerateMonitor(NSDictionary *params) {
 
 NSDictionary *SpliceKit_handleDebugStopFramerateMonitor(NSDictionary *params) {
     __block NSDictionary *result = nil;
-    dispatch_sync(dispatch_get_main_queue(), ^{
+    SpliceKit_executeOnMainThread(^{
         if (!sFramerateMonitor) {
             result = @{@"status": @"ok", @"message": @"No framerate monitor running"};
             return;
@@ -285,7 +290,7 @@ NSDictionary *SpliceKit_handleDebugStopFramerateMonitor(NSDictionary *params) {
         sFramerateMonitor = nil;
         result = @{@"status": @"ok", @"message": @"Framerate monitor stopped"};
     });
-    return result;
+    return result ?: @{@"error": @"Failed to stop framerate monitor"};
 }
 
 NSDictionary *SpliceKit_handleDebugEnablePreset(NSDictionary *params) {

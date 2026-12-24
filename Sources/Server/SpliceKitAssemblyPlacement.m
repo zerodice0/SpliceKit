@@ -75,94 +75,89 @@ static BOOL SpliceKit_loadSequenceInActiveEditor(id sequence) {
     return YES;
 }
 
-static id SpliceKit_findAssemblyEvent(NSArray *events, NSString *eventName) {
-    if (![events isKindOfClass:[NSArray class]] || events.count == 0) return nil;
-    if (eventName.length == 0) return events.firstObject;
-
-    NSString *needle = [eventName lowercaseString];
-    for (id event in events) {
-        NSString *name = SpliceKit_displayNameForItem(event);
-        if (name.length > 0 && [[name lowercaseString] containsString:needle]) {
-            return event;
-        }
-    }
-    return nil;
+static BOOL SpliceKit_waitForAssemblyUI(BOOL (^check)(void)) {
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 4;
+    do {
+        __block BOOL ready = NO;
+        SpliceKit_executeOnMainThread(^{ ready = check(); });
+        if (ready) return YES;
+        [NSThread sleepForTimeInterval:0.05];
+    } while (NSProcessInfo.processInfo.systemUptime < deadline);
+    return NO;
 }
 
-static NSDictionary *SpliceKit_createNativeProjectSequence(NSString *projectName, id targetEvent) {
-    NSMutableDictionary *diag = [NSMutableDictionary dictionary];
-    diag[@"ok"] = @NO;
-
-    if (projectName.length == 0) {
-        diag[@"error"] = @"Missing project name";
-        return diag;
-    }
-    if (!targetEvent) {
-        diag[@"error"] = @"Missing target event for project creation";
-        return diag;
-    }
-
-    SEL libraryItemSel = NSSelectorFromString(@"libraryItem");
-    id eventLibraryItem = [targetEvent respondsToSelector:libraryItemSel]
-        ? ((id (*)(id, SEL))objc_msgSend)(targetEvent, libraryItemSel)
-        : targetEvent;
-    if (!eventLibraryItem) {
-        diag[@"error"] = @"Target event does not expose a library item";
-        return diag;
-    }
-
-    Class projectDocClass = objc_getClass("FFProjectDocument");
-    SEL createSel = NSSelectorFromString(@"actionNewProject:name:sequence:actionName:error:");
-    if (!projectDocClass || ![(id)projectDocClass respondsToSelector:createSel]) {
-        diag[@"error"] = @"FFProjectDocument actionNewProject:name:sequence:actionName:error: unavailable";
-        return diag;
-    }
-
-    NSError *error = nil;
-    id createdProjectClip = ((id (*)(id, SEL, id, id, id, id, NSError **))objc_msgSend)(
-        (id)projectDocClass,
-        createSel,
-        eventLibraryItem,
-        projectName,
-        nil,
-        @"SpliceKit Song Cut",
-        &error);
-    if (!createdProjectClip) {
-        diag[@"error"] = error.localizedDescription ?: @"Native project creation returned nil";
-        return diag;
-    }
-
-    __block id sequence = nil;
-    __block NSTimeInterval nextLookup = 0;
-    SpliceKit_spinUntil(4.0, ^BOOL{
-        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-        if (now < nextLookup) return NO;
-        nextLookup = now + 0.05; // A lookup can scan all open libraries.
-        sequence = SpliceKit_findSequenceNamedInActiveLibraries(projectName);
-        return sequence != nil;
+static NSDictionary *SpliceKit_createNativeProjectSequence(NSString *projectName, id library, id targetEvent) {
+    __block NSDictionary *creation = nil;
+    __block id previousSequence = nil;
+    SpliceKit_executeOnMainThread(^{
+        if (![SpliceKit_activeLibraries() containsObject:library]) {
+            creation = @{@"error": @"The target library closed before project creation"};
+            return;
+        }
+        NSArray *events = ((id (*)(id, SEL))objc_msgSend)(library, @selector(events));
+        if (![events containsObject:targetEvent]) {
+            creation = @{@"error": @"The target event is no longer in the library"};
+            return;
+        }
+        NSString *busy = SpliceKit_openEditError(targetEvent);
+        if (busy) { creation = @{@"error": busy}; return; }
+        previousSequence = SpliceKit_projectSequence(SpliceKit_findSequenceNamedInActiveLibraries(projectName));
+        SEL libraryItemSel = @selector(libraryItem);
+        id eventItem = [targetEvent respondsToSelector:libraryItemSel]
+            ? ((id (*)(id, SEL))objc_msgSend)(targetEvent, libraryItemSel) : targetEvent;
+        Class projectDoc = objc_getClass("FFProjectDocument");
+        SEL create = @selector(actionNewProject:name:sequence:actionName:error:);
+        if (!eventItem || ![projectDoc respondsToSelector:create]) {
+            creation = @{@"error": @"Final Cut Pro cannot create a project in the target event"};
+            return;
+        }
+        NSError *error = nil;
+        id project = ((id (*)(id, SEL, id, id, id, id, NSError **))objc_msgSend)(
+            projectDoc, create, eventItem, projectName, nil, @"SpliceKit Song Cut", &error);
+        creation = project ? @{@"project": project, @"eventName": SpliceKit_displayNameForItem(targetEvent)}
+                           : @{@"error": error.localizedDescription ?: @"Native project creation returned nil"};
     });
-    if (!sequence) {
-        diag[@"error"] = @"Created the native project clip, but could not resolve the backing sequence";
-        diag[@"createdObjectClass"] = NSStringFromClass([createdProjectClip class]) ?: @"";
-        return diag;
-    }
-
-    BOOL loaded = SpliceKit_loadSequenceInActiveEditor(sequence);
-    diag[@"sequence"] = sequence;
-    diag[@"sequenceHandle"] = SpliceKit_storeHandle(sequence) ?: @"";
-    diag[@"createdObjectClass"] = NSStringFromClass([createdProjectClip class]) ?: @"";
-    diag[@"eventName"] = SpliceKit_displayNameForItem(targetEvent) ?: @"";
-    diag[@"loaded"] = @(loaded);
-    diag[@"ok"] = @(loaded);
-    if (!loaded) {
-        diag[@"error"] = @"Created project but failed to load it into the active editor";
-    }
+    id project = creation[@"project"];
+    if (!project) return @{@"ok": @NO, @"error": creation[@"error"] ?: @"Could not create the native project"};
+    __block NSMutableDictionary *diag = [@{@"ok": @NO,
+        @"createdObjectClass": NSStringFromClass([project class]), @"eventName": creation[@"eventName"]} mutableCopy];
+    SpliceKit_waitForAssemblyUI(^BOOL{
+        id sequence = SpliceKit_projectSequence(project);
+        if (sequence == project || ![sequence isKindOfClass:objc_getClass("FFAnchoredSequence")]) {
+            sequence = SpliceKit_projectSequence(SpliceKit_findSequenceNamedInActiveLibraries(projectName));
+            if (sequence == previousSequence || ![SpliceKit_displayNameForItem(sequence) isEqualToString:projectName] ||
+                ![sequence respondsToSelector:@selector(library)] ||
+                ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(library)) != library) return NO;
+        }
+        BOOL loaded = SpliceKit_loadSequenceInActiveEditor(sequence);
+        diag[@"sequence"] = sequence;
+        diag[@"sequenceHandle"] = SpliceKit_storeHandle(sequence) ?: @"";
+        diag[@"loaded"] = @(loaded);
+        diag[@"ok"] = @(loaded);
+        if (!loaded) diag[@"error"] = @"Created project but failed to load it into the active editor";
+        return YES;
+    });
+    if (!diag[@"sequence"]) diag[@"error"] = @"Created the native project clip, but could not resolve the backing sequence";
     return diag;
 }
 
+static BOOL SpliceKit_assemblyTimelineIsActive(id timeline, id sequence) {
+    if (timeline != SpliceKit_getActiveTimelineModule()) return NO;
+    id current = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
+    if (current != sequence && SpliceKit_projectSequence(current) != sequence) return NO;
+    if (![timeline respondsToSelector:@selector(rootItem)]) return YES;
+    id root = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(rootItem));
+    id spine = ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject));
+    return root == spine;
+}
+
+static NSDictionary *SpliceKit_placeAssemblyMedia(id buildTimeline, id importedSequence,
+    BOOL targetCurrentTimeline, BOOL includeAudio, id sourceInsertObject, SpliceKit_CMTimeRange sourceClipRange,
+    double sourceDuration, SpliceKit_CMTime frameDuration, double frameSeconds, NSString *destinationProjectName,
+    NSArray<NSMutableDictionary *> *plan, NSDictionary *nativeProject);
+
 NSDictionary *SpliceKit_buildAssembly(const SpliceKit_AssemblyOptions *options,
     SpliceKit_AssemblyCandidates *candidates, const SpliceKit_AssemblyPlan *assemblyPlan) {
-    NSString *eventName = options->eventName;
     NSString *grid = options->grid;
     NSString *buildMode = options->buildMode;
     NSString *projectName = options->projectName;
@@ -176,7 +171,6 @@ NSDictionary *SpliceKit_buildAssembly(const SpliceKit_AssemblyOptions *options,
     id timeline = candidates->timeline;
     id sequence = candidates->sequence;
     SpliceKit_CMTime frameDuration = candidates->frameDuration;
-    NSArray<NSDictionary *> *activeVisibleEntries = candidates->activeVisibleEntries;
     NSDictionary *sourceEntry = candidates->sourceEntry;
     id sourceItem = candidates->sourceItem;
     SpliceKit_CMTimeRange sourceClipRange = candidates->sourceClipRange;
@@ -184,16 +178,13 @@ NSDictionary *SpliceKit_buildAssembly(const SpliceKit_AssemblyOptions *options,
     double sourceDuration = candidates->sourceDuration;
     NSString *sourceMediaURL = candidates->sourceMediaURL;
     id sourceInsertObject = candidates->sourceInsertObject;
-    NSArray *events = candidates->events;
     NSArray<NSMutableDictionary *> *clipPool = candidates->clipPool;
-    SpliceKit_BrowserClipLookup *browserLookup = &candidates->browserLookup;
     NSMutableArray<NSMutableDictionary *> *plan = assemblyPlan->entries;
     NSUInteger assignedClipCount = assemblyPlan->assignedClipCount;
     NSUInteger gapCount = assemblyPlan->gapCount;
 
-    NSString *destinationProjectName = targetCurrentTimeline
-        ? (SpliceKit_displayNameForItem(sequence).length > 0 ? SpliceKit_displayNameForItem(sequence) : projectName)
-        : projectName;
+    NSString *destinationProjectName = targetCurrentTimeline && candidates->sequenceName.length
+        ? candidates->sequenceName : projectName;
 
     if (dryRun) {
         return @{
@@ -247,25 +238,16 @@ NSDictionary *SpliceKit_buildAssembly(const SpliceKit_AssemblyOptions *options,
         }
     }
 
-    id targetEvent = nil;
-    NSString *targetEventName = @"";
-    if (!targetCurrentTimeline) {
-        targetEvent = SpliceKit_findAssemblyEvent((NSArray *)events, eventName);
-        if (!targetEvent) {
-            return @{@"error": @"Couldn't find a target event for project creation"};
-        }
-        targetEventName = SpliceKit_displayNameForItem(targetEvent) ?: @"SpliceKit Tests";
-    }
-    NSString *songMediaURLForBuild = sourceMediaURL.length > 0
-        ? sourceMediaURL
-        : SpliceKit_assemblyMediaURLForClip(browserLookup, sourceInsertObject, NULL);
-
+    NSString *songMediaURLForBuild = sourceMediaURL;
     if ([buildMode isEqualToString:@"fcpxml"]) {
+        if (includeAudio && !songMediaURLForBuild.length) {
+            return @{@"error": @"The selected song does not expose a media URL, so it cannot be attached in the FCPXML build"};
+        }
         NSString *fcpxmlError = nil;
         NSString *xml = SpliceKit_buildRandomClipAssemblyFCPXML(
             plan,
             destinationProjectName,
-            targetEventName,
+            candidates->targetEventName,
             frameDuration,
             includeAudio ? songMediaURLForBuild : @"",
             totalDurationFrames,
@@ -280,6 +262,10 @@ NSDictionary *SpliceKit_buildAssembly(const SpliceKit_AssemblyOptions *options,
         }) ?: @{};
         if ([importResult[@"error"] isKindOfClass:[NSString class]]) {
             return @{@"error": importResult[@"error"]};
+        }
+        if (![importResult[@"status"] isEqualToString:@"ok"] ||
+            (importResult[@"importOK"] && ![importResult[@"importOK"] boolValue])) {
+            return @{@"error": @"Final Cut Pro did not import the assembly FCPXML"};
         }
 
         return @{
@@ -328,46 +314,106 @@ NSDictionary *SpliceKit_buildAssembly(const SpliceKit_AssemblyOptions *options,
             @"eventName": @"",
             @"reusedCurrentTimeline": @YES,
         }
-        : (SpliceKit_createNativeProjectSequence(destinationProjectName, targetEvent) ?: @{});
+        : SpliceKit_createNativeProjectSequence(destinationProjectName, candidates->library, candidates->targetEvent);
     NSMutableDictionary *nativeProjectResult = [nativeProject mutableCopy];
     [nativeProjectResult removeObjectForKey:@"sequence"];
     id importedSequence = nativeProject[@"sequence"];
     BOOL loadedSequence = [nativeProject[@"loaded"] boolValue];
     __block id buildTimeline = targetCurrentTimeline ? timeline : nil;
 
-    if (targetCurrentTimeline) {
-        if (activeVisibleEntries.count > 0) {
-            return @{@"error": @"targetCurrentTimeline requires the active timeline to be empty before assembly"};
-        }
-    } else if (loadedSequence) {
-        SpliceKit_spinUntil(4.0, ^BOOL{
+    if (!targetCurrentTimeline && loadedSequence) {
+        SpliceKit_waitForAssemblyUI(^BOOL{
             id candidate = SpliceKit_getActiveTimelineModule();
             id activeSequence = [candidate respondsToSelector:@selector(sequence)]
-                ? ((id (*)(id, SEL))objc_msgSend)(candidate, @selector(sequence))
-                : nil;
-            NSString *activeName = [activeSequence respondsToSelector:@selector(displayName)]
-                ? ((id (*)(id, SEL))objc_msgSend)(activeSequence, @selector(displayName))
-                : nil;
-            if (activeSequence && (activeSequence == importedSequence ||
-                                   [activeName isEqualToString:destinationProjectName])) {
-                buildTimeline = candidate;
-                return YES;
-            }
-            return NO;
+                ? ((id (*)(id, SEL))objc_msgSend)(candidate, @selector(sequence)) : nil;
+            if (activeSequence != importedSequence && SpliceKit_projectSequence(activeSequence) != importedSequence) return NO;
+            buildTimeline = candidate;
+            return YES;
         });
     }
 
+    __block NSDictionary *result = @{@"error": @"Final Cut Pro could not start timeline placement"};
+    SpliceKit_executeOnMainThread(^{
+        result = SpliceKit_placeAssemblyMedia(buildTimeline, importedSequence, targetCurrentTimeline,
+            includeAudio, sourceInsertObject, sourceClipRange, sourceDuration, frameDuration,
+            frameSeconds, destinationProjectName, plan, nativeProject);
+    });
+    if (result[@"error"]) return result;
+    NSUInteger appliedSegments = [result[@"applied"] unsignedIntegerValue];
+    NSUInteger failedSegments = [result[@"failed"] unsignedIntegerValue];
+    BOOL songAudioInserted = [result[@"songInserted"] boolValue];
+    NSString *songAudioError = result[@"songError"];
+    NSDictionary *nativeErrors = result[@"nativeErrors"];
+
+    return @{
+        @"status": @"ok",
+        @"dryRun": @NO,
+        @"grid": grid,
+        @"projectName": destinationProjectName,
+        @"randomSeed": @(randomSeed),
+        @"segmentMinStep": @(segmentMinStep),
+        @"segmentMaxStep": @(segmentMaxStep),
+        @"allowClipReuse": @(allowClipReuse),
+        @"targetCurrentTimeline": @(targetCurrentTimeline),
+        @"source": @{
+            @"handle": SpliceKit_storeHandle(sourceItem),
+            @"name": sourceEntry[@"name"] ?: @"",
+            @"tempo": @(tempo),
+            @"duration": @(sourceDuration),
+        },
+        @"segmentCount": @(plan.count),
+        @"assignedClipCount": @(assignedClipCount),
+        @"appliedClipCount": @(appliedSegments),
+        @"failedSegmentCount": @(failedSegments),
+        @"omittedSegmentCount": @0,
+        @"gapCount": @0,
+        @"clipPoolCount": @(clipPool.count),
+        @"buildMethod": buildMode,
+        @"projectFound": @(importedSequence != nil),
+        @"projectLoaded": @(loadedSequence && buildTimeline != nil),
+        @"nativeProject": nativeProjectResult ?: @{},
+        @"nativeErrors": nativeErrors,
+        @"songAudioInserted": @(songAudioInserted),
+        @"songAudioError": songAudioError ?: @"",
+        @"projectHandle": importedSequence ? SpliceKit_storeHandle(importedSequence) : @"",
+        @"plan": plan,
+    };
+}
+
+static NSDictionary *SpliceKit_placeAssemblyMedia(id buildTimeline, id importedSequence,
+    BOOL targetCurrentTimeline, BOOL includeAudio, id sourceInsertObject, SpliceKit_CMTimeRange sourceClipRange,
+    double sourceDuration, SpliceKit_CMTime frameDuration, double frameSeconds, NSString *destinationProjectName,
+    NSArray<NSMutableDictionary *> *plan, NSDictionary *nativeProject) {
+    if (buildTimeline) {
+        if (!SpliceKit_assemblyTimelineIsActive(buildTimeline, importedSequence)) {
+            return @{@"error": @"The active project changed before beat assembly"};
+        }
+        NSString *busy = SpliceKit_openEditError(importedSequence);
+        if (busy) return @{@"error": busy};
+        if (targetCurrentTimeline) {
+            id spine = ((id (*)(id, SEL))objc_msgSend)(importedSequence, @selector(primaryObject));
+            NSArray *items = SpliceKit_mixerArrayFromContainer(
+                ((id (*)(id, SEL))objc_msgSend)(spine, @selector(containedItems)));
+            NSMutableArray *visible = [NSMutableArray array];
+            NSMutableSet *visited = [NSMutableSet set];
+            for (id item in items) {
+                SpliceKit_collectVisibleTimelineEntries(item, spine, visible, visited);
+                if (visible.count > 0) {
+                    return @{@"error": @"targetCurrentTimeline requires the active timeline to be empty before assembly"};
+                }
+            }
+        }
+    }
     NSUInteger appliedSegments = 0;
     NSUInteger failedSegments = 0;
     long long builtDurationFrames = 0;
     NSMutableDictionary *nativeErrors = [NSMutableDictionary dictionary];
 
-    if (loadedSequence && buildTimeline) {
+    if (buildTimeline) {
         NSMutableArray *segmentRanges = [NSMutableArray arrayWithCapacity:plan.count];
         NSMutableArray<NSMutableDictionary *> *segmentEntries = [NSMutableArray arrayWithCapacity:plan.count];
         for (NSMutableDictionary *entry in plan) {
-            id sourceClip = SpliceKit_normalizeSourceObjectForInsertion(
-                SpliceKit_resolveHandle(entry[@"clipHandle"]), browserLookup);
+            id sourceClip = SpliceKit_resolveHandle(entry[@"clipHandle"]);
             if (!sourceClip) {
                 entry[@"status"] = @"failed";
                 entry[@"reason"] = @"Source clip handle could not be resolved";
@@ -414,7 +460,7 @@ NSDictionary *SpliceKit_buildAssembly(const SpliceKit_AssemblyOptions *options,
 
     BOOL songAudioInserted = NO;
     NSString *songAudioError = @"";
-    if (loadedSequence && buildTimeline && includeAudio && sourceInsertObject && builtDurationFrames > 0) {
+    if (buildTimeline && includeAudio && sourceInsertObject && builtDurationFrames > 0) {
         double targetSongSeconds = MIN(sourceDuration, builtDurationFrames * frameSeconds);
         int32_t songTimescale = sourceClipRange.duration.timescale > 0
             ? sourceClipRange.duration.timescale
@@ -423,19 +469,23 @@ NSDictionary *SpliceKit_buildAssembly(const SpliceKit_AssemblyOptions *options,
         songInsertRange.duration = SpliceKit_makeCMTimeWithTimescale(targetSongSeconds, songTimescale);
 
         // Appending leaves the playhead at the end; the song connects at the start.
-        id songRange = SpliceKit_mediaRangeObject(
-            SpliceKit_normalizeSourceObjectForInsertion(sourceInsertObject, browserLookup), songInsertRange);
+        id songRange = SpliceKit_mediaRangeObject(sourceInsertObject, songInsertRange);
         CMTime zero = CMTimeMake(0, frameDuration.timescale);
-        if (!songRange) {
+        if (!SpliceKit_assemblyTimelineIsActive(buildTimeline, importedSequence)) {
+            songAudioError = @"The active project changed before the song could be connected";
+        } else if (!songRange) {
             songAudioError = @"Could not prepare the source song for insertion";
         } else if (!SpliceKit_setEditPlayhead(buildTimeline, zero) ||
-                   !SpliceKit_waitForEditPlayhead(buildTimeline, zero, 0.75)) {
+                   !SpliceKit_waitForEditPlayhead(buildTimeline, zero, 0.75) ||
+                   !SpliceKit_assemblyTimelineIsActive(buildTimeline, importedSequence)) {
             songAudioError = @"Could not move the playhead to the start for the song";
         } else {
-            songAudioError = SpliceKit_placeMediaRanges(
+            songAudioError = SpliceKit_openEditError(importedSequence) ?: SpliceKit_placeMediaRanges(
                 buildTimeline, @[songRange], SpliceKit_MediaPlacementConnect, @"audio") ?: @"";
             songAudioInserted = songAudioError.length == 0;
-            SpliceKit_setEditPlayhead(buildTimeline, zero);
+            if (SpliceKit_assemblyTimelineIsActive(buildTimeline, importedSequence)) {
+                SpliceKit_setEditPlayhead(buildTimeline, zero);
+            }
         }
     } else if (includeAudio && !sourceInsertObject) {
         songAudioError = @"Couldn't resolve the selected beat source song for native insertion";
@@ -443,37 +493,6 @@ NSDictionary *SpliceKit_buildAssembly(const SpliceKit_AssemblyOptions *options,
         songAudioError = @"No video segments were appended, so the song was not connected";
     }
 
-    return @{
-        @"status": @"ok",
-        @"dryRun": @NO,
-        @"grid": grid,
-        @"projectName": destinationProjectName,
-        @"randomSeed": @(randomSeed),
-        @"segmentMinStep": @(segmentMinStep),
-        @"segmentMaxStep": @(segmentMaxStep),
-        @"allowClipReuse": @(allowClipReuse),
-        @"targetCurrentTimeline": @(targetCurrentTimeline),
-        @"source": @{
-            @"handle": SpliceKit_storeHandle(sourceItem),
-            @"name": sourceEntry[@"name"] ?: @"",
-            @"tempo": @(tempo),
-            @"duration": @(sourceDuration),
-        },
-        @"segmentCount": @(plan.count),
-        @"assignedClipCount": @(assignedClipCount),
-        @"appliedClipCount": @(appliedSegments),
-        @"failedSegmentCount": @(failedSegments),
-        @"omittedSegmentCount": @0,
-        @"gapCount": @0,
-        @"clipPoolCount": @(clipPool.count),
-        @"buildMethod": buildMode,
-        @"projectFound": @(importedSequence != nil),
-        @"projectLoaded": @(loadedSequence && buildTimeline != nil),
-        @"nativeProject": nativeProjectResult ?: @{},
-        @"nativeErrors": nativeErrors,
-        @"songAudioInserted": @(songAudioInserted),
-        @"songAudioError": songAudioError ?: @"",
-        @"projectHandle": importedSequence ? SpliceKit_storeHandle(importedSequence) : @"",
-        @"plan": plan,
-    };
+    return @{@"applied": @(appliedSegments), @"failed": @(failedSegments), @"nativeErrors": nativeErrors,
+             @"songInserted": @(songAudioInserted), @"songError": songAudioError};
 }

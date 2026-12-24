@@ -155,6 +155,10 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
 }
 
 - (void)enterTransitionBrowseMode {
+    if (![NSThread isMainThread]) {
+        SpliceKit_executeOnMainThread(^{ [self enterTransitionBrowseMode]; });
+        return;
+    }
     // Show loading state immediately
     self.inBrowseMode = YES;
     self.allCommands = @[];
@@ -369,7 +373,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
 
             NSArray *items = r[@"effects"] ?: r[@"transitions"] ?: @[];
 
-            dispatch_async(dispatch_get_main_queue(), ^{
+            SpliceKit_executeOnMainThreadAsync(^{
                 if (items.count == 0) {
                     // No matches — show the AI result as-is
                     self.statusLabel.stringValue = [NSString stringWithFormat:

@@ -3,7 +3,8 @@
 //  Handles runtime introspection, basic method calls, object handles, and KVC properties.
 //
 
-#import "SpliceKitServerInternal.h"
+#import "SpliceKitRuntimeRPCInternal.h"
+#include <math.h>
 
 #pragma mark - Request Handlers: Runtime Introspection (system.*)
 //
@@ -72,118 +73,6 @@ NSDictionary *SpliceKit_handleSystemGetMethods(NSDictionary *params) {
         @"instanceMethodCount": @(allMethods.count),
         @"classMethodCount": @(classMethods.count)
     };
-}
-
-NSDictionary *SpliceKit_handleSystemCallMethod(NSDictionary *params) {
-    NSString *className = params[@"className"];
-    NSString *selectorName = params[@"selector"];
-    BOOL isClassMethod = [params[@"classMethod"] boolValue];
-
-    if (!className || !selectorName)
-        return @{@"error": @"className and selector required"};
-
-    Class cls = objc_getClass([className UTF8String]);
-    if (!cls) return @{@"error": [NSString stringWithFormat:@"Class %@ not found", className]};
-
-    SEL selector = NSSelectorFromString(selectorName);
-
-    __block NSDictionary *result = nil;
-
-    SpliceKit_executeOnMainThread(^{
-        @try {
-            id target = isClassMethod ? (id)cls : nil;
-
-            if (!isClassMethod) {
-                // For instance methods, we need an instance
-                // Try common singleton patterns
-                if ([cls respondsToSelector:@selector(sharedInstance)]) {
-                    target = [cls performSelector:@selector(sharedInstance)];
-                } else if ([cls respondsToSelector:@selector(shared)]) {
-                    target = [cls performSelector:@selector(shared)];
-                } else if ([cls respondsToSelector:@selector(defaultManager)]) {
-                    target = [cls performSelector:@selector(defaultManager)];
-                } else {
-                    result = @{@"error": @"Cannot get instance. Use classMethod:true or provide an instance path"};
-                    return;
-                }
-            }
-
-            if (!target) {
-                result = @{@"error": @"Target is nil"};
-                return;
-            }
-
-            if (![target respondsToSelector:selector]) {
-                result = @{@"error": [NSString stringWithFormat:@"%@ does not respond to %@",
-                                      className, selectorName]};
-                return;
-            }
-
-            // Get method signature for return type analysis
-            NSMethodSignature *sig = isClassMethod
-                ? [cls methodSignatureForSelector:selector]
-                : [target methodSignatureForSelector:selector];
-            const char *returnType = [sig methodReturnType];
-
-            id returnValue = nil;
-
-            // Handle based on return type
-            if (returnType[0] == 'v') {
-                // void return
-                ((void (*)(id, SEL))objc_msgSend)(target, selector);
-                result = @{@"result": @"void"};
-            } else if (returnType[0] == 'B' || returnType[0] == 'c') {
-                // BOOL return
-                BOOL boolResult = ((BOOL (*)(id, SEL))objc_msgSend)(target, selector);
-                result = @{@"result": @(boolResult)};
-            } else if (returnType[0] == '@') {
-                // Initializers take a +1 receiver as well as returning a +1 result.
-                switch (SpliceKit_returnOwnership(target, selector)) {
-                    case SpliceKitReturnFromInit:
-                        returnValue = ((SpliceKitInitSend)objc_msgSend)(target, selector);
-                        break;
-                    case SpliceKitReturnRetained:
-                        returnValue = ((SpliceKitRetainedSend)objc_msgSend)(target, selector);
-                        break;
-                    case SpliceKitReturnUnretained:
-                        returnValue = ((id (*)(id, SEL))objc_msgSend)(target, selector);
-                        break;
-                }
-                if (returnValue) {
-                    result = @{
-                        @"result": [returnValue description] ?: @"<nil description>",
-                        @"class": NSStringFromClass([returnValue class])
-                    };
-                } else {
-                    result = @{@"result": [NSNull null]};
-                }
-            } else if (returnType[0] == 'q' || returnType[0] == 'i' || returnType[0] == 'l') {
-                // Integer return
-                long long intResult = ((long long (*)(id, SEL))objc_msgSend)(target, selector);
-                result = @{@"result": @(intResult)};
-            } else if (returnType[0] == 'd') {
-                // Double return
-                double dblResult = ((double (*)(id, SEL))objc_msgSend)(target, selector);
-                result = @{@"result": @(dblResult)};
-            } else if (returnType[0] == 'f') {
-                // Float return — must use float cast (x86_64 ABI returns float in XMM0[31:0])
-                float fltResult = ((float (*)(id, SEL))objc_msgSend)(target, selector);
-                result = @{@"result": @(fltResult)};
-            } else {
-                // Unknown type
-                ((void (*)(id, SEL))objc_msgSend)(target, selector);
-                result = @{@"result": @"<unknown return type>",
-                           @"returnType": @(returnType)};
-            }
-        } @catch (NSException *exception) {
-            result = @{
-                @"error": [NSString stringWithFormat:@"Exception: %@ - %@",
-                           exception.name, exception.reason]
-            };
-        }
-    });
-
-    return result;
 }
 
 NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
@@ -327,22 +216,30 @@ NSDictionary *SpliceKit_handleSystemGetIvars(NSDictionary *params) {
 
 #pragma mark - Object Handlers
 NSDictionary *SpliceKit_handleObjectGet(NSDictionary *params) {
-    NSString *handle = params[@"handle"];
-    if (!handle) return @{@"error": @"handle required"};
-    id obj = SpliceKit_resolveHandle(handle);
-    if (!obj) return @{@"error": [NSString stringWithFormat:@"Handle not found: %@", handle]};
-    return @{@"handle": handle, @"class": NSStringFromClass([obj class]),
-             @"description": [[obj description] substringToIndex:
-                 MIN((NSUInteger)500, [[obj description] length])], @"valid": @YES};
+    NSString *handle = SpliceKit_jsonString(params[@"handle"]);
+    if (!handle.length) return @{@"error": @"handle required"};
+
+    __block NSDictionary *result = @{@"error": @"Final Cut Pro did not read the handle"};
+    SpliceKit_executeOnMainThread(^{
+        id obj = SpliceKit_resolveHandle(handle);
+        result = obj ? @{@"handle": handle, @"class": SpliceKit_runtimeClassName(obj),
+                         @"description": SpliceKit_runtimeDescription(obj, 500) ?: @"", @"valid": @YES} :
+            @{@"error": [NSString stringWithFormat:@"Handle not found: %@", handle]};
+    });
+    return result;
 }
 
 NSDictionary *SpliceKit_handleObjectRelease(NSDictionary *params) {
-    if ([params[@"all"] boolValue]) {
-        return @{@"released": @(SpliceKit_clearHandles())};
-    }
-    NSString *handle = params[@"handle"];
-    if (!handle) return @{@"error": @"handle or all:true required"};
-    return @{@"handle": handle, @"released": @(SpliceKit_removeHandle(handle))};
+    BOOL all = [params[@"all"] boolValue];
+    NSString *handle = SpliceKit_jsonString(params[@"handle"]);
+    if (!all && !handle.length) return @{@"error": @"handle or all:true required"};
+
+    __block NSDictionary *result = @{@"error": @"Final Cut Pro did not release the handle"};
+    SpliceKit_executeOnMainThread(^{
+        result = all ? @{@"released": @(SpliceKit_clearHandles())} :
+            @{@"handle": handle, @"released": @(SpliceKit_removeHandle(handle))};
+    });
+    return result;
 }
 
 NSDictionary *SpliceKit_handleObjectList(NSDictionary *params) {
@@ -356,30 +253,31 @@ NSDictionary *SpliceKit_handleObjectList(NSDictionary *params) {
 // exploring FCP's object graph interactively.
 //
 NSDictionary *SpliceKit_handleGetProperty(NSDictionary *params) {
-    NSString *handle = params[@"handle"];
-    NSString *key = params[@"key"];
+    NSString *handle = SpliceKit_jsonString(params[@"handle"]);
+    NSString *key = SpliceKit_jsonString(params[@"key"]);
     BOOL returnHandle = [params[@"returnHandle"] boolValue];
-    if (!handle || !key) return @{@"error": @"handle and key required"};
+    if (!handle.length || !key.length) return @{@"error": @"handle and key required"};
 
-    __block NSDictionary *result = nil;
+    __block NSDictionary *result = @{@"error": @"Final Cut Pro did not read the property"};
     SpliceKit_executeOnMainThread(^{
         @try {
             id obj = SpliceKit_resolveHandle(handle);
             if (!obj) { result = @{@"error": @"Handle not found"}; return; }
+            if (!SpliceKit_runtimeResponds(obj, @selector(valueForKey:))) {
+                result = @{@"error": @"Target does not support Key-Value Coding"};
+                return;
+            }
 
             id value = [obj valueForKey:key];
             if (!value) {
                 result = @{@"key": key, @"result": [NSNull null]};
             } else if (returnHandle) {
                 NSString *h = SpliceKit_storeHandle(value);
-                result = @{@"key": key, @"handle": h,
-                           @"class": NSStringFromClass([value class]),
-                           @"description": [[value description] substringToIndex:
-                               MIN((NSUInteger)500, [[value description] length])]};
+                result = @{@"key": key, @"handle": h, @"class": SpliceKit_runtimeClassName(value),
+                           @"description": SpliceKit_runtimeDescription(value, 500) ?: @""};
             } else {
-                result = @{@"key": key, @"result": [[value description] substringToIndex:
-                               MIN((NSUInteger)2000, [[value description] length])],
-                           @"class": NSStringFromClass([value class])};
+                result = @{@"key": key, @"result": SpliceKit_runtimeDescription(value, 2000) ?: @"",
+                           @"class": SpliceKit_runtimeClassName(value)};
             }
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"KVC error: %@", e.reason]};
@@ -388,27 +286,176 @@ NSDictionary *SpliceKit_handleGetProperty(NSDictionary *params) {
     return result;
 }
 
-NSDictionary *SpliceKit_handleSetProperty(NSDictionary *params) {
-    NSString *handle = params[@"handle"];
-    NSString *key = params[@"key"];
-    if (!handle || !key) return @{@"error": @"handle and key required"};
+static BOOL SpliceKit_decodeKVCValue(NSDictionary *spec, id *value) {
+    NSString *type = spec[@"type"] ? SpliceKit_jsonString(spec[@"type"]) : @"string";
+    id raw = spec[@"value"];
+    if ([type isEqualToString:@"nil"]) return YES;
+    if ([type isEqualToString:@"string"]) {
+        *value = SpliceKit_jsonString(raw);
+        return *value != nil;
+    }
+    if ([type isEqualToString:@"handle"]) {
+        *value = SpliceKit_resolveHandle(SpliceKit_jsonString(raw));
+        return *value != nil;
+    }
+    NSNumber *number = SpliceKit_jsonNumber(raw);
+    if (!number) return NO;
+    if ([type isEqualToString:@"int"]) {
+        NSNumber *integer = @(number.longLongValue);
+        if ([number compare:integer] != NSOrderedSame) integer = @(number.unsignedLongLongValue);
+        if ([number compare:integer] != NSOrderedSame) return NO;
+        *value = integer;
+    } else if ([type isEqualToString:@"double"]) {
+        *value = @(number.doubleValue);
+    } else if ([type isEqualToString:@"bool"]) {
+        *value = @(number.boolValue);
+    } else {
+        return NO;
+    }
+    return YES;
+}
 
-    __block NSDictionary *result = nil;
+static BOOL SpliceKit_kvcValueMatchesType(id value, const char *encoding) {
+    const char *type = SpliceKit_runtimeType(encoding);
+    if (*type == '@') {
+        if (!value) return YES;
+        if (type[1] == '?') return SpliceKit_runtimeIsKindOfClass(value, objc_lookUpClass("NSBlock"));
+        if (type[1] == '"') {
+            const char *name = type + 2;
+            size_t length = strcspn(name, "<\"");
+            if (length) {
+                NSString *className = [[NSString alloc] initWithBytes:name length:length encoding:NSUTF8StringEncoding];
+                if (!SpliceKit_runtimeIsKindOfClass(value, NSClassFromString(className))) return NO;
+            }
+        }
+        return YES;
+    }
+    if (*type == '#') return !value || object_isClass(value);
+    if (*type && strchr("BcCsSiIlLqQfdD", *type)) {
+        return SpliceKit_runtimeIsKindOfClass(value, [NSNumber class]) && isfinite([value doubleValue]);
+    }
+    if (*type == '{' && SpliceKit_runtimeIsKindOfClass(value, [NSValue class])) {
+        return strcmp([value objCType], type) == 0;
+    }
+    return NO;
+}
+
+static BOOL SpliceKit_kvcCanSetValue(id obj, NSString *key, id value, BOOL modelObject) {
+    Class cls = object_getClass(obj);
+    objc_property_t property = class_getProperty(cls, key.UTF8String);
+    BOOL declared = NO;
+    if (property) {
+        char *type = property_copyAttributeValue(property, "T");
+        if (type) {
+            BOOL matches = SpliceKit_kvcValueMatchesType(value, type);
+            declared = strcmp(SpliceKit_runtimeType(type), "@") != 0;
+            free(type);
+            if (!matches) return NO;
+        }
+    }
+
+    NSString *capitalized = [[[key substringToIndex:1] uppercaseString]
+        stringByAppendingString:[key substringFromIndex:1]];
+    SEL setter = NSSelectorFromString([NSString stringWithFormat:@"set%@:", capitalized]);
+    Method method = class_getInstanceMethod(cls, setter);
+    if (!method) {
+        setter = NSSelectorFromString([NSString stringWithFormat:@"_set%@:", capitalized]);
+        method = class_getInstanceMethod(cls, setter);
+    }
+    if (method) {
+        if (method_getNumberOfArguments(method) != 3) return NO;
+        char *type = method_copyArgumentType(method, 2);
+        BOOL matches = type && SpliceKit_kvcValueMatchesType(value, type);
+        BOOL untypedObject = type && strcmp(SpliceKit_runtimeType(type), "@") == 0;
+        free(type);
+        if (!matches) return NO;
+        if (declared || !untypedObject) return YES;
+    } else if (SpliceKit_runtimeResponds(cls, @selector(accessInstanceVariablesDirectly)) &&
+               ![cls accessInstanceVariablesDirectly]) {
+        return declared || !modelObject;
+    }
+
+    // Method encodings often erase an object's class; KVC's backing ivar can still declare it.
+    for (NSString *name in @[[@"_" stringByAppendingString:key],
+                             [@"_is" stringByAppendingString:capitalized],
+                             key, [@"is" stringByAppendingString:capitalized]]) {
+        Ivar ivar = class_getInstanceVariable(cls, name.UTF8String);
+        if (ivar) return SpliceKit_kvcValueMatchesType(value, ivar_getTypeEncoding(ivar));
+    }
+    return property || !modelObject;
+}
+
+static BOOL SpliceKit_isKVCModelObject(id obj) {
+    return SpliceKit_runtimeIsKindOfClass(obj, objc_lookUpClass("FFBaseDSObject")) ||
+        SpliceKit_runtimeIsKindOfClass(obj, objc_lookUpClass("FFLibraryItem")) ||
+        SpliceKit_runtimeIsKindOfClass(obj, objc_lookUpClass("FFLibrary"));
+}
+
+static NSString *SpliceKit_setKVCModelProperty(id obj, NSString *key, id value) {
+    NSString *(^writeValue)(void) = ^NSString *{
+        [obj setValue:value forKey:key];
+        return nil;
+    };
+    NSString *name = @"Set Property";
+    id sequence = nil;
+    if (SpliceKit_runtimeIsKindOfClass(obj, objc_lookUpClass("FFAnchoredSequence"))) {
+        sequence = obj;
+    } else if (SpliceKit_runtimeIsKindOfClass(obj, objc_lookUpClass("FFAnchoredObject"))) {
+        sequence = SpliceKit_runtimeObjectGetter(obj, @selector(sequence));
+    }
+    id owner = sequence ?: obj;
+    if (sequence) {
+        id active = SpliceKit_runtimeObjectGetter(SpliceKit_getActiveTimelineModule(), @selector(sequence));
+        if (active == sequence) {
+            return SpliceKit_performTimelineEdit(name, ^NSString *(id timeline, id current, id root) {
+                return current == sequence ? writeValue() : @"Active project changed";
+            });
+        }
+    } else if (SpliceKit_runtimeIsKindOfClass(obj, objc_lookUpClass("FFEffect"))) {
+        owner = SpliceKit_runtimeObjectGetter(obj, @selector(effectStack));
+    }
+
+    // Libraries and detached objects have no native edit to join.
+    if (!SpliceKit_runtimeObjectGetter(owner, @selector(library)) ||
+        !SpliceKit_runtimeResponds(owner, @selector(actionBegin:animationHint:deferUpdates:))) {
+        return writeValue();
+    }
+    return SpliceKit_performLibraryEdit(owner, name, writeValue);
+}
+
+NSDictionary *SpliceKit_handleSetProperty(NSDictionary *params) {
+    NSString *handle = SpliceKit_jsonString(params[@"handle"]);
+    NSString *key = SpliceKit_jsonString(params[@"key"]);
+    if (!handle.length || !key.length) return @{@"error": @"handle and key required"};
+    NSDictionary *spec = params[@"value"];
+    if (![spec isKindOfClass:[NSDictionary class]]) return @{@"error": @"value must be a typed object"};
+
+    __block NSDictionary *result = @{@"error": @"Final Cut Pro did not set the property"};
     SpliceKit_executeOnMainThread(^{
         @try {
             id obj = SpliceKit_resolveHandle(handle);
             if (!obj) { result = @{@"error": @"Handle not found"}; return; }
+            if (!SpliceKit_runtimeResponds(obj, @selector(setValue:forKey:))) {
+                result = @{@"error": @"Target does not support Key-Value Coding"};
+                return;
+            }
 
-            NSDictionary *valSpec = params[@"value"];
-            NSString *type = valSpec[@"type"] ?: @"string";
             id value = nil;
-            if ([type isEqualToString:@"string"]) value = valSpec[@"value"];
-            else if ([type isEqualToString:@"int"]) value = @([valSpec[@"value"] longLongValue]);
-            else if ([type isEqualToString:@"double"]) value = @([valSpec[@"value"] doubleValue]);
-            else if ([type isEqualToString:@"bool"]) value = @([valSpec[@"value"] boolValue]);
-            else if ([type isEqualToString:@"nil"]) value = nil;
-
-            [obj setValue:value forKey:key];
+            if (!SpliceKit_decodeKVCValue(spec, &value)) {
+                result = @{@"error": @"Invalid property value, unknown type, or missing handle"};
+                return;
+            }
+            BOOL isModel = SpliceKit_isKVCModelObject(obj);
+            if (!SpliceKit_kvcCanSetValue(obj, key, value, isModel)) {
+                result = @{@"error": [NSString stringWithFormat:@"Refusing value for %@: incompatible or undeclared property type", key]};
+                return;
+            }
+            if (isModel) {
+                NSString *error = SpliceKit_setKVCModelProperty(obj, key, value);
+                if (error) { result = @{@"error": error}; return; }
+            } else {
+                [obj setValue:value forKey:key];
+            }
             result = @{@"key": key, @"status": @"ok",
                        @"warning": @"Direct KVC may bypass undo. Use action pattern for undoable edits."};
         } @catch (NSException *e) {

@@ -1,5 +1,6 @@
 #import "../../Sources/SpliceKitPluginV2.h"
 #import "../../Sources/SpliceKitPlugins.h"
+#import "../../Sources/SpliceKitPluginRegistry.h"
 #import "FixtureAPI.h"
 #import <CoreFoundation/CoreFoundation.h>
 #import <dlfcn.h>
@@ -186,8 +187,37 @@ static void Status(void) {
     CHECK([whileAbsent isEqual:receipt]);
     CHECK(Constructors() == constructors && [snapshot()[@"initializations"] unsignedIntValue] == 1);
     NSError *error = nil;
-    CHECK(SpliceKitV2LoadLegacy([root stringByAppendingPathComponent:@"fixture2.dylib"], @"legacy.status", nil, &error));
+    NSString *legacyPath = [root stringByAppendingPathComponent:@"fixture2.dylib"];
+    __block void (*registerLegacy)(NSString *);
+    CHECK(SpliceKitV2LoadLegacy(legacyPath, @"legacy.status", ^BOOL(void *image) {
+        registerLegacy = dlsym(image, "FixtureRegisterLegacyMethod");
+        CHECK(registerLegacy);
+        registerLegacy(@"legacy.status.initial");
+        return YES;
+    }, &error));
     CHECK(StatusError(RegistryStatus(@"legacy.status")) == SpliceKitPluginNotInstalledV2);
+    registerLegacy(@"legacy.status.late");
+    registerLegacy(@"legacy.status.replaced");
+    SpliceKitMethodHandler replacement = ^NSDictionary *(NSDictionary *params) { return @{@"replacement": @YES}; };
+    CHECK(SpliceKit_registerOwnedPluginMethod(@"legacy.status.replaced", replacement, @{}));
+    for (NSString *method in @[@"legacy.status.initial", @"legacy.status.late"]) {
+        BOOL handled = NO;
+        CHECK([SpliceKit_dispatchPluginRequest(@{@"method": method}, &handled)[@"result"][@"kind"] isEqual:@2]);
+        CHECK(handled);
+    }
+    CHECK(!SpliceKitV2DebugLoad(@{@"action": @"unload", @"path": legacyPath})[@"error"]);
+    CHECK(![SpliceKitV2DebugLoad(@{@"action": @"list"})[@"plugins"] containsObject:legacyPath]);
+    CHECK(SpliceKitV2DebugLoad(@{@"action": @"load", @"path": legacyPath})[@"error"]);
+    void *retained = dlopen(legacyPath.fileSystemRepresentation, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL);
+    CHECK(retained);
+    registerLegacy(@"legacy.status.late");
+    for (NSString *method in @[@"legacy.status.initial", @"legacy.status.late"]) {
+        BOOL handled = YES;
+        CHECK(!SpliceKit_dispatchPluginRequest(@{@"method": method}, &handled) && !handled);
+    }
+    BOOL handled = NO;
+    CHECK([SpliceKit_dispatchPluginRequest(@{@"method": @"legacy.status.replaced"}, &handled)[@"result"][@"replacement"] boolValue]);
+    CHECK(handled && dlclose(retained) == 0);
     CHECK(!SpliceKitPluginInstallPinnedV2([root stringByAppendingPathComponent:@"fixture3.dylib"], @"failed.status", root, &error));
     CHECK(error.code == SpliceKitPluginInitErrorV2);
     CHECK(StatusError(RegistryStatus(@"failed.status")) == SpliceKitPluginNotInstalledV2);
@@ -217,7 +247,7 @@ static void Status(void) {
     CHECK([snapshot()[@"initializations"] unsignedIntValue] == 1);
     SpliceKitV2CloseAllConnections(); MainFence();
     CHECK(StatusError(RegistryStatus(@"status.one")) == SpliceKitPluginNotInstalledV2);
-    checks = 9;
+    checks = 10;
 }
 static void Contexts(void) {
     Install(); Endpoint *a = Open(); Endpoint *b = Open();

@@ -7,74 +7,25 @@
 
 // ---------- 3. flexmusic.getTiming ----------
 NSDictionary *SpliceKit_handleFlexMusicGetTiming(NSDictionary *params) {
-    NSString *songUID = params[@"songUID"];
-    NSString *handle = params[@"handle"];
-    NSNumber *durationSecondsNum = params[@"durationSeconds"];
-    if (!songUID && !handle) return @{@"error": @"songUID or handle parameter required"};
-    if (!durationSecondsNum) return @{@"error": @"durationSeconds parameter required"};
-
-    double durationSeconds = [durationSecondsNum doubleValue];
+    NSString *songUID = SpliceKit_jsonString(params[@"songUID"]);
+    NSString *handle = SpliceKit_jsonString(params[@"handle"]);
+    if (!songUID.length && !handle.length) return @{@"error": @"songUID or handle parameter required"};
+    double durationSeconds = SpliceKit_jsonNumber(params[@"durationSeconds"]).doubleValue;
+    NSString *durationError = SpliceKit_flexMusicDurationError(durationSeconds);
+    if (durationError) return @{@"error": durationError};
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
         @try {
-            // Resolve song
-            id song = nil;
-            if (handle) {
-                song = SpliceKit_resolveHandle(handle);
-            }
-            if (!song && songUID) {
-                id library = SpliceKit_getFlexMusicLibrary();
-                if (library) {
-                    SEL forUIDSel = NSSelectorFromString(@"songForUID:");
-                    if ([library respondsToSelector:forUIDSel]) {
-                        song = ((id (*)(id, SEL, id))objc_msgSend)(library, forUIDSel, songUID);
-                    }
-                }
-            }
-            if (!song) {
-                result = @{@"error": @"Song not found"};
-                return;
-            }
+            id song = SpliceKit_resolveFlexMusicSong(handle, songUID);
+            if (!song) { result = @{@"error": @"Song not found"}; return; }
 
-            SpliceKit_CMTime durTime = SpliceKit_cmtimeFromSeconds(durationSeconds);
-
-            // Get options for duration - try FFAnchoredFlexMusicObject first
-            id options = nil;
-            Class ffFlexObj = objc_getClass("FFAnchoredFlexMusicObject");
-            if (ffFlexObj) {
-                SEL optSel = NSSelectorFromString(@"optionsForDuration:");
-                if ([ffFlexObj respondsToSelector:optSel]) {
-                    options = ((id (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(
-                        (id)ffFlexObj, optSel, durTime);
-                }
-            }
-            if (!options) {
-                // Build options manually
-                NSMutableDictionary *opts = [NSMutableDictionary dictionary];
-                // Look up option constants via dlsym
-                NSString *loopOpt = SpliceKit_flexMusicConstant("FMSong_Option_LoopSongForLongDurations");
-                NSString *outroOpt = SpliceKit_flexMusicConstant("FMSong_Option_OutroCanBeShortened");
-                if (loopOpt) opts[loopOpt] = @YES;
-                if (outroOpt) opts[outroOpt] = @YES;
-                options = opts;
-            }
-
-            // Get rendition
-            id rendition = nil;
-            SEL rendSel = NSSelectorFromString(@"renditionForDuration:withOptions:");
-            if ([song respondsToSelector:rendSel]) {
-                rendition = ((id (*)(id, SEL, SpliceKit_CMTime, id))objc_msgSend)(
-                    song, rendSel, durTime, options);
-            }
-            if (!rendition) {
-                // Try simpler renditionForDuration:
-                SEL rendSel2 = NSSelectorFromString(@"renditionForDuration:");
-                if ([song respondsToSelector:rendSel2]) {
-                    rendition = ((id (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(
-                        song, rendSel2, durTime);
-                }
-            }
+            NSMutableDictionary *options = [NSMutableDictionary dictionary];
+            NSString *loop = SpliceKit_flexMusicConstant("FMSong_Option_LoopSongForLongDurations");
+            NSString *outro = SpliceKit_flexMusicConstant("FMSong_Option_OutroCanBeShortened");
+            if (loop) options[loop] = @YES;
+            if (outro) options[outro] = @YES;
+            id rendition = SpliceKit_flexMusicRendition(song, durationSeconds, options);
             if (!rendition) {
                 result = @{@"error": @"Could not get rendition for specified duration"};
                 return;
@@ -85,12 +36,7 @@ NSDictionary *SpliceKit_handleFlexMusicGetTiming(NSDictionary *params) {
             timing[@"renditionHandle"] = rendHandle;
             timing[@"renditionClass"] = NSStringFromClass([rendition class]);
 
-            // Get fitted duration from rendition
-            SEL rendDurSel = NSSelectorFromString(@"duration");
-            if ([rendition respondsToSelector:rendDurSel]) {
-                SpliceKit_CMTime rd = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(rendition, rendDurSel);
-                timing[@"fittedDurationSeconds"] = @(SpliceKit_cmtimeToSeconds(rd));
-            }
+            timing[@"fittedDurationSeconds"] = @(SpliceKit_flexMusicFittedSeconds(rendition, durationSeconds));
 
             // Extract timed metadata using identifier constants
             NSString *beatId = SpliceKit_flexMusicConstant("FMTimedMetadataIdentifierBeat");
@@ -132,7 +78,7 @@ NSDictionary *SpliceKit_handleFlexMusicGetTiming(NSDictionary *params) {
                     if ([ffTimingClass instancesRespondToSelector:initRendSel]) {
                         // Full range
                         SpliceKit_CMTime start = {0, 600, 1, 0};
-                        SpliceKit_CMTimeRange fullRange = {start, durTime};
+                        SpliceKit_CMTimeRange fullRange = {start, SpliceKit_cmtimeFromSeconds(durationSeconds)};
 
                         id tmObj = ((id (*)(id, SEL))objc_msgSend)((id)ffTimingClass, @selector(alloc));
                         tmObj = ((id (*)(id, SEL, id, SpliceKit_CMTimeRange))objc_msgSend)(

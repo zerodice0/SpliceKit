@@ -298,15 +298,6 @@
 
 - (NSDictionary *)statusSnapshot {
     BOOL nativeViewerVisible = SKIPNativeFCP360ViewerIsVisible();
-    if (!nativeViewerVisible && self.nativeViewerRestoreState) {
-        SKIPSetNativeFCP360ProjectionPatchEnabled(NO);
-        NSDictionary *restoreStatus = SKIPRestoreNativeFCP360State(self.nativeViewerRestoreState, @"nativeViewerClosed");
-        NSMutableDictionary *updatedStatus = [self.lastNativeViewerStatus mutableCopy] ?: [NSMutableDictionary dictionary];
-        updatedStatus[@"restore"] = restoreStatus ?: @{};
-        updatedStatus[@"visible"] = @NO;
-        self.lastNativeViewerStatus = [updatedStatus copy];
-        self.nativeViewerRestoreState = nil;
-    }
     return @{
         @"visible": @(self.isVisible),
         @"viewerVisible": @(self.isViewerVisible),

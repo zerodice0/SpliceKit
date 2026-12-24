@@ -11,7 +11,6 @@
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <sys/clonefile.h>
-#import <sys/mman.h>
 #import <sys/stat.h>
 #import <fcntl.h>
 #import <unistd.h>
@@ -35,11 +34,10 @@
 @property (nonatomic, assign) BOOL imported;
 @property (nonatomic, assign) BOOL timelineInserted;
 @property (nonatomic, assign) BOOL transcoded;
-@property (nonatomic, assign) BOOL cancelled;
+@property (atomic, assign) BOOL cancelled;
 @property (nonatomic, assign) BOOL highestQuality;
 @property (nonatomic, strong) NSDate *createdAt;
 @property (nonatomic, strong) NSDate *updatedAt;
-@property (nonatomic, strong) NSTask *resolverTask;
 @property (nonatomic, strong) NSURLSessionDownloadTask *downloadTask;
 @property (nonatomic, strong) AVAssetExportSession *exportSession;
 @property (nonatomic) dispatch_semaphore_t completionSemaphore;
@@ -85,6 +83,7 @@ typedef void (^SpliceKitURLImportResolverCompletionBlock)(NSURL *downloadURL,
 - (NSString *)normalizedDirectory;
 - (void)updateJob:(SpliceKitURLImportJob *)job state:(NSString *)state message:(NSString *)message progress:(double)progress;
 - (void)finishJob:(SpliceKitURLImportJob *)job success:(BOOL)success state:(NSString *)state message:(NSString *)message error:(NSString *)errorMessage;
+- (void)failJob:(SpliceKitURLImportJob *)job exception:(NSException *)exception;
 @end
 
 @interface SpliceKitURLImportService (Download)
@@ -101,6 +100,7 @@ typedef void (^SpliceKitURLImportResolverCompletionBlock)(NSURL *downloadURL,
 
 @interface SpliceKitURLImportService (NormalizationInspection)
 - (NSDictionary *)inspectMediaAtPath:(NSString *)path;
+- (NSDictionary *)inspectLocalMediaAtPath:(NSString *)path;
 @end
 
 @interface SpliceKitURLImportService (FinalCut)
@@ -125,7 +125,7 @@ NSString *SpliceKitURLImportNormalizeURLString(id value);
 NSString *SpliceKitURLImportSanitizeFilename(NSString *input);
 NSString *SpliceKitURLImportSharedDownloadsDirectory(void);
 NSString *SpliceKitURLImportSharedNormalizedDirectory(void);
-BOOL SpliceKitURLImportPathIsWithinDirectory(NSString *path, NSString *directory);
+NSString *SpliceKitURLImportNormalizedDirectoryPath(void);
 NSString *SpliceKitURLImportUniquePathForFilename(NSString *filename, NSString *directory);
 NSString *SpliceKitURLImportStringFromData(NSData *data);
 
@@ -133,17 +133,24 @@ NSString *SpliceKitURLImportStringFromData(NSData *data);
 NSString *SpliceKitURLImportYTDLPPath(void);
 NSString *SpliceKitURLImportFFmpegPath(void);
 NSString *SpliceKitURLImportFFprobePath(void);
+NSData *SpliceKitURLImportRunTool(NSString *path, NSArray<NSString *> *arguments,
+    NSTimeInterval timeout, BOOL timeoutOnIdle, SpliceKitURLImportJob *job, void (^consumeOutput)(NSData *),
+    NSString **outError);
 
 // SpliceKitURLImportNormalization.m
 BOOL SpliceKitURLImportNormalizationModeUsesStreamCopy(NSString *mode);
-BOOL SpliceKitURLImportNormalizationModeNeedsTimestampRewrite(NSString *mode);
-NSString *SpliceKitURLImportOutputExtensionForNormalizationMode(NSString *mode);
+NSArray<NSString *> *SpliceKitURLImportRemuxArguments(NSString *source, NSString *output, NSDictionary *info);
 
 // SpliceKitURLImportLocalMedia.m
-NSURL *SpliceKitURLImportMaybeRewriteLocalFileURL(NSURL *fileURL,
-    NSString **outError);
+BOOL SpliceKitURLImportPlanLocalURLs(NSArray *urls, NSDictionary<NSURL *, NSURL *> **outReady);
+void SpliceKitURLImportWithPreparedURLs(NSDictionary<NSURL *, NSURL *> *ready, dispatch_block_t work);
+BOOL SpliceKitURLImportIsResuming(void);
+NSDictionary<NSURL *, NSURL *> *SpliceKitURLImportFreshRewrites(NSDictionary<NSURL *, NSURL *> *map);
+NSDictionary<NSURL *, NSURL *> *SpliceKitURLImportPrepareLocalURLs(NSArray *urls, NSString **outError);
 
 // SpliceKitURLImportHooksFileImporter.m
+void SpliceKitURLImportPrepareWithProgress(NSArray *urls, NSWindow *window,
+    NSString *(^resume)(NSDictionary<NSURL *, NSURL *> *));
 void SpliceKitURLImport_installFileImporterHooks(void);
 
 #pragma GCC visibility pop

@@ -24,9 +24,14 @@
 
 - (NSArray<SpliceKitTranscriptWord *> *)normalizedCaptionWordsFromWords:(NSArray<SpliceKitTranscriptWord *> *)words
                                                                  context:(NSString *)context {
+    return [self normalizedCaptionWordsFromWords:words frameDuration:[self captionFrameDurationSeconds] context:context];
+}
+
+- (NSArray<SpliceKitTranscriptWord *> *)normalizedCaptionWordsFromWords:(NSArray<SpliceKitTranscriptWord *> *)words
+                                                           frameDuration:(double)frameDuration context:(NSString *)context {
     if (words.count == 0) return @[];
 
-    double minDuration = MAX([self captionFrameDurationSeconds], 0.001);
+    double minDuration = MAX(frameDuration, 0.001);
     NSCharacterSet *trimSet = [NSCharacterSet whitespaceAndNewlineCharacterSet];
     NSMutableArray<SpliceKitTranscriptWord *> *validWords = [NSMutableArray arrayWithCapacity:words.count];
 
@@ -42,7 +47,7 @@
             continue;
         }
 
-        NSString *trimmedText = [word.text ?: @"" stringByTrimmingCharactersInSet:trimSet];
+        NSString *trimmedText = [SpliceKit_jsonString(word.text) stringByTrimmingCharactersInSet:trimSet];
         if (trimmedText.length == 0) {
             droppedWords++;
             continue;
@@ -73,7 +78,8 @@
             repairedDurations++;
         }
 
-        if (!isfinite(end) || end <= start) {
+        // Keep manual timings representable on the timeline's 32-bit timescale.
+        if (!isfinite(end) || end <= start || end >= INT32_MAX) {
             droppedWords++;
             continue;
         }
@@ -173,54 +179,34 @@
 
 - (void)setWordsManually:(NSArray<NSDictionary *> *)wordDicts {
     NSMutableArray<SpliceKitTranscriptWord *> *words = [NSMutableArray arrayWithCapacity:wordDicts.count];
-    for (NSUInteger i = 0; i < wordDicts.count; i++) {
-        NSDictionary *d = wordDicts[i];
-        if (![d isKindOfClass:[NSDictionary class]]) continue;
-        SpliceKitTranscriptWord *w = [[SpliceKitTranscriptWord alloc] init];
-        w.text = d[@"text"] ?: d[@"word"] ?: @"";
-        w.startTime = [d[@"startTime"] doubleValue];
-        double explicitEnd = d[@"endTime"] ? [d[@"endTime"] doubleValue] : NAN;
-        double duration = [d[@"duration"] doubleValue];
-        if ((!isfinite(duration) || duration <= 0) && isfinite(explicitEnd) && explicitEnd > w.startTime) {
-            duration = explicitEnd - w.startTime;
-        }
-        w.duration = duration;
-        w.endTime = isfinite(explicitEnd) && explicitEnd > w.startTime ? explicitEnd : (w.startTime + duration);
-        w.confidence = d[@"confidence"] ? [d[@"confidence"] doubleValue] : 1.0;
-        w.wordIndex = i;
-        w.speaker = d[@"speaker"] ?: @"Unknown";
-        w.clipHandle = d[@"clipHandle"];
-        w.clipTimelineStart = [d[@"clipTimelineStart"] doubleValue];
-        w.sourceMediaOffset = [d[@"sourceMediaOffset"] doubleValue];
-        w.sourceMediaTime = [d[@"sourceMediaTime"] doubleValue];
-        w.sourceMediaPath = d[@"sourceMediaPath"];
-        [words addObject:w];
+    for (NSDictionary *dict in wordDicts) {
+        SpliceKitTranscriptWord *word = SpliceKitCaption_transcriptWordFromDictionary(dict);
+        if (!word) continue;
+        if (!dict[@"confidence"]) word.confidence = 1;
+        [words addObject:word];
     }
 
-    NSArray<SpliceKitTranscriptWord *> *normalizedWords =
-        [self normalizedCaptionWordsFromWords:words context:@"Manual caption words"];
-    @synchronized (self.mutableWords) {
-        [self.mutableWords removeAllObjects];
-        [self.mutableWords addObjectsFromArray:normalizedWords];
-    }
+    NSArray *normalizedWords = [self normalizedCaptionWordsFromWords:words context:@"Manual caption words"];
+    [self supersedeCaptionTranscription];
+    self.captionWords = normalizedWords;
     self.status = SpliceKitCaptionStatusReady;
+    self.errorMessage = nil;
     [self regroupSegments];
+    self.statusLabel.stringValue = [NSString stringWithFormat:@"%lu words, %lu segments",
+        (unsigned long)self.captionWords.count, (unsigned long)self.captionSegments.count];
 }
 
 #pragma mark - Word Grouping
 - (void)regroupSegments {
-    NSMutableArray<SpliceKitCaptionSegment *> *segments = [NSMutableArray array];
-    NSArray *words = nil;
-    @synchronized (self.mutableWords) {
-        words = [self.mutableWords copy];
-    }
+    NSArray<SpliceKitTranscriptWord *> *words = self.captionWords;
     if (words.count == 0) {
-        self.mutableSegments = segments;
+        self.captionSegments = @[];
         return;
     }
 
+    NSMutableArray<SpliceKitCaptionSegment *> *segments = [NSMutableArray array];
     NSMutableArray<SpliceKitTranscriptWord *> *group = [NSMutableArray array];
-    NSUInteger segIdx = 0;
+    NSUInteger segIdx = 0, groupChars = 0;
 
     for (NSUInteger i = 0; i < words.count; i++) {
         SpliceKitTranscriptWord *word = words[i];
@@ -250,12 +236,9 @@
                     shouldBreak = (word.endTime - groupStart) > self.maxSecondsPerSegment;
                     break;
                 }
-                case SpliceKitCaptionGroupingByCharCount: {
-                    NSUInteger totalChars = 0;
-                    for (SpliceKitTranscriptWord *w in group) totalChars += w.text.length + 1;
-                    shouldBreak = (totalChars + word.text.length > self.maxCharsPerSegment);
+                case SpliceKitCaptionGroupingByCharCount:
+                    shouldBreak = (groupChars + word.text.length > self.maxCharsPerSegment);
                     break;
-                }
                 case SpliceKitCaptionGroupingSocial: {
                     // Optimized for social media: 2-3 words, break on short pauses & punctuation
                     NSString *prevText = ((SpliceKitTranscriptWord *)group.lastObject).text;
@@ -272,8 +255,10 @@
             SpliceKitCaptionSegment *seg = [self segmentFromWords:group index:segIdx++];
             [segments addObject:seg];
             [group removeAllObjects];
+            groupChars = 0;
         }
         [group addObject:word];
+        groupChars += word.text.length + 1;
     }
 
     // Flush remaining
@@ -281,7 +266,7 @@
         [segments addObject:[self segmentFromWords:group index:segIdx]];
     }
 
-    self.mutableSegments = segments;
+    self.captionSegments = segments;
     SpliceKit_log(@"[Captions] Grouped %lu words into %lu segments",
                   (unsigned long)words.count, (unsigned long)segments.count);
     if (!self.suppressPersistenceWrites) {

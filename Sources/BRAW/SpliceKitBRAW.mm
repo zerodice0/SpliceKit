@@ -141,14 +141,12 @@ BOOL SpliceKitBRAWRegisterProviderShimPhase(NSString *phase, NSMutableDictionary
         BOOL shouldSwizzleUTIs = [phase isEqualToString:@"utis"] || [phase isEqualToString:@"both"];
 
         if (shouldSwizzleExtensions && !sSpliceKitBRAWOriginalProviderFigExtensionsIMP) {
-            sSpliceKitBRAWOriginalProviderFigExtensionsIMP = method_setImplementation(
-                extensionsMethod,
-                (IMP)SpliceKitBRAWProviderFigExtensions);
+            sSpliceKitBRAWOriginalProviderFigExtensionsIMP = method_getImplementation(extensionsMethod);
+            method_setImplementation(extensionsMethod, (IMP)SpliceKitBRAWProviderFigExtensions);
         }
         if (shouldSwizzleUTIs && !sSpliceKitBRAWOriginalProviderFigUTIsIMP) {
-            sSpliceKitBRAWOriginalProviderFigUTIsIMP = method_setImplementation(
-                utisMethod,
-                (IMP)SpliceKitBRAWProviderFigUTIs);
+            sSpliceKitBRAWOriginalProviderFigUTIsIMP = method_getImplementation(utisMethod);
+            method_setImplementation(utisMethod, (IMP)SpliceKitBRAWProviderFigUTIs);
         }
 
         details[@"extensionsSwizzled"] = @(sSpliceKitBRAWOriginalProviderFigExtensionsIMP != NULL);

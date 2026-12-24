@@ -4,18 +4,23 @@
 //
 
 #import "SpliceKitServerInternal.h"
+#import "SpliceKitBatchExportInternal.h"
 
 #pragma mark - Share/Export Handler
 NSDictionary *SpliceKit_handleShareExport(NSDictionary *params) {
-    NSString *destination = params[@"destination"]; // optional: specific share destination
+    NSString *destination = SpliceKit_jsonString(params[@"destination"]);
+    if (params[@"destination"] && !destination.length) return @{@"error": @"destination must be a non-empty string"};
 
-    if (destination) {
-        // Try to use specific share destination via menu
-        return SpliceKit_handleMenuExecute(@{@"menuPath": @[@"File", @"Share", destination]});
-    } else {
-        // Use default share
-        return SpliceKit_sendAppAction(@"shareDefaultDestination:");
-    }
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{
+        NSString *busy = SpliceKit_exportBusyError();
+        if (busy) { result = @{@"error": busy}; return; }
+
+        result = destination
+            ? SpliceKit_handleMenuExecute(@{@"menuPath": @[@"File", @"Share", destination]})
+            : SpliceKit_sendAppAction(@"shareDefaultDestination:");
+    });
+    return result ?: @{@"error": @"Could not start Share export"};
 }
 
 #pragma mark - Library/Project Management

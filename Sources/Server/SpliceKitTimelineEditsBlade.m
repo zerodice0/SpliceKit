@@ -31,10 +31,33 @@ static BOOL SpliceKit_newBladeBoundary(id root, CMTime probe, CMTime from, CMTim
     return NO;
 }
 
-static BOOL SpliceKit_bladeThroughTimeline(id timeline, id root, CMTime target, CMTime frame, NSString **error) {
-    if (!SpliceKit_setEditPlayhead(timeline, target) ||
-        !SpliceKit_waitForEditPlayhead(timeline, target, 0.03)) {
+static BOOL SpliceKit_bladeContextIsActive(id timeline, id sequence, id root) {
+    return SpliceKit_getActiveTimelineModule() == timeline &&
+        ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence)) == sequence &&
+        ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(rootItem)) == root;
+}
+
+static BOOL SpliceKit_bladeThroughTimeline(id timeline, id sequence, id root, CMTime target, CMTime frame,
+                                          NSTimeInterval deadline, BOOL *budgetReached, NSString **error) {
+    NSProcessInfo *clock = NSProcessInfo.processInfo;
+    BOOL ready = SpliceKit_setEditPlayhead(timeline, target) &&
+        SpliceKit_waitForEditPlayhead(timeline, target, MIN(0.03, deadline - clock.systemUptime));
+    if (clock.systemUptime >= deadline) {
+        *budgetReached = YES;
+        return NO;
+    }
+    if (!ready) {
         if (error) *error = @"Playhead did not reach cut time";
+        return NO;
+    }
+
+    if (!SpliceKit_bladeContextIsActive(timeline, sequence, root)) {
+        if (error) *error = @"The active timeline changed before the cut";
+        return NO;
+    }
+    NSString *openEdit = SpliceKit_openEditError(sequence);
+    if (openEdit) {
+        if (error) *error = openEdit;
         return NO;
     }
 
@@ -45,6 +68,10 @@ static BOOL SpliceKit_bladeThroughTimeline(id timeline, id root, CMTime target, 
     CMTime next = CMTimeAdd(probe, frame);
     NSSet *before = SpliceKit_itemsAtTime(root, probe, SpliceKitBladeIncludeConnectedItems);
     NSSet *beforeNext = SpliceKit_itemsAtTime(root, next, SpliceKitBladeIncludeConnectedItems);
+    if (clock.systemUptime >= deadline) {
+        *budgetReached = YES;
+        return NO;
+    }
     NSDictionary *response = SpliceKit_handleTimelineAction(@{@"action": @"blade"});
     if (!response || response[@"error"]) {
         if (error) *error = response[@"error"] ?: @"Blade action failed";
@@ -113,6 +140,10 @@ NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
     if (![times isKindOfClass:[NSArray class]]) {
         return @{@"error": @"times array required (list of seconds, e.g. [3.0, 6.0, 9.0])"};
     }
+    const NSUInteger cutLimit = 2000;
+    const NSTimeInterval budget = 17.5;
+    NSString *budgetStop = [NSString stringWithFormat:@"Blade at Times stopped after %.1f seconds", budget];
+    if (times.count > cutLimit) return @{@"error": @"Blade at Times accepts at most 2000 cut times"};
     for (id number in times) {
         if (![number isKindOfClass:[NSNumber class]] || !isfinite([number doubleValue])) {
             return @{@"error": @"times must contain finite numbers"};
@@ -125,6 +156,8 @@ NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
     // Sort times ascending so we blade left-to-right (avoids offset issues)
     NSArray *sortedTimes = [times sortedArrayUsingSelector:@selector(compare:)];
 
+    NSProcessInfo *clock = NSProcessInfo.processInfo;
+    NSTimeInterval deadline = clock.systemUptime + budget;
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
         @try {
@@ -135,6 +168,8 @@ NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
             id root = [timeline respondsToSelector:@selector(rootItem)]
                 ? ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(rootItem)) : nil;
             if (!sequence || !root) { result = @{@"error": @"No active timeline sequence"}; return; }
+            NSString *openEdit = SpliceKit_openEditError(sequence);
+            if (openEdit) { result = @{@"error": openEdit}; return; }
             SEL rangeSel = @selector(clippedRange);
             if (![sequence respondsToSelector:rangeSel]) {
                 result = @{@"error": @"Cannot read timeline bounds"};
@@ -162,6 +197,7 @@ NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
             BOOL canSplitDirectly = supportsDirectBlade && SpliceKit_canDirectBlade(timeline);
 
             NSUInteger applied = 0;
+            NSString *stopReason = nil;
             __block NSUInteger undoSteps = 0;
             NSMutableArray *results = [NSMutableArray arrayWithCapacity:sortedTimes.count];
             __block BOOL editOpen = NO, changed = NO;
@@ -201,57 +237,79 @@ NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
 
             @try {
                 for (NSNumber *number in sortedTimes) {
-                    double ticks = number.doubleValue * scale;
-                    CMTime target = ticks >= -0x1p63 && ticks < 0x1p63
-                        ? CMTimeMake((int64_t)ticks, scale) : kCMTimeInvalid;
-                    NSString *error = nil;
-                    BOOL ok = NO;
-                    if (!CMTIME_IS_NUMERIC(target) || !CMTIME_IS_NUMERIC(end) ||
-                        CMTimeCompare(target, bounds.start) <= 0 || CMTimeCompare(target, end) >= 0) {
-                        error = @"Time is outside the sequence or at a sequence boundary";
-                    } else {
-                        id item = canSplitDirectly ? SpliceKit_directBladeItem(timeline, root, target) : nil;
-                        if (!item) {
-                            // Don't pump the UI run loop inside a native edit.
-                            closeEdit();
-                            if (commitFailure) break;
-                            ok = SpliceKit_bladeThroughTimeline(timeline, root, target, frame, &error);
-                            if (ok) undoSteps++;
-                            canSplitDirectly = supportsDirectBlade && SpliceKit_canDirectBlade(timeline);
+                    if (clock.systemUptime >= deadline) {
+                        stopReason = budgetStop;
+                        break;
+                    }
+                    if (!editOpen && !SpliceKit_bladeContextIsActive(timeline, sequence, root)) {
+                        stopReason = @"The active timeline changed during Blade at Times";
+                        break;
+                    }
+                    @autoreleasepool {
+                        double ticks = number.doubleValue * scale;
+                        CMTime target = ticks >= -0x1p63 && ticks < 0x1p63
+                            ? CMTimeMake((int64_t)ticks, scale) : kCMTimeInvalid;
+                        NSString *error = nil;
+                        BOOL ok = NO;
+                        if (!CMTIME_IS_NUMERIC(target) || !CMTIME_IS_NUMERIC(end) ||
+                            CMTimeCompare(target, bounds.start) <= 0 || CMTimeCompare(target, end) >= 0) {
+                            error = @"Time is outside the sequence or at a sequence boundary";
                         } else {
-                            lastDirectTime = target;
-                            NSArray *items = @[item];
-                            if (((BOOL (*)(id, SEL, id, CMTime, id))objc_msgSend)(
-                                    sequence, canSplitSel, items, target, root)) {
-                                if (!editOpen) {
-                                    [undo beginUndoGrouping];
-                                    @try {
-                                        ((void (*)(id, SEL))objc_msgSend)(sequence, beginSel);
-                                        editOpen = YES;
-                                    } @finally {
-                                        if (!editOpen) [undo endUndoGrouping];
+                            id item = canSplitDirectly ? SpliceKit_directBladeItem(timeline, root, target) : nil;
+                            if (!item) {
+                                // Don't pump the UI run loop inside a native edit.
+                                closeEdit();
+                                if (commitFailure) break;
+                                BOOL budgetReached = NO;
+                                ok = SpliceKit_bladeThroughTimeline(timeline, sequence, root, target, frame,
+                                                                    deadline, &budgetReached, &error);
+                                if (budgetReached) { stopReason = budgetStop; break; }
+                                if (ok) undoSteps++;
+                                canSplitDirectly = supportsDirectBlade &&
+                                    SpliceKit_bladeContextIsActive(timeline, sequence, root) && SpliceKit_canDirectBlade(timeline);
+                            } else {
+                                NSArray *items = @[item];
+                                if (((BOOL (*)(id, SEL, id, CMTime, id))objc_msgSend)(
+                                        sequence, canSplitSel, items, target, root)) {
+                                    if (clock.systemUptime >= deadline) { stopReason = budgetStop; break; }
+                                    if (!editOpen) {
+                                        [undo beginUndoGrouping];
+                                        @try {
+                                            ((void (*)(id, SEL))objc_msgSend)(sequence, beginSel);
+                                            editOpen = YES;
+                                        } @finally {
+                                            if (!editOpen) [undo endUndoGrouping];
+                                        }
                                     }
+                                    NSUInteger before = [((id (*)(id, SEL))objc_msgSend)(root, @selector(containedItems)) count];
+                                    if (clock.systemUptime >= deadline) { stopReason = budgetStop; break; }
+                                    lastDirectTime = target;
+                                    NSError *splitError = nil;
+                                    BOOL split = ((BOOL (*)(id, SEL, id, CMTime, id, NSError **))objc_msgSend)(
+                                        sequence, splitSel, items, target, root, &splitError);
+                                    ok = split && [((id (*)(id, SEL))objc_msgSend)(root, @selector(containedItems)) count] > before;
+                                    changed = changed || ok;
+                                    error = splitError.localizedDescription;
+                                } else {
+                                    if (clock.systemUptime >= deadline) { stopReason = budgetStop; break; }
+                                    lastDirectTime = target;
+                                    if (!editOpen) SpliceKit_setEditPlayhead(timeline, target);
                                 }
-                                NSUInteger before = [((id (*)(id, SEL))objc_msgSend)(root, @selector(containedItems)) count];
-                                NSError *splitError = nil;
-                                BOOL split = ((BOOL (*)(id, SEL, id, CMTime, id, NSError **))objc_msgSend)(
-                                    sequence, splitSel, items, target, root, &splitError);
-                                ok = split && [((id (*)(id, SEL))objc_msgSend)(root, @selector(containedItems)) count] > before;
-                                changed = changed || ok;
-                                error = splitError.localizedDescription;
-                            } else if (!editOpen) {
-                                SpliceKit_setEditPlayhead(timeline, target);
                             }
                         }
-                    }
-                    if (ok) {
-                        applied++;
-                        [results addObject:@{@"time": number, @"success": @YES}];
-                    } else {
-                        [results addObject:@{@"time": number, @"success": @NO,
-                            @"error": error ?: @"No new edit point at cut time"}];
+                        if (ok) {
+                            applied++;
+                            [results addObject:@{@"time": number, @"success": @YES}];
+                        } else {
+                            [results addObject:@{@"time": number, @"success": @NO,
+                                @"error": error ?: @"No new edit point at cut time"}];
+                        }
                     }
                 }
+            } @catch (NSException *exception) {
+                // An interrupted direct group may contain an incomplete cut.
+                changed = NO;
+                @throw exception;
             } @finally {
                 closeEdit();
             }
@@ -260,6 +318,12 @@ NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
                 return;
             }
 
+            if (stopReason) {
+                result = @{@"status": @"partial", @"count": @(sortedTimes.count), @"applied": @(applied),
+                    @"cuts": results, @"undoSteps": @(undoSteps), @"stopReason": stopReason,
+                    @"cutLimit": @(cutLimit), @"timeBudgetSeconds": @(budget), @"stoppedAt": @(results.count)};
+                return;
+            }
             result = @{
                 @"status": @"ok",
                 @"count": @(sortedTimes.count),

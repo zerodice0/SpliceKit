@@ -3,7 +3,7 @@
 //  Evaluates Objective-C expressions for debug.eval.
 //
 
-#import "SpliceKitServerInternal.h"
+#import "SpliceKitRuntimeRPCInternal.h"
 
 #pragma mark - Debug: Expression Evaluation
 //
@@ -16,11 +16,12 @@ static id SpliceKit_debugEvalInvokeZeroArgSelector(id target, SEL selector, NSSt
         return nil;
     }
 
-    NSMethodSignature *sig = [target methodSignatureForSelector:selector];
+    NSMethodSignature *sig = SpliceKit_runtimeResponds(target, @selector(methodSignatureForSelector:))
+        ? [target methodSignatureForSelector:selector] : nil;
     if (!sig) {
         if (errorOut) {
             *errorOut = [NSString stringWithFormat:@"%@ has no signature for %@",
-                         NSStringFromClass([target class]), NSStringFromSelector(selector)];
+                         SpliceKit_runtimeClassName(target), NSStringFromSelector(selector)];
         }
         return nil;
     }
@@ -33,11 +34,22 @@ static id SpliceKit_debugEvalInvokeZeroArgSelector(id target, SEL selector, NSSt
         return nil;
     }
 
-    const char *returnType = sig.methodReturnType;
+    const char *returnType = SpliceKit_runtimeType(sig.methodReturnType);
+    NSString *lifetimeError = SpliceKit_runtimeLifetimeError(selector, returnType);
+    if (lifetimeError) {
+        if (errorOut) *errorOut = lifetimeError;
+        return nil;
+    }
     switch (returnType[0]) {
         case '@':
+            switch (SpliceKit_returnOwnership(target, selector)) {
+                case SpliceKitReturnFromInit: return ((SpliceKitInitSend)objc_msgSend)(target, selector);
+                case SpliceKitReturnRetained: return ((SpliceKitRetainedSend)objc_msgSend)(target, selector);
+                case SpliceKitReturnUnretained: return ((id (*)(id, SEL))objc_msgSend)(target, selector);
+            }
+            __builtin_unreachable();
         case '#':
-            return ((id (*)(id, SEL))objc_msgSend)(target, selector);
+            return ((Class (*)(id, SEL))objc_msgSend)(target, selector);
         case 'v':
             ((void (*)(id, SEL))objc_msgSend)(target, selector);
             return @"<void>";
@@ -95,11 +107,13 @@ static id SpliceKit_debugEvalInvokeZeroArgSelector(id target, SEL selector, NSSt
 NSDictionary *SpliceKit_handleDebugEval(NSDictionary *params) {
     // Mode 1: KVC chain evaluation
     NSArray *chain = params[@"chain"];
-    NSString *targetHandle = params[@"target"];
+    NSString *targetHandle = SpliceKit_jsonString(params[@"target"]);
     BOOL storeResult = [params[@"storeResult"] boolValue];
+    if (chain && ![chain isKindOfClass:[NSArray class]]) return @{@"error": @"chain must be an array"};
+    if (params[@"target"] && !targetHandle.length) return @{@"error": @"target must be a handle"};
 
-    if (chain && chain.count > 0) {
-        __block NSDictionary *result = nil;
+    if (chain.count > 0) {
+        __block NSDictionary *result = @{@"error": @"Final Cut Pro did not evaluate the chain"};
         SpliceKit_executeOnMainThread(^{
             @try {
                 id obj = nil;
@@ -107,20 +121,29 @@ NSDictionary *SpliceKit_handleDebugEval(NSDictionary *params) {
                     obj = SpliceKit_resolveHandle(targetHandle);
                     if (!obj) { result = @{@"error": @"Handle not found"}; return; }
                 } else {
-                    // Start from NSApp
-                    obj = ((id (*)(id, SEL))objc_msgSend)(
-                        objc_getClass("NSApplication"), @selector(sharedApplication));
+                    obj = [NSApplication sharedApplication];
                 }
 
                 NSMutableArray *steps = [NSMutableArray array];
                 for (NSString *step in chain) {
+                    if (!SpliceKit_jsonString(step).length) {
+                        result = @{@"error": @"chain steps must be nonempty strings"};
+                        return;
+                    }
                     if (!obj) {
                         [steps addObject:@{@"step": step, @"result": @"nil"}];
                         break;
                     }
                     SEL sel = NSSelectorFromString(step);
-                    if (![obj respondsToSelector:sel]) {
-                        // Try KVC
+                    if (SpliceKit_runtimeResponds(obj, @selector(respondsToSelector:)) &&
+                        [obj respondsToSelector:sel]) {
+                        NSString *invokeError = nil;
+                        obj = SpliceKit_debugEvalInvokeZeroArgSelector(obj, sel, &invokeError);
+                        if (invokeError) {
+                            result = @{@"error": invokeError};
+                            return;
+                        }
+                    } else if (SpliceKit_runtimeResponds(obj, @selector(valueForKey:))) {
                         @try {
                             obj = [obj valueForKey:step];
                         } @catch (NSException *e) {
@@ -129,29 +152,21 @@ NSDictionary *SpliceKit_handleDebugEval(NSDictionary *params) {
                             break;
                         }
                     } else {
-                        NSString *invokeError = nil;
-                        obj = SpliceKit_debugEvalInvokeZeroArgSelector(obj, sel, &invokeError);
-                        if (!obj && invokeError) {
-                            [steps addObject:@{@"step": step, @"error": invokeError}];
-                            break;
-                        }
+                        result = @{@"error": @"Target does not support Objective-C method lookup or Key-Value Coding"};
+                        return;
                     }
-                    NSString *desc = obj ? [obj description] : @"nil";
-                    if (desc.length > 500) desc = [desc substringToIndex:500];
                     [steps addObject:@{
                         @"step": step,
-                        @"class": obj ? NSStringFromClass([obj class]) : @"nil",
-                        @"value": desc
+                        @"class": SpliceKit_runtimeClassName(obj) ?: @"nil",
+                        @"value": SpliceKit_runtimeDescription(obj, 500) ?: @"nil"
                     }];
                 }
 
                 NSMutableDictionary *res = [NSMutableDictionary dictionary];
                 res[@"steps"] = steps;
                 if (obj) {
-                    NSString *desc = [obj description];
-                    if (desc.length > 2000) desc = [desc substringToIndex:2000];
-                    res[@"result"] = desc;
-                    res[@"resultClass"] = NSStringFromClass([obj class]);
+                    res[@"result"] = SpliceKit_runtimeDescription(obj, 2000) ?: @"";
+                    res[@"resultClass"] = SpliceKit_runtimeClassName(obj);
                     if (storeResult) {
                         res[@"handle"] = SpliceKit_storeHandle(obj);
                     }
@@ -167,14 +182,11 @@ NSDictionary *SpliceKit_handleDebugEval(NSDictionary *params) {
     }
 
     // Mode 2: Simple selector-chain expression like "[NSApp delegate]" or "NSApp.delegate._targetLibrary"
-    NSString *expression = params[@"expression"];
-    if (!expression) return @{@"error": @"expression or chain parameter required"};
+    NSString *expression = SpliceKit_jsonString(params[@"expression"]);
+    if (!expression.length) return @{@"error": @"expression or chain parameter required"};
 
-    // Parse dot-separated chain: "NSApp.delegate._targetLibrary.displayName"
     NSArray *parts = [expression componentsSeparatedByString:@"."];
-    if (parts.count < 1) return @{@"error": @"Empty expression"};
-
-    __block NSDictionary *result = nil;
+    __block NSDictionary *result = @{@"error": @"Final Cut Pro did not evaluate the expression"};
     SpliceKit_executeOnMainThread(^{
         @try {
             id obj = nil;
@@ -182,23 +194,12 @@ NSDictionary *SpliceKit_handleDebugEval(NSDictionary *params) {
 
             // Resolve starting object
             if ([first isEqualToString:@"NSApp"]) {
-                obj = ((id (*)(id, SEL))objc_msgSend)(
-                    objc_getClass("NSApplication"), @selector(sharedApplication));
+                obj = [NSApplication sharedApplication];
             } else if ([first hasPrefix:@"obj_"]) {
                 obj = SpliceKit_resolveHandle(first);
             } else {
                 Class cls = NSClassFromString(first);
-                if (cls) {
-                    // Try common singleton accessors
-                    for (NSString *acc in @[@"sharedInstance", @"shared", @"defaultManager"]) {
-                        SEL s = NSSelectorFromString(acc);
-                        if ([cls respondsToSelector:s]) {
-                            obj = ((id (*)(id, SEL))objc_msgSend)(cls, s);
-                            break;
-                        }
-                    }
-                    if (!obj) obj = (id)cls; // Use class itself
-                }
+                if (cls) obj = SpliceKit_runtimeSingleton(cls, NO) ?: (id)cls;
             }
 
             if (!obj) {
@@ -212,28 +213,30 @@ NSDictionary *SpliceKit_handleDebugEval(NSDictionary *params) {
                 if (!obj) { result = @{@"error": [NSString stringWithFormat:@"nil at step %@", prop]}; return; }
 
                 SEL sel = NSSelectorFromString(prop);
-                if ([obj respondsToSelector:sel]) {
+                if (SpliceKit_runtimeResponds(obj, @selector(respondsToSelector:)) &&
+                    [obj respondsToSelector:sel]) {
                     NSString *invokeError = nil;
                     obj = SpliceKit_debugEvalInvokeZeroArgSelector(obj, sel, &invokeError);
                     if (!obj && invokeError) {
                         result = @{@"error": invokeError};
                         return;
                     }
-                } else {
+                } else if (SpliceKit_runtimeResponds(obj, @selector(valueForKey:))) {
                     @try { obj = [obj valueForKey:prop]; }
                     @catch (NSException *e) {
-                        result = @{@"error": [NSString stringWithFormat:@"%@ does not respond to %@", NSStringFromClass([obj class]), prop]};
+                        result = @{@"error": [NSString stringWithFormat:@"%@ does not respond to %@", SpliceKit_runtimeClassName(obj), prop]};
                         return;
                     }
+                } else {
+                    result = @{@"error": @"Target does not support Objective-C method lookup or Key-Value Coding"};
+                    return;
                 }
             }
 
             NSMutableDictionary *res = [NSMutableDictionary dictionary];
             if (obj) {
-                NSString *desc = [obj description];
-                if (desc.length > 2000) desc = [desc substringToIndex:2000];
-                res[@"result"] = desc;
-                res[@"class"] = NSStringFromClass([obj class]);
+                res[@"result"] = SpliceKit_runtimeDescription(obj, 2000) ?: @"";
+                res[@"class"] = SpliceKit_runtimeClassName(obj);
                 if (storeResult) {
                     res[@"handle"] = SpliceKit_storeHandle(obj);
                 }

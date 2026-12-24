@@ -9,7 +9,6 @@
 
 extern NSDictionary *SpliceKit_handleProjectOpen(NSDictionary *params);
 extern void SpliceKit_installMixerSkimHooks(void);
-extern void SpliceKit_installBRAWProviderShim(void);
 extern void SpliceKit_bootstrapBRAWAtLaunchPhase(NSString *phase);
 extern BOOL SpliceKit_installBRAWRAWSettingsHooks(void);
 extern void SpliceKitURLImport_bootstrapAtLaunchPhase(NSString *phase);
@@ -149,7 +148,7 @@ static void SpliceKit_appDidLaunch(void) {
         SpliceKit_installMediaExtensionGuard();
     });
 
-    SpliceKit_bootstrapBRAWAtLaunchPhase(@"did-launch");
+    SpliceKit_guardInstall("BRAWBootstrap", ^{ SpliceKit_bootstrapBRAWAtLaunchPhase(@"did-launch"); });
 
     SpliceKit_safeInstall("BRAWRAWSettings", ^{
         SpliceKit_installBRAWRAWSettingsHooks();
@@ -183,24 +182,28 @@ static void SpliceKit_appDidLaunch(void) {
     SpliceKit_log(@"Total ObjC classes in process: %u", classCount);
 
     // Install Splices menu in the menu bar
-    SpliceKit_installMenu();
+    SpliceKit_guardInstall("Menu", ^{ SpliceKit_installMenu(); });
 
     // Install toolbar button in FCP's main window
-    [SpliceKitMenuController installToolbarButton];
+    SpliceKit_guardInstall("ToolbarButton", ^{ [SpliceKitMenuController installToolbarButton]; });
 
     SpliceKit_log(@"[ImmersiveViewer] Built-in show360 bridge install skipped at launch; use SpliceKit immersive preview commands instead");
 
-    [[NSNotificationCenter defaultCenter] addObserverForName:SpliceKitLiveCamVisibilityDidChangeNotification
-                                                      object:nil
-                                                       queue:[NSOperationQueue mainQueue]
-                                                  usingBlock:^(NSNotification *note) {
-        BOOL visible = [note.userInfo[@"visible"] boolValue];
-        [[SpliceKitMenuController shared] updateLiveCamToolbarButtonState:visible];
-    }];
+    SpliceKit_guardInstall("LiveCamToolbarObserver", ^{
+        [[NSNotificationCenter defaultCenter] addObserverForName:SpliceKitLiveCamVisibilityDidChangeNotification
+                                                          object:nil
+                                                           queue:[NSOperationQueue mainQueue]
+                                                      usingBlock:^(NSNotification *note) {
+            SpliceKit_guardInstall("LiveCamToolbarUpdate", ^{
+                BOOL visible = [note.userInfo[@"visible"] boolValue];
+                [[SpliceKitMenuController shared] updateLiveCamToolbarButtonState:visible];
+            });
+        }];
+    });
 
     // Install transition freeze-extend swizzle (adds "Use Freeze Frames" button
     // to the "not enough extra media" dialog)
-    SpliceKit_installTransitionFreezeExtendSwizzle();
+    SpliceKit_guardInstall("TransitionFreezeExtend", ^{ SpliceKit_installTransitionFreezeExtendSwizzle(); });
 
     // Install effect-drag-as-adjustment-clip swizzle (allows dragging effects
     // to empty timeline space to create adjustment clips)
@@ -209,36 +212,36 @@ static void SpliceKit_appDidLaunch(void) {
     });
 
     // Install viewer pinch-to-zoom if previously enabled
-    if (SpliceKit_isViewerPinchZoomEnabled()) {
-        SpliceKit_installViewerPinchZoom();
-    }
+    SpliceKit_guardInstall("ViewerPinchZoom", ^{
+        if (SpliceKit_isViewerPinchZoomEnabled()) SpliceKit_installViewerPinchZoom();
+    });
 
     // Install video-only-keeps-audio-disabled swizzle if previously enabled
-    if (SpliceKit_isVideoOnlyKeepsAudioDisabledEnabled()) {
-        SpliceKit_installVideoOnlyKeepsAudioDisabled();
-    }
+    SpliceKit_guardInstall("VideoOnlyKeepsAudioDisabled", ^{
+        if (SpliceKit_isVideoOnlyKeepsAudioDisabledEnabled()) SpliceKit_installVideoOnlyKeepsAudioDisabled();
+    });
 
     // Install suppress-auto-import swizzle if previously enabled. The mount-notification
     // observers were already set up at FCP launch before our dylib loaded, so we have
     // to intercept the handler methods themselves rather than the observer registration.
-    if (SpliceKit_isSuppressAutoImportEnabled()) {
-        SpliceKit_installSuppressAutoImport();
-    }
+    SpliceKit_guardInstall("SuppressAutoImport", ^{
+        if (SpliceKit_isSuppressAutoImportEnabled()) SpliceKit_installSuppressAutoImport();
+    });
 
-    // Spring-loaded blade disabled — intercepting Option key breaks FCP's native
-    // Option+click (extend edit) and Option+drag (copy clip) behaviors.
-    if (SpliceKit_isSpringLoadedBladeEnabled()) {
-        SpliceKit_setSpringLoadedBladeEnabled(NO);
-        SpliceKit_log(@"  Spring-loaded blade auto-disabled (conflicts with Option+click editing)");
-    }
+    // Option-key interception conflicts with Option+click and Option+drag.
+    SpliceKit_guardInstall("SpringLoadedBladePreference", ^{
+        if (SpliceKit_isSpringLoadedBladeEnabled()) {
+            SpliceKit_setSpringLoadedBladeEnabled(NO);
+            SpliceKit_log(@"  Spring-loaded blade auto-disabled (conflicts with Option+click editing)");
+        }
+    });
 
     // Install default spatial conform swizzle if set to non-default value
-    if (![SpliceKit_getDefaultSpatialConformType() isEqualToString:@"fit"]) {
-        SpliceKit_installDefaultSpatialConformType();
-    }
+    SpliceKit_guardInstall("DefaultSpatialConformType", ^{
+        if (![SpliceKit_getDefaultSpatialConformType() isEqualToString:@"fit"]) SpliceKit_installDefaultSpatialConformType();
+    });
 
-    // Install effect browser favorites context menu (always on)
-    SpliceKit_installEffectFavoritesSwizzle();
+    SpliceKit_guardInstall("EffectFavorites", ^{ SpliceKit_installEffectFavoritesSwizzle(); });
 
     // Debounce FFSidebarModule KVO churn on the Effects sidebar's category
     // list during live scroll (fixes scrolling jerks with many effects).
@@ -258,31 +261,31 @@ static void SpliceKit_appDidLaunch(void) {
 
     // Latch skim state off the methods FCP actually calls so the mixer can
     // meter live skims even when isToolSkimming stays false.
-    SpliceKit_installMixerSkimHooks();
+    SpliceKit_guardInstall("MixerSkimHooks", ^{ SpliceKit_installMixerSkimHooks(); });
 
     // Restore persisted social caption text after relaunch once a real sequence is
     // active. Automatic repair is intentionally limited to the Motion effect text
     // field API so relaunch does not wake the heavier channel/document machinery.
-    Class captionPanelClass = objc_getClass("SpliceKitCaptionPanel");
-    if (captionPanelClass) {
-        id captionPanel = ((id (*)(id, SEL))objc_msgSend)((id)captionPanelClass, @selector(sharedPanel));
-        SEL enableAutoRestoreSel = NSSelectorFromString(@"enableAutomaticRestore");
-        if (captionPanel && [captionPanel respondsToSelector:enableAutoRestoreSel]) {
-            ((void (*)(id, SEL))objc_msgSend)(captionPanel, enableAutoRestoreSel);
+    SpliceKit_guardInstall("CaptionAutomaticRestore", ^{
+        Class captionPanelClass = objc_getClass("SpliceKitCaptionPanel");
+        if (captionPanelClass) {
+            id captionPanel = ((id (*)(id, SEL))objc_msgSend)((id)captionPanelClass, @selector(sharedPanel));
+            SEL enableAutoRestoreSel = NSSelectorFromString(@"enableAutomaticRestore");
+            if ([captionPanel respondsToSelector:enableAutoRestoreSel]) {
+                ((void (*)(id, SEL))objc_msgSend)(captionPanel, enableAutoRestoreSel);
+            }
         }
-    }
+    });
 
     // Install FCPXML direct paste support (converts FCPXML on pasteboard
     // to native clipboard format so pasteAnchored: can handle it)
-    SpliceKit_installFCPXMLPasteSwizzle();
+    SpliceKit_guardInstall("FCPXMLPaste", ^{ SpliceKit_installFCPXMLPasteSwizzle(); });
 
     // Swizzle J/L to use configurable speed ladders
-    SpliceKit_installPlaybackSpeedSwizzle();
+    SpliceKit_guardInstall("PlaybackSpeed", ^{ SpliceKit_installPlaybackSpeedSwizzle(); });
 
-    // Rebuild FCP's hidden Debug pane + Debug menu bar (Apple strips the NIB
-    // and leaves the menu unassigned in release builds; we reconstruct both).
-    SpliceKit_installDebugSettingsPanel();
-    // SpliceKit_installDebugMenuBar();  // disabled — don't add the Debug menu to the bar
+    // Rebuild FCP's hidden Debug settings pane.
+    SpliceKit_guardInstall("DebugSettingsPanel", ^{ SpliceKit_installDebugSettingsPanel(); });
 
     // Install right-click context menu for structure block color changes
     SpliceKit_safeInstall("StructureBlockContextMenu", ^{
@@ -320,22 +323,16 @@ static void SpliceKit_appDidLaunch(void) {
         SpliceKit_installHapticSnapEmitters();
     });
 
-    // Start the control server on a background thread
+    // Queue VM creation before the server can accept Lua requests.
+    SpliceKit_guardInstall("LuaVM", ^{ SpliceKitLua_initialize(); });
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        SpliceKit_startControlServer();
+        SpliceKit_guardInstall("ControlServer", ^{ SpliceKit_startControlServer(); });
     });
 
-    // Initialize Lua scripting VM
-    SpliceKit_safeInstall("LuaVM", ^{
-        SpliceKitLua_initialize();
-    });
+    // Discovery and Lua startup do not block main; native entries still run there.
+    SpliceKit_guardInstall("Plugins", ^{ SpliceKitPlugins_loadAll(); });
 
-    // Load plugins from ~/Library/Application Support/SpliceKit/plugins/
-    // Native plugins load independently of Lua — don't gate on Lua success.
-    SpliceKitPlugins_loadAll();
-
-    SpliceKit_log(@"SoundIsolation unhide: scheduling startup attempts");
-    SpliceKit_scheduleSoundIsolationUnhideAttempt(0);
+    SpliceKit_guardInstall("SoundIsolation", ^{ SpliceKit_scheduleSoundIsolationUnhideAttempt(0); });
 }
 
 #pragma mark - Constructor
@@ -394,19 +391,19 @@ static void SpliceKit_init(void) {
 
     sConstructorStart = CFAbsoluteTimeGetCurrent();
 
-    SpliceKit_sentryStartRuntime();
+    SpliceKit_guardInstall("Sentry", ^{ SpliceKit_sentryStartRuntime(); });
     if (SpliceKit_sentryRuntimeEnabled()) {
         SpliceKit_log(@"Sentry runtime crash handling enabled");
     } else {
         // Fall back to the legacy crash logger when Sentry isn't configured.
-        SpliceKit_installCrashHandlers();
+        SpliceKit_guardInstall("CrashHandlers", ^{ SpliceKit_installCrashHandlers(); });
         SpliceKit_log(@"Legacy crash handlers installed (NSException + SIGTRAP/SIGABRT/SIGSEGV/SIGBUS)");
     }
 
     // These patches need to land before FCP's own init code runs
-    SpliceKit_disableCloudContent();
-    SpliceKit_handleSubscriptionValidation();
-    SpliceKit_fixShutdownHang();
+    SpliceKit_guardInstall("CloudContent", ^{ SpliceKit_disableCloudContent(); });
+    SpliceKit_guardInstall("SubscriptionValidation", ^{ SpliceKit_handleSubscriptionValidation(); });
+    SpliceKit_guardInstall("ShutdownFix", ^{ SpliceKit_fixShutdownHang(); });
 
     // Retry CloudContent swizzles at WillFinishLaunching — Swift classes that were
     // lazily registered at constructor time should be available now. This fires BEFORE
@@ -418,11 +415,11 @@ static void SpliceKit_init(void) {
             SpliceKit_sentrySetLaunchPhase(@"will-finish-launching");
             SpliceKit_log(@"WillFinishLaunching (%.2fs after constructor)",
                           sWillLaunchTime - sConstructorStart);
-            SpliceKit_swizzleCloudContentClasses("willLaunch");
+            SpliceKit_guardInstall("CloudContentWillLaunch", ^{ SpliceKit_swizzleCloudContentClasses("willLaunch"); });
             SpliceKit_logCloudContentGuardSummary(@"will-launch");
             SpliceKit_logLoadedFrameworks();
-            SpliceKit_bootstrapBRAWAtLaunchPhase(@"will-launch");
-            SpliceKitURLImport_bootstrapAtLaunchPhase(@"will-launch");
+            SpliceKit_guardInstall("BRAW-WillLaunch", ^{ SpliceKit_bootstrapBRAWAtLaunchPhase(@"will-launch"); });
+            SpliceKit_guardInstall("URLImportWillLaunch", ^{ SpliceKitURLImport_bootstrapAtLaunchPhase(@"will-launch"); });
             SpliceKit_safeInstall("MKVWillLaunchHooks", ^{
                 extern void SpliceKitMKV_bootstrapAtLaunchPhase(NSString *phase);
                 SpliceKitMKV_bootstrapAtLaunchPhase(@"will-launch");

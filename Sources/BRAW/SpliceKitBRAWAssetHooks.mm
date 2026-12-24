@@ -38,6 +38,10 @@ static BOOL SpliceKitBRAWIsBRAWExtension(NSString *ext) {
 static IMP sSpliceKitBRAWOriginalUTTypeConformsToIMP = NULL;
 static IMP sSpliceKitBRAWOriginalAVURLAssetInitIMP = NULL;
 static IMP sSpliceKitBRAWOriginalAVURLAssetClassMethodIMP = NULL;
+static std::mutex sSpliceKitBRAWAssetHookInstallMutex;
+
+typedef id (*SpliceKitBRAWAssetInitializer)(__attribute__((ns_consumed)) id, SEL, NSURL *, NSDictionary *)
+    __attribute__((ns_returns_retained));
 
 static BOOL SpliceKitBRAWUTTypeConformsToOverride(id self, SEL _cmd, id target) {
     NSString *selfID = nil;
@@ -57,10 +61,7 @@ static BOOL SpliceKitBRAWUTTypeConformsToOverride(id self, SEL _cmd, id target) 
         return YES;
     }
 
-    if (sSpliceKitBRAWOriginalUTTypeConformsToIMP) {
-        return ((BOOL (*)(id, SEL, id))sSpliceKitBRAWOriginalUTTypeConformsToIMP)(self, _cmd, target);
-    }
-    return NO;
+    return ((BOOL (*)(id, SEL, id))sSpliceKitBRAWOriginalUTTypeConformsToIMP)(self, _cmd, target);
 }
 
 // Global maps: CMFormatDescription pointer (as NSValue) -> NSString path, and
@@ -74,6 +75,15 @@ static BOOL SpliceKitBRAWUTTypeConformsToOverride(id self, SEL _cmd, id target) 
 static NSMutableDictionary<NSValue *, NSString *> *sSpliceKitBRAWFormatDescriptionPathMap = nil;
 static NSMutableDictionary<NSValue *, NSNumber *> *sSpliceKitBRAWFormatDescriptionEyeMap = nil;
 static NSLock *sSpliceKitBRAWFormatDescriptionLock = nil;
+
+static void SpliceKitBRAWInitializeFormatDescriptionRegistry(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sSpliceKitBRAWFormatDescriptionPathMap = [NSMutableDictionary dictionary];
+        sSpliceKitBRAWFormatDescriptionEyeMap = [NSMutableDictionary dictionary];
+        sSpliceKitBRAWFormatDescriptionLock = [[NSLock alloc] init];
+    });
+}
 
 // Extract the eye index from a CMVideoFormatDescription's 'seye' extension
 // atom. Returns -1 when absent (monoscopic / pre-stereo shim).
@@ -91,11 +101,7 @@ static int SpliceKitBRAWEyeIndexFromFormatDescription(CMFormatDescriptionRef fd)
 
 static void SpliceKitBRAWRegisterFormatDescriptionPath(CMFormatDescriptionRef fd, NSString *path) {
     if (!fd || path.length == 0) return;
-    if (!sSpliceKitBRAWFormatDescriptionPathMap) {
-        sSpliceKitBRAWFormatDescriptionPathMap = [NSMutableDictionary dictionary];
-        sSpliceKitBRAWFormatDescriptionEyeMap = [NSMutableDictionary dictionary];
-        sSpliceKitBRAWFormatDescriptionLock = [[NSLock alloc] init];
-    }
+    SpliceKitBRAWInitializeFormatDescriptionRegistry();
     int eye = SpliceKitBRAWEyeIndexFromFormatDescription(fd);
     CFRetain(fd);  // Keep it alive while we track it
     [sSpliceKitBRAWFormatDescriptionLock lock];
@@ -116,7 +122,8 @@ static void SpliceKitBRAWRegisterFormatDescriptionPath(CMFormatDescriptionRef fd
 }
 
 SPLICEKIT_BRAW_EXTERN_C NSString *SpliceKitBRAWLookupPathForFormatDescription(CMFormatDescriptionRef fd) {
-    if (!fd || !sSpliceKitBRAWFormatDescriptionPathMap) return nil;
+    if (!fd) return nil;
+    SpliceKitBRAWInitializeFormatDescriptionRegistry();
 
     [sSpliceKitBRAWFormatDescriptionLock lock];
     // Exact pointer match only. CFEqual-based fallback is unsafe here: two
@@ -140,7 +147,8 @@ SPLICEKIT_BRAW_EXTERN_C NSString *SpliceKitBRAWLookupPathForFormatDescription(CM
 // if the FD is monoscopic / unregistered. Used by the VT decoder to pick
 // which eye to request from the BRAW SDK's immersive video interface.
 SPLICEKIT_BRAW_EXTERN_C int SpliceKitBRAWLookupEyeForFormatDescription(CMFormatDescriptionRef fd) {
-    if (!fd || !sSpliceKitBRAWFormatDescriptionEyeMap) return -1;
+    if (!fd) return -1;
+    SpliceKitBRAWInitializeFormatDescriptionRegistry();
     [sSpliceKitBRAWFormatDescriptionLock lock];
     NSValue *key = [NSValue valueWithPointer:fd];
     NSNumber *eye = sSpliceKitBRAWFormatDescriptionEyeMap[key];
@@ -232,7 +240,8 @@ static NSURL *SpliceKitBRAWMaybeRewriteBRAWURL(NSURL *url, NSString **outOrigina
     return shimURL;
 }
 
-static id SpliceKitBRAWAVURLAssetInitOverride(id self, SEL _cmd, NSURL *url, NSDictionary *options) {
+static __attribute__((ns_returns_retained)) id SpliceKitBRAWAVURLAssetInitOverride(
+    __attribute__((ns_consumed)) id self, SEL _cmd, NSURL *url, NSDictionary *options) {
     NSDictionary *effectiveOptions = options;
     NSURL *effectiveURL = url;
     NSString *registrationPath = url.path;
@@ -260,12 +269,7 @@ static id SpliceKitBRAWAVURLAssetInitOverride(id self, SEL _cmd, NSURL *url, NSD
         effectiveURL = url;
     }
 
-    id result = nil;
-    if (sSpliceKitBRAWOriginalAVURLAssetInitIMP) {
-        result = ((id (*)(id, SEL, NSURL *, NSDictionary *))sSpliceKitBRAWOriginalAVURLAssetInitIMP)(self, _cmd, effectiveURL, effectiveOptions);
-    } else {
-        result = self;
-    }
+    id result = ((SpliceKitBRAWAssetInitializer)sSpliceKitBRAWOriginalAVURLAssetInitIMP)(self, _cmd, effectiveURL, effectiveOptions);
 
     if (isBRAW && result && SpliceKitBRAWMIMEOverrideEnabled()) {
         // Register tracks against the ORIGINAL path, so the VT decoder's host
@@ -301,10 +305,7 @@ static id SpliceKitBRAWAVURLAssetClassMethodOverride(id self, SEL _cmd, NSURL *u
         effectiveURL = url;
     }
 
-    id result = nil;
-    if (sSpliceKitBRAWOriginalAVURLAssetClassMethodIMP) {
-        result = ((id (*)(id, SEL, NSURL *, NSDictionary *))sSpliceKitBRAWOriginalAVURLAssetClassMethodIMP)(self, _cmd, effectiveURL, effectiveOptions);
-    }
+    id result = ((id (*)(id, SEL, NSURL *, NSDictionary *))sSpliceKitBRAWOriginalAVURLAssetClassMethodIMP)(self, _cmd, effectiveURL, effectiveOptions);
 
     if (isBRAW && result && SpliceKitBRAWMIMEOverrideEnabled()) {
         SpliceKitBRAWRegisterAssetTracks(result, registrationPath);
@@ -313,6 +314,7 @@ static id SpliceKitBRAWAVURLAssetClassMethodOverride(id self, SEL _cmd, NSURL *u
 }
 
 SPLICEKIT_BRAW_EXTERN_C BOOL SpliceKit_installBRAWUTITypeConformanceHook(void) {
+    std::lock_guard<std::mutex> lock(sSpliceKitBRAWAssetHookInstallMutex);
     if (sSpliceKitBRAWOriginalUTTypeConformsToIMP) return YES;
 
     Class utTypeClass = objc_getClass("UTType");
@@ -327,13 +329,14 @@ SPLICEKIT_BRAW_EXTERN_C BOOL SpliceKit_installBRAWUTITypeConformanceHook(void) {
         return NO;
     }
 
-    sSpliceKitBRAWOriginalUTTypeConformsToIMP = method_setImplementation(
-        conformsMethod, (IMP)SpliceKitBRAWUTTypeConformsToOverride);
+    sSpliceKitBRAWOriginalUTTypeConformsToIMP = method_getImplementation(conformsMethod);
+    method_setImplementation(conformsMethod, (IMP)SpliceKitBRAWUTTypeConformsToOverride);
     SpliceKitBRAWTrace(@"[uti-hook] installed -[UTType conformsToType:] swizzle");
     return sSpliceKitBRAWOriginalUTTypeConformsToIMP != NULL;
 }
 
 SPLICEKIT_BRAW_EXTERN_C BOOL SpliceKit_installBRAWAVURLAssetMIMEHook(void) {
+    std::lock_guard<std::mutex> lock(sSpliceKitBRAWAssetHookInstallMutex);
     Class cls = objc_getClass("AVURLAsset");
     if (!cls) {
         SpliceKitBRAWTrace(@"[av-hook] AVURLAsset class unavailable");
@@ -343,8 +346,8 @@ SPLICEKIT_BRAW_EXTERN_C BOOL SpliceKit_installBRAWAVURLAssetMIMEHook(void) {
     if (!sSpliceKitBRAWOriginalAVURLAssetInitIMP) {
         Method initMethod = class_getInstanceMethod(cls, @selector(initWithURL:options:));
         if (initMethod) {
-            sSpliceKitBRAWOriginalAVURLAssetInitIMP = method_setImplementation(
-                initMethod, (IMP)SpliceKitBRAWAVURLAssetInitOverride);
+            sSpliceKitBRAWOriginalAVURLAssetInitIMP = method_getImplementation(initMethod);
+            method_setImplementation(initMethod, (IMP)SpliceKitBRAWAVURLAssetInitOverride);
             SpliceKitBRAWTrace(@"[av-hook] installed -[AVURLAsset initWithURL:options:] swizzle");
         } else {
             SpliceKitBRAWTrace(@"[av-hook] -[AVURLAsset initWithURL:options:] not found");
@@ -354,8 +357,8 @@ SPLICEKIT_BRAW_EXTERN_C BOOL SpliceKit_installBRAWAVURLAssetMIMEHook(void) {
     if (!sSpliceKitBRAWOriginalAVURLAssetClassMethodIMP) {
         Method classMethod = class_getClassMethod(cls, @selector(URLAssetWithURL:options:));
         if (classMethod) {
-            sSpliceKitBRAWOriginalAVURLAssetClassMethodIMP = method_setImplementation(
-                classMethod, (IMP)SpliceKitBRAWAVURLAssetClassMethodOverride);
+            sSpliceKitBRAWOriginalAVURLAssetClassMethodIMP = method_getImplementation(classMethod);
+            method_setImplementation(classMethod, (IMP)SpliceKitBRAWAVURLAssetClassMethodOverride);
             SpliceKitBRAWTrace(@"[av-hook] installed +[AVURLAsset URLAssetWithURL:options:] swizzle");
         } else {
             SpliceKitBRAWTrace(@"[av-hook] +[AVURLAsset URLAssetWithURL:options:] not found");

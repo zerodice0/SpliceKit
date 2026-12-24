@@ -9,14 +9,14 @@
 #import "SpliceKitServerInternal.h"
 
 typedef struct {
+    id sequence;
     id selectedClip;
-    id hexFormEffect;
     NSURL *mediaURL;
-    double playheadTime;
-    double clipStart;
-    double clipDuration;
-    double trimStart;
-    double frameRate;
+    CMTimeRange timelineRange;
+    CMTimeRange clippedRange;
+    CMTime mediaOrigin;
+    CMTime playhead;
+    CMTime frameDuration;
 } SpliceKitStabilizationClip;
 
 typedef struct {

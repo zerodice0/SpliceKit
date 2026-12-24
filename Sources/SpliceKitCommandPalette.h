@@ -65,8 +65,8 @@ typedef NS_ENUM(NSInteger, SpliceKitCommandCategory) {
 
 // AI engine selection
 @property (nonatomic, assign) SpliceKitAIEngine aiEngine;
-@property (nonatomic, strong) NSString *gemmaModel;
-@property (nonatomic, strong) NSTask *mlxServerTask;
+@property (atomic, strong) NSString *gemmaModel;
+@property (atomic, strong) NSTask *mlxServerTask;
 
 @end
 

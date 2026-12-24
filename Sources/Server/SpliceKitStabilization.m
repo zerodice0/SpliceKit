@@ -4,215 +4,117 @@
 //
 
 #import "SpliceKitStabilizationInternal.h"
+#import "SpliceKitTimelineEdit.h"
 
 static NSDictionary *SpliceKit_applyStabilizationKeyframes(const SpliceKitStabilizationClip *clip,
-                                                           const SpliceKitStabilizationTracking *tracking,
-                                                           NSUInteger *outKeyframesSet) {
-    __block NSDictionary *result = nil;
-    __block id selectedClip = clip->selectedClip;
-    __block id hexFormEffect = clip->hexFormEffect;
-    double frameRate = clip->frameRate;
-    NSMutableArray *frameDeltas = tracking->frameDeltas;
-    size_t imgWidth = tracking->imgWidth;
-    size_t imgHeight = tracking->imgHeight;
-
-    // Step 4: Apply inverse position keyframes
-    __block NSUInteger keyframesSet = 0;
-
-    // Step 4: Apply position keyframes through FCP's undo system
-    SpliceKit_executeOnMainThread(^{
-        @try {
-            // Use FFUndoHandler for proper undo registration
-            id toolObj = selectedClip;
-            if ([selectedClip respondsToSelector:NSSelectorFromString(@"representedToolObject")]) {
-                id rto = ((id (*)(id, SEL))objc_msgSend)(selectedClip, NSSelectorFromString(@"representedToolObject"));
-                if (rto) toolObj = rto;
-            }
-
-            // Get project document and undo handler
-            id projDoc = nil;
-            @try {
-                projDoc = ((id (*)(id, SEL))objc_msgSend)(toolObj, NSSelectorFromString(@"projectDocument"));
-            } @catch(NSException *e) {}
-
-            id undoHandler = nil;
-            if (projDoc) {
-                @try {
-                    undoHandler = ((id (*)(id, SEL))objc_msgSend)(projDoc, NSSelectorFromString(@"undoHandler"));
-                } @catch(NSException *e) {}
-            }
-
-            // Begin undoable operation
-            if (undoHandler) {
-                ((void (*)(id, SEL, id))objc_msgSend)(undoHandler,
-                    NSSelectorFromString(@"undoableBegin:"), @"Subject Stabilize");
-            }
-
-            // Set position keyframes using direct objc_msgSend with CMTime by value
-            // CMTime is a 32-byte struct — on ARM64 it's passed in registers
-            typedef void (*SetPixelPosFn)(id, SEL, CMTime, double, double, double, unsigned int);
-            SetPixelPosFn setPixelPos = (SetPixelPosFn)objc_msgSend;
-            SEL setPosSel = NSSelectorFromString(@"setPixelPositionAtTime:curveX:curveY:curveZ:options:");
-
-            if ([hexFormEffect respondsToSelector:setPosSel]) {
-                // Smooth the tracking data: apply a simple moving average to reduce jitter
-                // and clamp maximum displacement to 15% of frame dimensions
-                double maxDisplaceX = imgWidth * 0.15;
-                double maxDisplaceY = imgHeight * 0.15;
-                int windowSize = 5; // frames for smoothing
-
-                for (NSUInteger fi = 0; fi < frameDeltas.count; fi++) {
-                    // Moving average smoothing
-                    double avgDx = 0, avgDy = 0;
-                    int count = 0;
-                    for (int w = -(windowSize/2); w <= (windowSize/2); w++) {
-                        NSInteger idx = (NSInteger)fi + w;
-                        if (idx >= 0 && idx < (NSInteger)frameDeltas.count) {
-                            avgDx += [frameDeltas[idx][@"dx"] doubleValue];
-                            avgDy += [frameDeltas[idx][@"dy"] doubleValue];
-                            count++;
-                        }
-                    }
-                    avgDx /= count;
-                    avgDy /= count;
-
-                    double time = [frameDeltas[fi][@"time"] doubleValue];
-
-                    // Convert to pixels (inverse to stabilize)
-                    double pixelDX = -avgDx * imgWidth;
-                    double pixelDY = avgDy * imgHeight; // Vision Y is flipped vs FCP
-
-                    // Clamp to prevent extreme shifts
-                    if (pixelDX > maxDisplaceX) pixelDX = maxDisplaceX;
-                    if (pixelDX < -maxDisplaceX) pixelDX = -maxDisplaceX;
-                    if (pixelDY > maxDisplaceY) pixelDY = maxDisplaceY;
-                    if (pixelDY < -maxDisplaceY) pixelDY = -maxDisplaceY;
-
-                    CMTime cmTime = CMTimeMakeWithSeconds(time, (int32_t)(frameRate * 100));
-
-                    setPixelPos(hexFormEffect, setPosSel, cmTime, pixelDX, pixelDY, 0.0, 0);
-                    keyframesSet++;
-                }
-            }
-
-            // Scale up slightly (105%) to hide edge movement from stabilization
-            SEL setScaleSel = NSSelectorFromString(@"setScaleAtTime:curveX:curveY:curveZ:options:");
-            if ([hexFormEffect respondsToSelector:setScaleSel]) {
-                typedef void (*SetScaleFn)(id, SEL, CMTime, double, double, double, unsigned int);
-                SetScaleFn setScale = (SetScaleFn)objc_msgSend;
-                CMTime t0 = CMTimeMakeWithSeconds(0, (int32_t)(frameRate * 100));
-                setScale(hexFormEffect, setScaleSel, t0, 1.05, 1.05, 1.0, 0);
-            }
-
-            // Verify: read back position at first keyframe time to confirm it stuck
-            SEL getPosSel = NSSelectorFromString(@"getPixelPositionAtTime:x:y:z:");
-            if (frameDeltas.count > 0 && [hexFormEffect respondsToSelector:getPosSel]) {
-                double t0 = [frameDeltas[frameDeltas.count / 2][@"time"] doubleValue];
-                CMTime checkTime = CMTimeMakeWithSeconds(t0, (int32_t)(frameRate * 100));
-
-                typedef void (*GetPosFn)(id, SEL, CMTime, double*, double*, double*);
-                GetPosFn getPos = (GetPosFn)objc_msgSend;
-                double rx = 9999, ry = 9999, rz = 9999;
-                getPos(hexFormEffect, getPosSel, checkTime, &rx, &ry, &rz);
-                SpliceKit_log(@"[Stabilize] Verify: position at t=%.2f is (%.1f, %.1f, %.1f)", t0, rx, ry, rz);
-                // Store for response
-                objc_setAssociatedObject(hexFormEffect, "verifyX", @(rx), OBJC_ASSOCIATION_RETAIN);
-                objc_setAssociatedObject(hexFormEffect, "verifyY", @(ry), OBJC_ASSOCIATION_RETAIN);
-            }
-
-            // End undoable operation
-            if (undoHandler) {
-                ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(undoHandler,
-                    NSSelectorFromString(@"undoableEnd:save:error:"), nil, YES, nil);
-            }
-
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception applying keyframes: %@", e.reason]};
+                                                           const SpliceKitStabilizationTracking *tracking) {
+    NSArray *deltas = tracking->frameDeltas;
+    NSUInteger count = MIN(deltas.count, 600);
+    size_t width = tracking->imgWidth, height = tracking->imgHeight;
+    int32_t timescale = clip->frameDuration.timescale;
+    CMTimeRange clippedRange = clip->clippedRange;
+    typedef struct { CMTime time; double x, y; } Keyframe;
+    NSMutableData *keyframeData = [NSMutableData dataWithLength:count * sizeof(Keyframe)];
+    Keyframe *keys = keyframeData.mutableBytes;
+    for (NSUInteger i = 0; i < count; i++) {
+        NSUInteger frame = count == 1 ? 0 : i * (deltas.count - 1) / (count - 1);
+        NSUInteger first = frame < 2 ? 0 : frame - 2;
+        NSUInteger last = MIN(frame + 2, deltas.count - 1);
+        double x = 0, y = 0;
+        for (NSUInteger j = first; j <= last; j++) {
+            x -= [deltas[j][@"dx"] doubleValue];
+            y += [deltas[j][@"dy"] doubleValue];
         }
-    });
-
-    if (result) return result;
-
-    SpliceKit_log(@"[Stabilize] Applied %lu position keyframes + 105%% scale",
-        (unsigned long)keyframesSet);
-    *outKeyframesSet = keyframesSet;
-    return nil;
-}
-
-#pragma mark - Subject Stabilization (Lock-On)
-//
-// Uses Apple's Vision framework to track a person in a clip, then applies
-// inverse position/scale keyframes to keep the subject centered. Think of it
-// as a "lock-on" camera that stabilizes around the detected subject.
-//
-NSDictionary *SpliceKit_handleSubjectStabilize(NSDictionary *params) {
-    // Stabilize the selected clip around a tracked subject.
-    // The subject stays fixed on screen while the background moves.
-    //
-    // Flow:
-    // 1. Get selected clip and its media URL
-    // 2. Get playhead time as the reference frame (where subject is)
-    // 3. Use Vision framework to detect and track the subject
-    // 4. Compute inverse position deltas per frame
-    // 5. Apply position keyframes on the clip's FFHeXFormEffect
-
-    SpliceKitStabilizationClip clip = {0};
-    NSDictionary *result = SpliceKit_getStabilizationClip(&clip);
-    if (result) return result;
-
-    SpliceKitStabilizationTracking tracking = {0};
-    result = SpliceKit_trackStabilizationSubject(&clip, &tracking);
-    if (result) return result;
-
-    NSUInteger keyframesSet = 0;
-    result = SpliceKit_applyStabilizationKeyframes(&clip, &tracking, &keyframesSet);
-    if (result) return result;
-
-    __unsafe_unretained id hexFormEffect = clip.hexFormEffect;
-    __unsafe_unretained NSMutableArray *frameDeltas = tracking.frameDeltas;
-    double clipDuration = clip.clipDuration;
-    size_t imgWidth = tracking.imgWidth;
-    size_t imgHeight = tracking.imgHeight;
-    double refCenterX = tracking.refCenterX;
-    double refCenterY = tracking.refCenterY;
-    int frameCount = tracking.frameCount;
-
-    // Collect some debug info about the deltas
-    double maxDx = 0, maxDy = 0;
-    for (NSDictionary *d in frameDeltas) {
-        double adx = fabs([d[@"dx"] doubleValue]);
-        double ady = fabs([d[@"dy"] doubleValue]);
-        if (adx > maxDx) maxDx = adx;
-        if (ady > maxDy) maxDy = ady;
+        CMTime offset = CMTimeMakeWithSeconds([deltas[frame][@"time"] doubleValue], timescale);
+        keys[i] = (Keyframe){
+            CMTimeAdd(clippedRange.start, offset),
+            width * fmax(-0.15, fmin(0.15, x / (last - first + 1))),
+            height * fmax(-0.15, fmin(0.15, y / (last - first + 1))),
+        };
     }
 
-    BOOL hasSetPos = [hexFormEffect respondsToSelector:NSSelectorFromString(@"setPixelPositionAtTime:curveX:curveY:curveZ:options:")];
-    BOOL hasOffsetPos = [hexFormEffect respondsToSelector:NSSelectorFromString(@"offsetPixelPositionAtTime:deltaX:deltaY:deltaZ:options:")];
-    BOOL hasGetPos = [hexFormEffect respondsToSelector:NSSelectorFromString(@"getPixelPositionAtTime:x:y:z:")];
-    BOOL hasSetScale = [hexFormEffect respondsToSelector:NSSelectorFromString(@"setScaleAtTime:curveX:curveY:curveZ:options:")];
+    id selected = clip->selectedClip;
+    id originalSequence = clip->sequence;
+    CMTimeRange originalTimelineRange = clip->timelineRange;
+    CMTime mediaOrigin = clip->mediaOrigin;
+    __block NSDictionary *effectInfo = nil;
+    NSString *failure = SpliceKit_performTimelineEdit(@"Subject Stabilize", ^NSString *(id timeline, id sequence, id root) {
+        if (sequence != originalSequence ||
+            ((id (*)(id, SEL))objc_msgSend)(selected, @selector(sequence)) != sequence ||
+            !CMTimeRangeEqual(originalTimelineRange, ((CMTimeRange (*)(id, SEL))STRET_MSG)(selected, @selector(timelineRange))) ||
+            !CMTimeRangeEqual(clippedRange, ((CMTimeRange (*)(id, SEL))STRET_MSG)(selected, @selector(clippedRange))) ||
+            CMTimeCompare(mediaOrigin, ((CMTimeRange (*)(id, SEL))STRET_MSG)(selected, @selector(unclippedRange)).start) != 0) {
+            return @"The clip changed while stabilization was tracking. Try again.";
+        }
 
+        Class effects = objc_getClass("FFCutawayEffects");
+        SEL transformSel = @selector(transformEffectForObject:createIfAbsent:);
+        if (![effects respondsToSelector:transformSel]) return @"Transform effects are unavailable in this Final Cut Pro version";
+        id effect = ((id (*)(Class, SEL, id, BOOL))objc_msgSend)(effects, transformSel, selected, NO);
+        if (!effect) effect = ((id (*)(Class, SEL, id, BOOL))objc_msgSend)(effects, transformSel, selected, YES);
+        SEL pos = @selector(setPixelPositionAtTime:curveX:curveY:curveZ:options:);
+        SEL scale = @selector(setScaleAtTime:curveX:curveY:curveZ:options:);
+        SEL read = @selector(getPixelPositionAtTime:x:y:z:);
+        if (![effect respondsToSelector:pos]) return @"The clip does not have an editable transform effect";
+
+        typedef void (*SetCurveFn)(id, SEL, CMTime, double, double, double, unsigned int);
+        SetCurveFn setCurve = (SetCurveFn)objc_msgSend;
+        const Keyframe *frames = keyframeData.bytes;
+        for (NSUInteger i = 0; i < count; i++) {
+            setCurve(effect, pos, frames[i].time, frames[i].x, frames[i].y, 0, 0);
+        }
+        BOOL hasScale = [effect respondsToSelector:scale];
+        if (hasScale) setCurve(effect, scale, clippedRange.start, 1.05, 1.05, 1.0, 0);
+
+        BOOL hasRead = [effect respondsToSelector:read];
+        double x = NAN, y = NAN, z = NAN;
+        if (hasRead) {
+            ((void (*)(id, SEL, CMTime, double *, double *, double *))objc_msgSend)(effect, read, frames[count / 2].time, &x, &y, &z);
+        }
+        effectInfo = @{
+            @"effectClass": NSStringFromClass([effect class]),
+            @"hasSetPixelPosition": @YES,
+            @"hasOffsetPixelPosition": @([effect respondsToSelector:@selector(offsetPixelPositionAtTime:deltaX:deltaY:deltaZ:options:)]),
+            @"hasGetPixelPosition": @(hasRead),
+            @"hasSetScale": @(hasScale),
+            @"verifyPosX": isfinite(x) ? (id)@(x) : @"n/a",
+            @"verifyPosY": isfinite(y) ? (id)@(y) : @"n/a",
+        };
+        return nil;
+    });
+    if (failure) return @{@"error": failure};
+
+    double maxDx = 0, maxDy = 0;
+    for (NSDictionary *delta in deltas) {
+        maxDx = fmax(maxDx, fabs([delta[@"dx"] doubleValue]));
+        maxDy = fmax(maxDy, fabs([delta[@"dy"] doubleValue]));
+    }
+    NSMutableDictionary *debug = [effectInfo mutableCopy];
+    [debug addEntriesFromDictionary:@{
+        @"maxDeltaX_normalized": @(maxDx), @"maxDeltaY_normalized": @(maxDy),
+        @"maxDeltaX_pixels": @(maxDx * width), @"maxDeltaY_pixels": @(maxDy * height),
+        @"imgSize": [NSString stringWithFormat:@"%zux%zu", width, height],
+    }];
     return @{
         @"status": @"ok",
-        @"framesTracked": @(frameCount),
-        @"keyframesApplied": @(keyframesSet),
-        @"clipDuration": @(clipDuration),
-        @"referencePosition": @{
-            @"x": @(refCenterX),
-            @"y": @(refCenterY),
-        },
-        @"debug": @{
-            @"effectClass": NSStringFromClass([hexFormEffect class]),
-            @"maxDeltaX_normalized": @(maxDx),
-            @"maxDeltaY_normalized": @(maxDy),
-            @"maxDeltaX_pixels": @(maxDx * imgWidth),
-            @"maxDeltaY_pixels": @(maxDy * imgHeight),
-            @"imgSize": [NSString stringWithFormat:@"%zux%zu", imgWidth, imgHeight],
-            @"hasSetPixelPosition": @(hasSetPos),
-            @"hasOffsetPixelPosition": @(hasOffsetPos),
-            @"hasGetPixelPosition": @(hasGetPos),
-            @"hasSetScale": @(hasSetScale),
-            @"verifyPosX": objc_getAssociatedObject(hexFormEffect, "verifyX") ?: @"n/a",
-            @"verifyPosY": objc_getAssociatedObject(hexFormEffect, "verifyY") ?: @"n/a",
-        },
+        @"framesTracked": @(tracking->frameCount),
+        @"keyframesApplied": @(count),
+        @"clipDuration": @(CMTimeGetSeconds(originalTimelineRange.duration)),
+        @"referencePosition": @{@"x": @(tracking->refCenterX), @"y": @(tracking->refCenterY)},
+        @"debug": debug,
     };
+}
+
+NSDictionary *SpliceKit_handleSubjectStabilize(NSDictionary *params) {
+    if ([NSThread isMainThread]) return @{@"error": @"Subject stabilization must run off the main thread"};
+    @try {
+        SpliceKitStabilizationClip clip = {0};
+        NSDictionary *failure = SpliceKit_getStabilizationClip(&clip);
+        if (failure) return failure;
+        SpliceKitStabilizationTracking tracking = {0};
+        failure = SpliceKit_trackStabilizationSubject(&clip, &tracking);
+        return failure ?: SpliceKit_applyStabilizationKeyframes(&clip, &tracking);
+    } @catch (NSException *e) {
+        return @{@"error": [NSString stringWithFormat:@"Subject stabilization failed: %@", e.reason ?: e.name]};
+    }
 }

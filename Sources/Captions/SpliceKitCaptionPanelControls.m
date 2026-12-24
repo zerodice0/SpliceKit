@@ -62,7 +62,7 @@
     NSString *word3 = s.allCaps ? @"BROWN FOX" : @"brown fox";
 
     CGFloat previewFontSize = MIN(s.fontSize * 0.4, 36);
-    NSFont *font = [NSFont fontWithName:s.font size:previewFontSize] ?:
+    NSFont *font = [NSFont fontWithName:s.font ?: @"Helvetica Neue" size:previewFontSize] ?:
                    [NSFont boldSystemFontOfSize:previewFontSize];
 
     NSMutableDictionary *normalAttrs = [@{
@@ -165,27 +165,18 @@
 - (void)highlightToggled:(id)sender { self.style.wordByWordHighlight = (self.wordHighlightCheckbox.state == NSControlStateValueOn); [self updatePreview]; [self persistCaptionDraftStateForCurrentSequence]; }
 
 - (void)groupingChanged:(id)sender {
-    self.groupingMode = (SpliceKitCaptionGrouping)self.groupingPopup.indexOfSelectedItem;
-    if (self.mutableWords.count > 0) [self regroupSegments];
+    NSInteger selected = self.groupingPopup.indexOfSelectedItem;
+    if (selected < SpliceKitCaptionGroupingByWordCount || selected > SpliceKitCaptionGroupingSocial) return;
+    self.groupingMode = (SpliceKitCaptionGrouping)selected;
+    if (self.captionWords.count > 0) [self regroupSegments];
     [self persistCaptionDraftStateForCurrentSequence];
 }
 
 - (void)transcribeClicked:(id)sender { [self transcribeTimeline]; }
 
 - (void)generateClicked:(id)sender {
-    self.generateButton.enabled = NO;
-    self.statusLabel.stringValue = @"Generating captions...";
-    // Must run on background thread — generateCaptions does dispatch_sync to main
-    // for the import step, which would deadlock if called from main thread.
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSDictionary *result = [self generateCaptions];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self.generateButton.enabled = YES;
-            if (result[@"error"]) {
-                self.statusLabel.stringValue = [NSString stringWithFormat:@"Error: %@", result[@"error"]];
-            }
-        });
-    });
+    NSString *error = [self startCaptionGenerationWithMaxWords:nil];
+    if (error) self.statusLabel.stringValue = error;
 }
 
 - (void)exportSRTClicked:(id)sender {

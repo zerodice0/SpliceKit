@@ -149,10 +149,10 @@ static void SpliceKitLua_buildActionSets(void) {
     ]];
 }
 
-// C function closures for __index (ObjC blocks can't be used as lua_CFunction)
-static int sk_dynamic_timeline_action(lua_State *L) {
-    const char *action = lua_tostring(L, lua_upvalueindex(1));
-    NSDictionary *params = @{@"action": @(action)};
+SK_LUA_BRIDGE(static, sk_dynamic_timeline_action) {
+    NSString *action = SpliceKitLua_stringAt(L, lua_upvalueindex(1));
+    if (!action) [NSException raise:NSInvalidArgumentException format:@"Invalid timeline action"];
+    NSDictionary *params = @{@"action": action};
     NSDictionary *result = SpliceKitLua_callHandler(^{
         return SpliceKit_handleTimelineAction(params);
     });
@@ -160,9 +160,10 @@ static int sk_dynamic_timeline_action(lua_State *L) {
     return 1;
 }
 
-static int sk_dynamic_playback_action(lua_State *L) {
-    const char *action = lua_tostring(L, lua_upvalueindex(1));
-    NSDictionary *params = @{@"action": @(action)};
+SK_LUA_BRIDGE(static, sk_dynamic_playback_action) {
+    NSString *action = SpliceKitLua_stringAt(L, lua_upvalueindex(1));
+    if (!action) [NSException raise:NSInvalidArgumentException format:@"Invalid playback action"];
+    NSDictionary *params = @{@"action": action};
     NSDictionary *result = SpliceKitLua_callHandler(^{
         return SpliceKit_handlePlayback(params);
     });
@@ -170,11 +171,16 @@ static int sk_dynamic_playback_action(lua_State *L) {
     return 1;
 }
 
-// __index metamethod: when sk.something is accessed and it's not in the table,
-// check if it maps to a timeline or playback action, and return a closure.
-int sk_index(lua_State *L) {
-    const char *key = luaL_checkstring(L, 2);
-    NSString *name = @(key);
+static int SpliceKitLua_makeActionClosure(lua_State *L) {
+    const lua_CFunction *action = lua_touserdata(L, 1);
+    lua_pushvalue(L, 2);
+    lua_pushcclosure(L, *action, 1);
+    return 1;
+}
+
+// Resolve known timeline and playback actions for sk.something.
+SK_LUA_BRIDGE(, sk_index) {
+    NSString *name = SpliceKitLua_checkString(L, 2);
 
     SpliceKitLua_buildSnakeMap();
     SpliceKitLua_buildActionSets();
@@ -183,18 +189,15 @@ int sk_index(lua_State *L) {
     NSString *mapped = sSnakeToCamelMap[name];
     NSString *actionName = mapped ?: name;
 
-    if ([sTimelineActions containsObject:actionName]) {
-        lua_pushstring(L, [actionName UTF8String]);
-        lua_pushcclosure(L, sk_dynamic_timeline_action, 1);
-        return 1;
-    }
+    lua_CFunction action = NULL;
+    if ([sTimelineActions containsObject:actionName]) action = sk_dynamic_timeline_action;
+    else if ([sPlaybackActions containsObject:actionName]) action = sk_dynamic_playback_action;
 
-    if ([sPlaybackActions containsObject:actionName]) {
-        lua_pushstring(L, [actionName UTF8String]);
-        lua_pushcclosure(L, sk_dynamic_playback_action, 1);
-        return 1;
+    if (action) {
+        SpliceKitLua_pushValue(L, actionName);
+        SpliceKitLua_protect(L, SpliceKitLua_makeActionClosure, &action, 1, 1);
+    } else {
+        lua_pushnil(L);
     }
-
-    lua_pushnil(L);
     return 1;
 }

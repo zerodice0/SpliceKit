@@ -113,7 +113,8 @@ static BOOL VP9HookMethod(Class cls, SEL sel, IMP replacement, IMP *outOriginal,
         VP9HostLog(@"%@ already installed", label);
         return YES;
     }
-    *outOriginal = method_setImplementation(method, replacement);
+    *outOriginal = method_getImplementation(method);
+    method_setImplementation(method, replacement);
     VP9HostLog(@"installed %@", label);
     return *outOriginal != NULL;
 }

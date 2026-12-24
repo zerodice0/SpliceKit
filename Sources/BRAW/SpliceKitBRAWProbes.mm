@@ -221,61 +221,61 @@ NSArray<NSString *> *SpliceKitBRAWResolveProbePaths(NSDictionary *params,
         }
     }
 
-    NSString *singleHandle = [params[@"handle"] isKindOfClass:[NSString class]] ? params[@"handle"] : @"";
-    if (singleHandle.length > 0) {
-        id object = SpliceKit_resolveHandle(singleHandle);
-        NSString *path = SpliceKitBRAWNormalizeProbePath(SpliceKitBRAWMediaURLForClipObject(object));
-        if (path.length > 0) {
-            SpliceKitBRAWAppendPath(paths, skipped, path, [NSString stringWithFormat:@"handle:%@", singleHandle]);
-        } else {
-            [skipped addObject:@{
-                @"source": [NSString stringWithFormat:@"handle:%@", singleHandle],
-                @"reason": @"Handle did not resolve to a clip media URL",
-            }];
+    NSMutableArray<NSString *> *handles = [NSMutableArray array];
+    NSString *singleHandle = SpliceKit_jsonString(params[@"handle"]);
+    if (singleHandle.length > 0) [handles addObject:singleHandle];
+    if ([params[@"handles"] isKindOfClass:[NSArray class]]) {
+        for (id value in params[@"handles"]) {
+            NSString *handle = SpliceKit_jsonString(value);
+            if (handle) [handles addObject:handle];
         }
     }
-
-    id manyHandles = params[@"handles"];
-    if ([manyHandles isKindOfClass:[NSArray class]]) {
-        for (id value in (NSArray *)manyHandles) {
-            if (![value isKindOfClass:[NSString class]]) continue;
-            NSString *handle = (NSString *)value;
-            id object = SpliceKit_resolveHandle(handle);
-            NSString *path = SpliceKitBRAWNormalizeProbePath(SpliceKitBRAWMediaURLForClipObject(object));
-            if (path.length > 0) {
-                SpliceKitBRAWAppendPath(paths, skipped, path, [NSString stringWithFormat:@"handle:%@", handle]);
-            } else {
-                [skipped addObject:@{
-                    @"source": [NSString stringWithFormat:@"handle:%@", handle],
-                    @"reason": @"Handle did not resolve to a clip media URL",
-                }];
+    if (handles.count > 0) {
+        NSMutableArray<NSString *> *mediaPaths = [NSMutableArray arrayWithCapacity:handles.count];
+        SpliceKit_executeOnMainThread(^{
+            for (NSString *handle in handles) {
+                NSURL *url = SpliceKitBRAWMediaURLForClipObject(SpliceKit_resolveHandle(handle));
+                [mediaPaths addObject:url.isFileURL ? (url.path ?: @"") : @""];
             }
-        }
+        });
+        [mediaPaths enumerateObjectsUsingBlock:^(NSString *value, NSUInteger index, BOOL *stop) {
+            NSString *source = [NSString stringWithFormat:@"handle:%@", handles[index]];
+            NSString *path = value.length > 0 ? SpliceKitBRAWNormalizeProbePath(value) : nil;
+            if (path.length > 0) {
+                SpliceKitBRAWAppendPath(paths, skipped, path, source);
+            } else {
+                [skipped addObject:@{@"source": source, @"reason": @"Handle did not resolve to a clip media URL"}];
+            }
+        }];
     }
 
     BOOL shouldUseSelection = (paths.count == 0) || [params[@"selected"] boolValue];
     if (shouldUseSelection) {
-        __block NSArray *selectedItems = @[];
+        NSMutableArray<NSString *> *mediaPaths = [NSMutableArray array];
         SpliceKit_executeOnMainThread(^{
             id timeline = SpliceKit_getActiveTimelineModule();
             if (!timeline) return;
 
+            NSArray *selectedItems = nil;
             SEL richSel = NSSelectorFromString(@"selectedItems:includeItemBeforePlayheadIfLast:");
             if ([timeline respondsToSelector:richSel]) {
                 id result = ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)(timeline, richSel, NO, NO);
-                selectedItems = [SpliceKitBRAWArrayFromContainer(result) copy];
-                if (selectedItems.count > 0) return;
+                selectedItems = SpliceKitBRAWArrayFromContainer(result);
             }
 
             SEL selectedSel = @selector(selectedItems);
-            if ([timeline respondsToSelector:selectedSel]) {
+            if (selectedItems.count == 0 && [timeline respondsToSelector:selectedSel]) {
                 id result = ((id (*)(id, SEL))objc_msgSend)(timeline, selectedSel);
-                selectedItems = [SpliceKitBRAWArrayFromContainer(result) copy];
+                selectedItems = SpliceKitBRAWArrayFromContainer(result);
+            }
+            for (id item in selectedItems) {
+                NSURL *url = SpliceKitBRAWMediaURLForClipObject(item);
+                [mediaPaths addObject:url.isFileURL ? (url.path ?: @"") : @""];
             }
         });
 
-        for (id item in selectedItems) {
-            NSString *path = SpliceKitBRAWNormalizeProbePath(SpliceKitBRAWMediaURLForClipObject(item));
+        for (NSString *value in mediaPaths) {
+            NSString *path = value.length > 0 ? SpliceKitBRAWNormalizeProbePath(value) : nil;
             if (path.length > 0) {
                 SpliceKitBRAWAppendPath(paths, skipped, path, @"selected");
             } else {

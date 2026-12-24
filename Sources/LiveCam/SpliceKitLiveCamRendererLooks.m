@@ -5,13 +5,6 @@
 
 #import "SpliceKitLiveCamInternal.h"
 
-static BOOL SpliceKitLiveCamTimestampOverlayEnabled(void) {
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    id stored = [defaults objectForKey:kLiveCamTimestampOverlayKey];
-    if (!stored) return YES;
-    return [defaults boolForKey:kLiveCamTimestampOverlayKey];
-}
-
 CIImage *SpliceKitLiveCamApplyFilter(CIImage *image,
                                             NSString *filterName,
                                             NSDictionary<NSString *, id> *parameters) {
@@ -115,6 +108,7 @@ static CIImage *SpliceKitLiveCamSolidColorImage(CIColor *color, CGRect rect) {
                          maskParams:(SpliceKitLiveCamMaskParams *)maskParams
                     backgroundColor:(CIColor *)backgroundColor
                            mirrored:(BOOL)mirrored
+                   timestampOverlay:(BOOL)timestampOverlay
                           recording:(BOOL)recording
                          canvasSize:(CGSize)canvasSize {
     if (!image) return nil;
@@ -332,8 +326,7 @@ static CIImage *SpliceKitLiveCamSolidColorImage(CIColor *color, CGRect rect) {
     }
 
     NSString *timestamp = nil;
-    if (SpliceKitLiveCamTimestampOverlayEnabled() &&
-        SpliceKitLiveCamPresetSupportsTimestampOverlay(identifier)) {
+    if (timestampOverlay && SpliceKitLiveCamPresetSupportsTimestampOverlay(identifier)) {
         timestamp = [NSDateFormatter localizedStringFromDate:[NSDate date]
                                                    dateStyle:NSDateFormatterShortStyle
                                                    timeStyle:NSDateFormatterMediumStyle];

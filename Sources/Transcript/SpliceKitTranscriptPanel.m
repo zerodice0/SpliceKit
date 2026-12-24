@@ -26,7 +26,6 @@
         _status = SpliceKitTranscriptStatusIdle;
         _mutableWords = [NSMutableArray array];
         _mutableSilences = [NSMutableArray array];
-        _pendingTranscriptions = [NSMutableArray array];
         _searchResultRanges = [NSMutableArray array];
         _currentSearchIndex = -1;
         _currentFilter = @"all";
@@ -409,36 +408,38 @@
 }
 
 - (NSArray<SpliceKitTranscriptSilence *> *)silences {
-    return [self.mutableSilences copy];
+    if ([NSThread isMainThread]) return [self.mutableSilences copy];
+
+    __block NSArray *silences = nil;
+    SpliceKit_executeOnMainThread(^{ silences = [self.mutableSilences copy]; });
+    return silences ?: @[];
 }
 
 #pragma mark - UI Helpers
 - (void)updateStatusUI:(NSString *)message {
-    dispatch_async(dispatch_get_main_queue(), ^{
+    if ([NSThread isMainThread]) {
         self.statusLabel.stringValue = message;
-    });
+    } else {
+        SpliceKit_executeOnMainThreadAsync(^{ self.statusLabel.stringValue = message; });
+    }
 }
 
-- (void)openSpeechRecognitionSettings {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        // macOS 13+ uses the new System Settings URL scheme
-        NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition"];
-        [[NSWorkspace sharedWorkspace] openURL:url];
-    });
+- (void)stopTranscriptionProgress {
+    self.spinner.hidden = YES;
+    [self.spinner stopAnimation:nil];
+    self.progressBar.hidden = YES;
+    [self.progressBar stopAnimation:nil];
+    self.refreshButton.enabled = YES;
 }
 
 - (void)setErrorState:(NSString *)error {
+    self.transcriptionJob = nil;
+    self.status = SpliceKitTranscriptStatusError;
+    self.errorMessage = error;
     SpliceKit_log(@"[Transcript] Error: %@", error);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        self.status = SpliceKitTranscriptStatusError;
-        self.errorMessage = error;
-        [self updateStatusUI:[NSString stringWithFormat:@"Error: %@", error]];
-        self.spinner.hidden = YES;
-        [self.spinner stopAnimation:nil];
-        self.progressBar.hidden = YES;
-        self.refreshButton.enabled = YES;
-        self.deleteSilencesButton.enabled = NO;
-    });
+    [self stopTranscriptionProgress];
+    self.deleteSilencesButton.enabled = NO;
+    [self updateStatusUI:[NSString stringWithFormat:@"Error: %@", error]];
 }
 
 #pragma mark - NSTextView Delegate

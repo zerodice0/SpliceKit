@@ -4,6 +4,7 @@
 //
 
 #import "BRAWVideoDecoderInternal.h"
+#include <atomic>
 
 using namespace SpliceKitBRAW;
 
@@ -28,25 +29,7 @@ static bool ExtractFrameIndex(CMSampleBufferRef sampleBuffer, uint32_t &frameInd
         return false;
     }
 
-    CMBlockBufferRef contiguous = nullptr;
-    if (!CMBlockBufferIsRangeContiguous(dataBuffer, 0, 0)) {
-        if (CMBlockBufferCreateContiguous(kCFAllocatorDefault, dataBuffer, kCFAllocatorDefault, nullptr, 0, 0, 0, &contiguous) != noErr || !contiguous) {
-            return false;
-        }
-        dataBuffer = contiguous;
-    }
-
-    char *data = nullptr;
-    OSStatus status = CMBlockBufferGetDataPointer(dataBuffer, 0, nullptr, nullptr, &data);
-    if (contiguous) {
-        CFRelease(contiguous);
-    }
-    if (status != noErr || !data) {
-        return false;
-    }
-
-    memcpy(&frameIndexOut, data, sizeof(frameIndexOut));
-    return true;
+    return CMBlockBufferCopyDataBytes(dataBuffer, 0, sizeof(frameIndexOut), &frameIndexOut) == noErr;
 }
 
 static CVPixelBufferRef CreatePixelBuffer(BRAWVideoDecoder *decoder,
@@ -165,12 +148,12 @@ static void BlitBGRA_FromBGRA(uint8_t *dst, size_t dstBytesPerRow,
     }
 }
 
-static OSStatus EmitDecodedFrame_FromHostBytes(BRAWVideoDecoder *decoder,
-                                                VTVideoDecoderFrame frame,
-                                                uint32_t width,
-                                                uint32_t height,
-                                                uint32_t sizeBytes,
-                                                const uint8_t *bytes)
+static OSStatus PixelBufferFromHostBytes(BRAWVideoDecoder *decoder,
+                                        uint32_t width,
+                                        uint32_t height,
+                                        uint32_t sizeBytes,
+                                        const uint8_t *bytes,
+                                        CVPixelBufferRef *outPixelBuffer)
 {
     if (!bytes || width == 0 || height == 0 || sizeBytes == 0) {
         return kVTVideoDecoderBadDataErr;
@@ -189,11 +172,10 @@ static OSStatus EmitDecodedFrame_FromHostBytes(BRAWVideoDecoder *decoder,
     size_t expectedSrcBpr = (size_t)width * 4;
     size_t srcBpr = height > 0 ? (sizeBytes / height) : expectedSrcBpr;
 
-    static bool loggedOnce = false;
-    if (!loggedOnce) {
+    static std::atomic<bool> loggedOnce { false };
+    if (!loggedOnce.exchange(true, std::memory_order_relaxed)) {
         Log(@"decoder", @"pool buffer %zux%zu bpr=%zu, src %ux%u bpr=%zu (expected %zu)",
             pbW, pbH, pbBpr, width, height, srcBpr, expectedSrcBpr);
-        loggedOnce = true;
     }
 
     // Sanity: the SDK promised RGBAU8 at w*h*4 bytes. Anything else means the
@@ -231,9 +213,8 @@ static OSStatus EmitDecodedFrame_FromHostBytes(BRAWVideoDecoder *decoder,
         return kVTVideoDecoderBadDataErr;
     }
 
-    OSStatus status = VTDecoderSessionEmitDecodedFrame(decoder->session, frame, noErr, 0, pixelBuffer);
-    CFRelease(pixelBuffer);
-    return status;
+    *outPixelBuffer = pixelBuffer;
+    return noErr;
 }
 
 } // namespace
@@ -245,7 +226,16 @@ OSStatus DecodeFrame(VTVideoDecoderRef decoderRef, VTVideoDecoderFrame frame, CM
         return paramErr;
     }
 
-    std::lock_guard<std::mutex> lock(decoder->decodeMutex);
+    std::unique_lock<std::mutex> lock(decoder->decodeMutex);
+    VTVideoDecoderSession session = decoder->session;
+    if (!session) return kVTInvalidSessionErr;
+    auto emit = [&](CVPixelBufferRef pixelBuffer) {
+        // Emission can call back into InvalidateDecoder.
+        lock.unlock();
+        OSStatus status = VTDecoderSessionEmitDecodedFrame(session, frame, noErr, 0, pixelBuffer);
+        CFRelease(pixelBuffer);
+        return status;
+    };
 
     uint32_t frameIndex = 0;
     if (!ExtractFrameIndex(sampleBuffer, frameIndex)) {
@@ -285,9 +275,7 @@ OSStatus DecodeFrame(VTVideoDecoderRef decoderRef, VTVideoDecoderFrame frame, CM
         CVPixelBufferRef pb = CreatePixelBuffer(decoder);
         if (!pb) return kVTAllocationFailedErr;
         FillBytesSolid(pb);
-        OSStatus s = VTDecoderSessionEmitDecodedFrame(decoder->session, frame, noErr, 0, pb);
-        CFRelease(pb);
-        return s;
+        return emit(pb);
     }
 
     if (SKBRAWHostDecodeOptedIn() && decoder->currentPath) {
@@ -305,9 +293,7 @@ OSStatus DecodeFrame(VTVideoDecoderRef decoderRef, VTVideoDecoderFrame frame, CM
                 uint32_t w = 0, h = 0;
                 BOOL ok = hostDecodePBEye(decoder->currentPath, frameIndex, scaleHint, decoder->eyeIndex, pb, &w, &h);
                 if (ok) {
-                    OSStatus s = VTDecoderSessionEmitDecodedFrame(decoder->session, frame, noErr, 0, pb);
-                    CFRelease(pb);
-                    return s;
+                    return emit(pb);
                 }
                 CFRelease(pb);
                 Log(@"decoder", @"host decode-into-PB-eye failed frame=%u eye=%d; falling back", frameIndex, decoder->eyeIndex);
@@ -319,9 +305,7 @@ OSStatus DecodeFrame(VTVideoDecoderRef decoderRef, VTVideoDecoderFrame frame, CM
                 uint32_t w = 0, h = 0;
                 BOOL ok = hostDecodePB(decoder->currentPath, frameIndex, scaleHint, pb, &w, &h);
                 if (ok) {
-                    OSStatus s = VTDecoderSessionEmitDecodedFrame(decoder->session, frame, noErr, 0, pb);
-                    CFRelease(pb);
-                    return s;
+                    return emit(pb);
                 }
                 CFRelease(pb);
                 Log(@"decoder", @"host decode-into-PB failed frame=%u; falling back to bytes path", frameIndex);
@@ -334,9 +318,10 @@ OSStatus DecodeFrame(VTVideoDecoderRef decoderRef, VTVideoDecoderFrame frame, CM
             void *hostBytes = nullptr;
             BOOL ok = hostDecode(decoder->currentPath, frameIndex, scaleHint, 0, &w, &h, &sz, &hostBytes);
             if (ok && hostBytes && sz > 0) {
-                OSStatus status = EmitDecodedFrame_FromHostBytes(decoder, frame, w, h, sz, (const uint8_t *)hostBytes);
+                CVPixelBufferRef pb = nullptr;
+                OSStatus status = PixelBufferFromHostBytes(decoder, w, h, sz, static_cast<const uint8_t *>(hostBytes), &pb);
                 free(hostBytes);
-                return status;
+                return status == noErr ? emit(pb) : status;
             }
             if (hostBytes) free(hostBytes);
             Log(@"decoder", @"host decode-bytes failed frame=%u", frameIndex);
@@ -348,7 +333,5 @@ OSStatus DecodeFrame(VTVideoDecoderRef decoderRef, VTVideoDecoderFrame frame, CM
     CVPixelBufferRef pb = CreatePixelBuffer(decoder);
     if (!pb) return kVTAllocationFailedErr;
     FillBytesSolid(pb);
-    OSStatus s = VTDecoderSessionEmitDecodedFrame(decoder->session, frame, noErr, 0, pb);
-    CFRelease(pb);
-    return s;
+    return emit(pb);
 }

@@ -117,7 +117,7 @@ typedef NS_ENUM(NSInteger, SpliceKitTranscriptEngine) {
 
 @interface SpliceKitTranscriptPanel (SilencesAndSpeakers)
 - (void)detectSilences;                          // recompute silences from word timings
-- (void)redetectSilencesAndRefreshUI;            // detectSilences + rebuild text view
+- (NSUInteger)redetectSilencesAndRefreshUI;      // returns the number of pauses
 
 // Speaker assignment
 - (void)setSpeaker:(NSString *)speaker forWordsFrom:(NSUInteger)startIndex count:(NSUInteger)count;

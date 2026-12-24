@@ -26,7 +26,7 @@ static NSString * const kWP_CustomSpeedKey     = @"9999/10003/3336225139/3336225
 // Content opacity fade-out: 5 frames before clip end
 static const double kWP_FadeOutDuration = 5.0 / 30.0;
 
-@implementation SpliceKitCaptionPanel (WordProgress)
+@implementation SpliceKitCaptionXML
 
 #pragma mark - Word-Progress Caption Generation
 
@@ -81,8 +81,8 @@ static const double kWP_FadeOutDuration = 5.0 / 30.0;
             @"Text": w.text ?: @"",
             @"StartTime": SpliceKitCaption_durRational(w.startTime, fdN, fdD),
             @"EndTime": SpliceKitCaption_durRational(w.endTime, fdN, fdD),
-            @"RawStartTime": [NSString stringWithFormat:@"%d/100s", (int)round(w.startTime * 100)],
-            @"RawEndTime": [NSString stringWithFormat:@"%d/100s", (int)round(w.endTime * 100)],
+            @"RawStartTime": [NSString stringWithFormat:@"%lld/100s", llround(w.startTime * 100)],
+            @"RawEndTime": [NSString stringWithFormat:@"%lld/100s", llround(w.endTime * 100)],
             @"Percent": [NSString stringWithFormat:@"%.6f", pct],
             @"Data": @{@"DashedWord": @"0", @"LastWordInSentence": @"0"},
         }];
@@ -249,87 +249,40 @@ static const double kWP_FadeOutDuration = 5.0 / 30.0;
 
 #pragma mark - FCPXML Builder Helpers
 
-// Build the FCPXML document skeleton (resources + opening tags).
-// Returns the gap anchor's duration string for use in closing tags.
-- (NSMutableString *)buildFCPXMLHeader:(NSString *)projectName
-                          totalDuration:(double)totalDuration
-                              titleCount:(int *)outTitleCount
-                              tsCounter:(int *)outTsCounter {
-    int fdN = self.fdNum, fdD = self.fdDen;
-    NSString *fmtId = @"r1";
-    NSString *totalDurStr = SpliceKitCaption_durRational(totalDuration, fdN, fdD);
-    NSString *titleEffectId = @"r2";
+- (NSMutableString *)spineDocumentWithVersion:(NSString *)version {
+    return [NSMutableString stringWithFormat:
+        @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        @"<!DOCTYPE fcpxml>\n"
+        @"<fcpxml version=\"%@\">\n"
+        @"    <resources>\n"
+        @"        <format id=\"r1\" name=\"FFVideoFormat%dx%dp%d\" frameDuration=\"%d/%ds\" width=\"%d\" height=\"%d\"/>\n"
+        @"        <effect id=\"r2\" name=\"Basic Title\" uid=\".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti\"/>\n"
+        @"    </resources>\n"
+        @"    <spine>\n",
+        version, self.videoWidth, self.videoHeight, (int)round(self.frameRate),
+        self.fdNum, self.fdDen, self.videoWidth, self.videoHeight];
+}
 
-    NSMutableString *xml = [NSMutableString string];
-    [xml appendString:@"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"];
-    [xml appendString:@"<!DOCTYPE fcpxml>\n\n"];
-    [xml appendString:@"<fcpxml version=\"1.11\">\n"];
-    // Drag-compatible FCPXML: <spine> at root level, no library/event/project wrapper.
-    // This format is accepted by FCP's proFFPasteboardUTI drag handler and
-    // anchorWithPasteboard:, inserting directly as a connected storyline.
-    [xml appendString:@"    <resources>\n"];
-    [xml appendFormat:@"        <format id=\"%@\" name=\"FFVideoFormat%dx%dp%d\" "
-        @"frameDuration=\"%d/%ds\" width=\"%d\" height=\"%d\"/>\n",
-        fmtId, self.videoWidth, self.videoHeight, (int)round(self.frameRate),
-        fdN, fdD, self.videoWidth, self.videoHeight];
-    // Use FCP's built-in Basic Title — available on all installations.
-    [xml appendString:@"        <effect id=\"r2\" name=\"Basic Title\" "
-        @"uid=\".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti\"/>\n"];
-    [xml appendString:@"    </resources>\n"];
-    [xml appendString:@"    <spine>\n"];
-
-    *outTitleCount = 0;
-    *outTsCounter = 1;
+- (NSString *)buildSegmentFCPXML {
+    NSMutableString *xml = [self spineDocumentWithVersion:@"1.11"];
+    NSUInteger index = 1;
+    for (SpliceKitCaptionSegment *segment in self.segments) {
+        [xml appendString:[self segmentTitleXMLForSegment:segment styleIndex:index++]];
+    }
+    [xml appendString:@"    </spine>\n</fcpxml>\n"];
     return xml;
 }
 
-- (void)appendFCPXMLFooter:(NSMutableString *)xml {
-    // Close spine + fcpxml (drag format — no library/event/project wrapper)
-    [xml appendString:@"    </spine>\n"];
-    [xml appendString:@"</fcpxml>\n"];
-}
-
-// Build word-level FCPXML using the legacy word-progress approach:
-// one title per segment with Custom Speed keyframes for word-by-word animation.
-// Saved to /tmp for manual import / debugging.
 - (NSString *)buildWordLevelFCPXML {
-    double totalDuration = 0;
-    for (SpliceKitCaptionSegment *seg in self.mutableSegments) {
-        if (seg.endTime > totalDuration) totalDuration = seg.endTime;
-    }
-    totalDuration += 1.0;
-
-    int fdN = self.fdNum, fdD = self.fdDen;
-    NSString *totalDurStr = SpliceKitCaption_durRational(totalDuration, fdN, fdD);
-
-    NSMutableString *xml = [NSMutableString string];
-    [xml appendString:@"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"];
-    [xml appendString:@"<!DOCTYPE fcpxml>\n\n"];
-    [xml appendString:@"<fcpxml version=\"1.14\">\n"];
-    [xml appendString:@"    <resources>\n"];
-    [xml appendFormat:@"        <format id=\"r1\" name=\"FFVideoFormat%dx%dp%d\" "
-        @"frameDuration=\"%d/%ds\" width=\"%d\" height=\"%d\"/>\n",
-        self.videoWidth, self.videoHeight, (int)round(self.frameRate),
-        fdN, fdD, self.videoWidth, self.videoHeight];
-    [xml appendString:@"        <effect id=\"r2\" name=\"Basic Title\" "
-        @"uid=\".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti\"/>\n"];
-    [xml appendString:@"    </resources>\n"];
-    [xml appendString:@"    <spine>\n"];
-
-    int tsCounter = 1, titleCount = 0;
-    for (SpliceKitCaptionSegment *seg in self.mutableSegments) {
+    NSMutableString *xml = [self spineDocumentWithVersion:@"1.14"];
+    int tsCounter = 1;
+    for (SpliceKitCaptionSegment *seg in self.segments) {
         [xml appendString:[self wordProgressTitleXMLForSegment:seg
                                                     tsCounter:&tsCounter
                                                        indent:@"        "
                                                          lane:nil]];
-        titleCount++;
     }
-
-    [xml appendString:@"    </spine>\n"];
-    [xml appendString:@"</fcpxml>\n"];
-
-    SpliceKit_log(@"[Captions] Built word-progress FCPXML: %d titles, %lu bytes",
-                  titleCount, (unsigned long)xml.length);
+    [xml appendString:@"    </spine>\n</fcpxml>\n"];
     return xml;
 }
 

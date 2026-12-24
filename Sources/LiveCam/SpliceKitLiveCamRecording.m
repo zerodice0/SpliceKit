@@ -85,35 +85,16 @@ static NSString *SpliceKitLiveCamUniquePath(NSString *directory,
     return 12.0 * 1000.0 * 1000.0;
 }
 
-- (void)prepareWriterForCurrentSettings {
-    NSString *baseName = [self recordingBaseName];
-    NSString *tempPath = SpliceKitLiveCamUniquePath(SpliceKitLiveCamTemporaryDirectory(), [baseName stringByAppendingString:@".partial"], @"mov");
-    NSString *finalPath = SpliceKitLiveCamUniquePath(SpliceKitLiveCamOutputDirectory(), baseName, @"mov");
-
-    [[NSFileManager defaultManager] removeItemAtPath:tempPath error:nil];
-
-    self.temporaryRecordingURL = [NSURL fileURLWithPath:tempPath];
-    self.finalRecordingURL = [NSURL fileURLWithPath:finalPath];
-    self.recordingCanvasSize = SpliceKitLiveCamResolutionForKey(SpliceKitLiveCamString(self.resolutionPopup.selectedItem.representedObject));
-
+- (NSString *)prepareWriterWithBitRate:(double)bitRate audioSettings:(NSDictionary *)audioSettings {
     NSError *writerError = nil;
-    self.assetWriter = [AVAssetWriter assetWriterWithURL:self.temporaryRecordingURL
-                                                fileType:AVFileTypeQuickTimeMovie
-                                                   error:&writerError];
-    if (!self.assetWriter || writerError) {
-        SpliceKit_log(@"[LiveCamRecord] Writer creation failed: %@", writerError.localizedDescription);
-        self.assetWriter = nil;
-        return;
-    }
+    AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:self.temporaryRecordingURL
+                                                     fileType:AVFileTypeQuickTimeMovie
+                                                        error:&writerError];
+    if (!writer) return writerError.localizedDescription ?: @"Could not create the movie writer.";
+    self.assetWriter = writer;
 
-    // ProRes 4444 is the only QuickTime codec FCP imports with alpha out of the box,
-    // so transparent recordings have to switch off H.264 — bit rate / profile keys
-    // are H.264-only and would be rejected by the ProRes encoder.
-    BOOL transparentRecording = [self selectedBackgroundMode] == SpliceKitLiveCamBackgroundModeGreenScreen
-        && [[self selectedBackgroundColorKey] isEqualToString:@"transparent"];
-    self.recordingIsTransparent = transparentRecording;
     NSDictionary *videoSettings;
-    if (transparentRecording) {
+    if (self.recordingIsTransparent) {
         // Without kVTCompressionPropertyKey_AlphaChannelMode the ProRes encoder
         // reserves the alpha plane in the file (yuva444p12le) but writes 1.0 into
         // every pixel, ignoring the source buffer's A channel.
@@ -131,15 +112,20 @@ static NSString *SpliceKitLiveCamUniquePath(NSString *directory,
             AVVideoWidthKey: @((NSInteger)self.recordingCanvasSize.width),
             AVVideoHeightKey: @((NSInteger)self.recordingCanvasSize.height),
             AVVideoCompressionPropertiesKey: @{
-                AVVideoAverageBitRateKey: @([self selectedBitRate]),
+                AVVideoAverageBitRateKey: @(bitRate),
                 AVVideoMaxKeyFrameIntervalKey: @30,
                 AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
             }
         };
     }
-    self.videoWriterInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:videoSettings];
-    self.videoWriterInput.expectsMediaDataInRealTime = YES;
-    self.videoWriterInput.transform = CGAffineTransformIdentity;
+    if (![writer canApplyOutputSettings:videoSettings forMediaType:AVMediaTypeVideo]) {
+        return @"The movie writer does not support the selected video format.";
+    }
+    AVAssetWriterInput *videoInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:videoSettings];
+    videoInput.expectsMediaDataInRealTime = YES;
+    if (![writer canAddInput:videoInput]) return @"Could not add video to the movie writer.";
+    [writer addInput:videoInput];
+    self.videoWriterInput = videoInput;
 
     NSDictionary *pixelBufferAttributes = @{
         (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
@@ -148,45 +134,31 @@ static NSString *SpliceKitLiveCamUniquePath(NSString *directory,
         (NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
     };
     self.pixelBufferAdaptor = [AVAssetWriterInputPixelBufferAdaptor
-        assetWriterInputPixelBufferAdaptorWithAssetWriterInput:self.videoWriterInput
+        assetWriterInputPixelBufferAdaptorWithAssetWriterInput:videoInput
                                    sourcePixelBufferAttributes:pixelBufferAttributes];
 
-    if ([self.assetWriter canAddInput:self.videoWriterInput]) {
-        [self.assetWriter addInput:self.videoWriterInput];
-    }
-
-    if (self.microphoneAuthorized &&
-        self.muteCheckbox.state != NSControlStateValueOn &&
-        self.audioInput != nil) {
-        NSDictionary<NSString *, id> *audioSettings = [self audioWriterSettingsForCurrentSession];
-        self.audioWriterInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:audioSettings];
-        self.audioWriterInput.expectsMediaDataInRealTime = YES;
-        if ([self.assetWriter canAddInput:self.audioWriterInput]) {
-            [self.assetWriter addInput:self.audioWriterInput];
+    AVAssetWriterInput *audioInput = nil;
+    if (audioSettings) {
+        audioInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:audioSettings];
+        audioInput.expectsMediaDataInRealTime = YES;
+        if ([writer canAddInput:audioInput]) {
+            [writer addInput:audioInput];
             SpliceKit_log(@"[LiveCamAudio] writer format rate=%.0fHz channels=%lu codec=%@ bitrate=%@",
                           [audioSettings[AVSampleRateKey] doubleValue],
                           (unsigned long)[audioSettings[AVNumberOfChannelsKey] unsignedIntegerValue],
                           audioSettings[AVFormatIDKey] ?: @"",
                           audioSettings[AVEncoderBitRateKey] ?: @"");
         } else {
-            self.audioWriterInput = nil;
+            audioInput = nil;
         }
-    } else {
-        self.audioWriterInput = nil;
     }
-
-    self.writerStartTime = kCMTimeInvalid;
-    self.writerDidStart = NO;
-    self.droppedVideoFrames = 0;
-    self.droppedAudioFrames = 0;
-    [self resetAudioDiagnosticsForRecording];
-
-    SpliceKit_log(@"[LiveCamRecord] Writer prepared path=%@ final=%@ quality=%@ canvas=%.0fx%.0f",
-                  self.temporaryRecordingURL.path,
-                  self.finalRecordingURL.path,
-                  self.qualityPopup.titleOfSelectedItem ?: @"",
-                  self.recordingCanvasSize.width,
-                  self.recordingCanvasSize.height);
+    dispatch_sync(self.audioQueue, ^{
+        self.audioWriterInput = audioInput;
+        self.expectedNextAudioPTS = kCMTimeInvalid;
+        self.sourceAudioDiscontinuities = 0;
+        self.sourceAudioGapFrames = 0;
+    });
+    return nil;
 }
 
 - (void)startElapsedTimer {
@@ -217,7 +189,7 @@ static NSString *SpliceKitLiveCamUniquePath(NSString *directory,
         [self updateStatus:@"LiveCam needs camera permission before it can record."];
         return;
     }
-    if (!self.session || !self.session.isRunning) {
+    if (!self.previewReady || !self.session.isRunning) {
         [self updateStatus:@"The camera session is not running yet. Wait for preview, then record."];
         return;
     }
@@ -238,14 +210,33 @@ static NSString *SpliceKitLiveCamUniquePath(NSString *directory,
         }
     }
 
-    [self prepareWriterForCurrentSettings];
-    if (!self.assetWriter) {
-        [self updateStatus:@"LiveCam could not create a writer for this recording."];
-        return;
-    }
-
+    BOOL transparent = self.captureSettings.transparentBackground;
+    NSDictionary *audioSettings = self.microphoneAuthorized && !self.captureSettings.muted && self.audioOutput
+        ? [self audioWriterSettingsForCurrentSession] : nil;
+    CGSize canvas = SpliceKitLiveCamResolutionForKey(SpliceKitLiveCamString(self.resolutionPopup.selectedItem.representedObject));
+    double bitRate = [self selectedBitRate];
+    NSString *clipName = self.recordingClipName;
+    NSString *finalPath = SpliceKitLiveCamUniquePath(SpliceKitLiveCamOutputDirectory(), clipName, @"mov");
+    self.finalRecordingURL = [NSURL fileURLWithPath:finalPath];
+    self.writerFailure = nil;
+    self.droppedVideoFrames = 0;
+    self.droppedAudioFrames = 0;
     self.recordingActive = YES;
-    self.finalizingRecording = NO;
+    dispatch_async(self.videoQueue, ^{
+        if (!self.recordingActive) return;
+        self.recordingCanvasSize = canvas;
+        self.recordingIsTransparent = transparent;
+        NSString *temporaryName = [NSUUID.UUID.UUIDString stringByAppendingString:@".partial.mov"];
+        self.temporaryRecordingURL = [NSURL fileURLWithPath:
+            [SpliceKitLiveCamTemporaryDirectory() stringByAppendingPathComponent:temporaryName]];
+        @try {
+            NSString *failure = [self prepareWriterWithBitRate:bitRate audioSettings:audioSettings];
+            if (failure) [self reportRecordingFailure:failure];
+        } @catch (NSException *exception) {
+            [self reportRecordingFailure:self.assetWriter.error.localizedDescription ?: exception.reason];
+        }
+    });
+
     self.recordingStartDate = [NSDate date];
     [self startElapsedTimer];
     [self updateElapsedTime];
@@ -266,172 +257,197 @@ static NSString *SpliceKitLiveCamUniquePath(NSString *directory,
                   (long)self.recordingPlacement);
 }
 
-- (void)finishWriterAndIngest {
-    if (!self.assetWriter) {
+- (void)completeRecordingWithStatus:(NSString *)status {
+    dispatch_async(dispatch_get_main_queue(), ^{
         self.finalizingRecording = NO;
-        [self updateControlsForState];
+        self.elapsedLabel.stringValue = @"00:00:00";
+        [self updateStatus:status];
+        if (self.isVisible && self.previewReconfigurePending) {
+            [self reloadDevices];
+            [self reconfigurePreviewSessionKeepingStatus:YES];
+        } else {
+            NSString *camera = self.cameraPopup.titleOfSelectedItem ?: @"No Camera";
+            NSString *compactCamera = [camera stringByReplacingOccurrencesOfString:@" Camera" withString:@""];
+            [self updateSessionLabel:[NSString stringWithFormat:@"Ready • %@ • %@",
+                                      compactCamera.length ? compactCamera : camera,
+                                      self.microphonePopup.titleOfSelectedItem ?: @"No Microphone"]];
+            [self updateControlsForState];
+        }
+    });
+}
+
+- (void)discardRecordingAtURL:(NSURL *)tempURL failure:(NSString *)failure {
+    if (tempURL) [[NSFileManager defaultManager] removeItemAtURL:tempURL error:nil];
+    if (failure) SpliceKit_log(@"[LiveCamRecord] Recording failed: %@", failure);
+    [self completeRecordingWithStatus:failure
+        ? [NSString stringWithFormat:@"LiveCam recording failed: %@", failure]
+        : @"LiveCam stopped before any frames were written, so nothing was imported."];
+}
+
+- (void)ingestCompletedRecordingFromURL:(NSURL *)tempURL toURL:(NSURL *)finalURL {
+    NSError *moveError = nil;
+    if (![[NSFileManager defaultManager] moveItemAtURL:tempURL toURL:finalURL error:&moveError]) {
+        SpliceKit_log(@"[LiveCamRecord] Failed to move final clip: %@", moveError.localizedDescription);
+        [self completeRecordingWithStatus:[NSString stringWithFormat:@"Finalized, but could not move the clip: %@",
+                                           moveError.localizedDescription ?: @"Unknown error"]];
         return;
     }
 
+    SpliceKit_log(@"[LiveCamRecord] finalized output=%@ droppedVideo=%lu droppedAudio=%lu sourceAudioDiscontinuities=%lu sourceAudioGapFrames=%lu audio=%.0fHz/%luch",
+                  finalURL.path,
+                  (unsigned long)self.droppedVideoFrames,
+                  (unsigned long)self.droppedAudioFrames,
+                  (unsigned long)self.sourceAudioDiscontinuities,
+                  (unsigned long)self.sourceAudioGapFrames,
+                  self.capturedAudioSampleRate,
+                  (unsigned long)self.capturedAudioChannels);
+
+    [self updateStatus:@"Finalizing complete. Importing into Final Cut Pro…"];
+    [self updateSessionLabel:@"Importing…"];
+    NSDictionary *result = [self ingestFinalizedRecordingAtURL:finalURL];
+    NSString *message = SpliceKitLiveCamString(result[@"message"]);
+    [self completeRecordingWithStatus:message.length ? message : @"LiveCam finished."];
+}
+
+- (void)finishWriterAndIngest {
+    // AVAssetWriter requires all appends to return before finish or cancel.
+    dispatch_sync(self.audioQueue, ^{
+        self.audioWriterStartTime = kCMTimeInvalid;
+        self.audioWriterInput = nil;
+    });
     AVAssetWriter *writer = self.assetWriter;
-    AVAssetWriterInput *videoInput = self.videoWriterInput;
-    AVAssetWriterInput *audioInput = self.audioWriterInput;
     NSURL *tempURL = self.temporaryRecordingURL;
     NSURL *finalURL = self.finalRecordingURL;
-
     self.assetWriter = nil;
     self.videoWriterInput = nil;
-    self.audioWriterInput = nil;
     self.pixelBufferAdaptor = nil;
+    self.temporaryRecordingURL = nil;
 
-    if (!self.writerDidStart) {
-        [writer cancelWriting];
-        [[NSFileManager defaultManager] removeItemAtURL:tempURL error:nil];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self.finalizingRecording = NO;
-            self.elapsedLabel.stringValue = @"00:00:00";
-            [self updateStatus:@"LiveCam stopped before any frames were written, so nothing was imported."];
-            [self updateControlsForState];
-        });
-        return;
+    NSString *failure = self.writerFailure;
+    @try {
+        AVAssetWriterStatus status = writer.status;
+        if (status == AVAssetWriterStatusWriting && !failure) {
+            // Finishing also marks any remaining inputs finished.
+            [writer finishWritingWithCompletionHandler:^{
+                if (writer.status == AVAssetWriterStatusCompleted) {
+                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                        [self ingestCompletedRecordingFromURL:tempURL toURL:finalURL];
+                    });
+                } else {
+                    [self discardRecordingAtURL:tempURL failure:writer.error.localizedDescription ?: @"Could not finish writing."];
+                }
+            }];
+            return;
+        }
+        if (writer && status != AVAssetWriterStatusUnknown) {
+            failure = failure ?: writer.error.localizedDescription ?: @"The movie writer stopped unexpectedly.";
+        }
+    } @catch (NSException *exception) {
+        failure = failure ?: writer.error.localizedDescription ?: exception.reason;
     }
-
-    [videoInput markAsFinished];
-    [audioInput markAsFinished];
-
-    [writer finishWritingWithCompletionHandler:^{
-        if (writer.status != AVAssetWriterStatusCompleted) {
-            SpliceKit_log(@"[LiveCamRecord] finishWriting failed: %@", writer.error.localizedDescription);
-            [[NSFileManager defaultManager] removeItemAtURL:tempURL error:nil];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                self.finalizingRecording = NO;
-                self.elapsedLabel.stringValue = @"00:00:00";
-                [self updateStatus:[NSString stringWithFormat:@"Finalizing failed: %@",
-                                    writer.error.localizedDescription ?: @"Unknown error"]];
-                [self updateControlsForState];
-            });
-            return;
+    @try {
+        if (writer && (writer.status == AVAssetWriterStatusUnknown || writer.status == AVAssetWriterStatusWriting)) {
+            [writer cancelWriting];
         }
+    } @catch (NSException *exception) {
+        failure = failure ?: writer.error.localizedDescription ?: exception.reason;
+    }
+    [self discardRecordingAtURL:tempURL failure:failure];
+}
 
-        [[NSFileManager defaultManager] removeItemAtURL:finalURL error:nil];
-        NSError *moveError = nil;
-        if (![[NSFileManager defaultManager] moveItemAtURL:tempURL toURL:finalURL error:&moveError]) {
-            SpliceKit_log(@"[LiveCamRecord] Failed to move final clip: %@", moveError.localizedDescription);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                self.finalizingRecording = NO;
-                [self updateStatus:[NSString stringWithFormat:@"Finalized, but could not move the clip: %@",
-                                    moveError.localizedDescription ?: @"Unknown error"]];
-                [self updateControlsForState];
-            });
-            return;
-        }
-
-        SpliceKit_log(@"[LiveCamRecord] finalized output=%@ droppedVideo=%lu droppedAudio=%lu sourceAudioDiscontinuities=%lu sourceAudioGapFrames=%lu audio=%.0fHz/%luch",
-                      finalURL.path,
-                      (unsigned long)self.droppedVideoFrames,
-                      (unsigned long)self.droppedAudioFrames,
-                      (unsigned long)self.sourceAudioDiscontinuities,
-                      (unsigned long)self.sourceAudioGapFrames,
-                      self.capturedAudioSampleRate,
-                      (unsigned long)self.capturedAudioChannels);
-
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self updateStatus:@"Finalizing complete. Importing into Final Cut Pro…"];
-            [self updateSessionLabel:@"Importing…"];
-        });
-
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NSDictionary *result = [self ingestFinalizedRecordingAtURL:finalURL];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                self.finalizingRecording = NO;
-                self.elapsedLabel.stringValue = @"00:00:00";
-                [self updateStatus:SpliceKitLiveCamString(result[@"message"]).length > 0
-                    ? result[@"message"]
-                    : @"LiveCam finished."];
-                NSString *readyCamera = [self.cameraPopup.titleOfSelectedItem ?: @"" stringByReplacingOccurrencesOfString:@" Camera" withString:@""];
-                [self updateSessionLabel:[NSString stringWithFormat:@"Ready • %@ • %@",
-                                          readyCamera.length > 0 ? readyCamera : (self.cameraPopup.titleOfSelectedItem ?: @""),
-                                          self.microphonePopup.titleOfSelectedItem ?: @"No Microphone"]];
-                [self updateControlsForState];
-            });
-        });
-    }];
+- (void)reportRecordingFailure:(NSString *)failure {
+    @synchronized (self) {
+        if (self.writerFailure) return;
+        self.writerFailure = failure.length ? failure : @"Unknown writer error.";
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{ [self stopClicked:nil]; });
 }
 
 - (void)stopClicked:(id)sender {
-    if (!self.recordingActive && !self.finalizingRecording) return;
+    if (!self.recordingActive) return;
     self.recordingActive = NO;
     self.finalizingRecording = YES;
     [self.elapsedTimer invalidate];
     self.elapsedTimer = nil;
     [self updateStatus:@"Stopping capture and finalizing the LiveCam clip…"];
     [self updateControlsForState];
-    [self finishWriterAndIngest];
+    dispatch_async(self.videoQueue, ^{ [self finishWriterAndIngest]; });
+}
+
+- (BOOL)renderRecordingImage:(CIImage *)image toPixelBuffer:(CVPixelBufferRef)pixelBuffer {
+    BOOL transparent = self.recordingIsTransparent;
+    CGSize canvas = self.recordingCanvasSize;
+    CIImage *fitted = [self.renderer imageFittedForCanvas:image canvasSize:canvas fill:NO preserveAlpha:transparent];
+    if (transparent) {
+        // Rendering directly into a CVPixelBuffer makes Core Image overwrite alpha.
+        CIRenderDestination *dest = [[CIRenderDestination alloc] initWithPixelBuffer:pixelBuffer];
+        dest.alphaMode = CIRenderDestinationAlphaPremultiplied;
+        if (self.renderer.colorSpace) dest.colorSpace = self.renderer.colorSpace;
+        NSError *error = nil;
+        CIRenderTask *task = [self.renderer.ciContext startTaskToRender:fitted toDestination:dest error:&error];
+        if (task && [task waitUntilCompletedAndReturnError:&error]) return YES;
+        SpliceKit_log(@"[LiveCamRecord] alpha render failed: %@", error.localizedDescription);
+        return NO;
+    }
+    [self.renderer.ciContext render:fitted
+                    toCVPixelBuffer:pixelBuffer
+                             bounds:CGRectMake(0, 0, canvas.width, canvas.height)
+                         colorSpace:self.renderer.colorSpace];
+    return YES;
 }
 
 - (void)appendVideoFrame:(CIImage *)image atTime:(CMTime)presentationTime {
-    if (!self.recordingActive || !self.assetWriter || !self.videoWriterInput || !self.pixelBufferAdaptor) return;
-    if (!self.writerDidStart) {
-        if (![self.assetWriter startWriting]) {
-            SpliceKit_log(@"[LiveCamRecord] startWriting failed: %@", self.assetWriter.error.localizedDescription);
+    AVAssetWriter *writer = self.assetWriter;
+    if (!writer || !self.recordingActive || self.writerFailure || !CMTIME_IS_NUMERIC(presentationTime)) return;
+
+    CVPixelBufferRef pixelBuffer = NULL;
+    @try {
+        if (writer.status == AVAssetWriterStatusUnknown) {
+            if (![writer startWriting]) {
+                [self reportRecordingFailure:writer.error.localizedDescription ?: @"Could not start writing."];
+                return;
+            }
+            [writer startSessionAtSourceTime:presentationTime];
+            dispatch_sync(self.audioQueue, ^{
+                self.audioWriterStartTime = presentationTime;
+            });
+            SpliceKit_log(@"[LiveCamRecord] session started at %.3fs", CMTimeGetSeconds(presentationTime));
+        }
+
+        if (writer.status != AVAssetWriterStatusWriting) {
+            [self reportRecordingFailure:writer.error.localizedDescription ?: @"The writer stopped accepting video."];
+            return;
+        }
+        AVAssetWriterInput *input = self.videoWriterInput;
+        if (!input.readyForMoreMediaData) {
             self.droppedVideoFrames++;
             return;
         }
-        [self.assetWriter startSessionAtSourceTime:presentationTime];
-        self.writerDidStart = YES;
-        self.writerStartTime = presentationTime;
-        SpliceKit_log(@"[LiveCamRecord] session started at %.3fs", CMTimeGetSeconds(presentationTime));
-    }
 
-    if (!self.videoWriterInput.readyForMoreMediaData) {
-        self.droppedVideoFrames++;
-        return;
-    }
-
-    CVPixelBufferRef pixelBuffer = NULL;
-    CVReturn createStatus = CVPixelBufferPoolCreatePixelBuffer(NULL,
-                                                               self.pixelBufferAdaptor.pixelBufferPool,
-                                                               &pixelBuffer);
-    if (createStatus != kCVReturnSuccess || !pixelBuffer) {
-        self.droppedVideoFrames++;
-        return;
-    }
-
-    BOOL transparent = self.recordingIsTransparent;
-    CIImage *fitted = [self.renderer imageFittedForCanvas:image
-                                               canvasSize:self.recordingCanvasSize
-                                                     fill:NO
-                                            preserveAlpha:transparent];
-    if (transparent) {
-        // -[CIContext render:toCVPixelBuffer:bounds:colorSpace:] treats the destination
-        // as opaque per Apple's docs and overwrites alpha to 1.0. CIRenderDestination
-        // with alphaMode = Premultiplied is the only path that preserves source alpha.
-        CIRenderDestination *dest = [[CIRenderDestination alloc] initWithPixelBuffer:pixelBuffer];
-        dest.alphaMode = CIRenderDestinationAlphaPremultiplied;
-        if (self.renderer.colorSpace) {
-            dest.colorSpace = self.renderer.colorSpace;
+        AVAssetWriterInputPixelBufferAdaptor *adaptor = self.pixelBufferAdaptor;
+        CVPixelBufferPoolRef pool = adaptor.pixelBufferPool;
+        if (!pool || CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pixelBuffer) != kCVReturnSuccess ||
+            !pixelBuffer || ![self renderRecordingImage:image toPixelBuffer:pixelBuffer]) {
+            self.droppedVideoFrames++;
+            return;
         }
-        NSError *renderErr = nil;
-        CIRenderTask *task = [self.renderer.ciContext startTaskToRender:fitted
-                                                          toDestination:dest
-                                                                  error:&renderErr];
-        if (task) {
-            [task waitUntilCompletedAndReturnError:&renderErr];
+        if (!self.recordingActive || self.writerFailure) return;
+        if (writer.status != AVAssetWriterStatusWriting) {
+            [self reportRecordingFailure:writer.error.localizedDescription ?: @"The writer stopped accepting video."];
+            return;
         }
-        if (renderErr) {
-            SpliceKit_log(@"[LiveCamRecord] alpha render failed: %@", renderErr.localizedDescription);
+        if (!input.readyForMoreMediaData ||
+            ![adaptor appendPixelBuffer:pixelBuffer withPresentationTime:presentationTime]) {
+            self.droppedVideoFrames++;
+            if (writer.status != AVAssetWriterStatusWriting) {
+                [self reportRecordingFailure:writer.error.localizedDescription ?: @"Could not append video."];
+            }
         }
-    } else {
-        [self.renderer.ciContext render:fitted
-                        toCVPixelBuffer:pixelBuffer
-                                 bounds:CGRectMake(0, 0, self.recordingCanvasSize.width, self.recordingCanvasSize.height)
-                             colorSpace:self.renderer.colorSpace];
+    } @catch (NSException *exception) {
+        [self reportRecordingFailure:writer.error.localizedDescription ?: exception.reason];
+    } @finally {
+        if (pixelBuffer) CVPixelBufferRelease(pixelBuffer);
     }
-
-    if (![self.pixelBufferAdaptor appendPixelBuffer:pixelBuffer withPresentationTime:presentationTime]) {
-        self.droppedVideoFrames++;
-    }
-    CVPixelBufferRelease(pixelBuffer);
 }
 
 @end

@@ -334,114 +334,67 @@ NSDictionary *SpliceKit_handleInspectorGet(NSDictionary *params) {
     return result ?: @{@"error": @"Inspector get failed"};
 }
 
+static id SpliceKit_inspectorPropertyChannel(id effectStack, NSString *property) {
+    if ([property isEqualToString:@"opacity"]) {
+        SEL sel = @selector(intrinsicCompositeEffectCreateIfAbsent:);
+        if (![effectStack respondsToSelector:sel]) return nil;
+        id effect = ((id (*)(id, SEL, BOOL))objc_msgSend)(effectStack, sel, YES);
+        return [effect respondsToSelector:@selector(opacityChannel)]
+            ? ((id (*)(id, SEL))objc_msgSend)(effect, @selector(opacityChannel)) : nil;
+    }
+    if ([property isEqualToString:@"volume"]) {
+        return [effectStack respondsToSelector:@selector(audioLevelChannel)]
+            ? ((id (*)(id, SEL))objc_msgSend)(effectStack, @selector(audioLevelChannel)) : nil;
+    }
+
+    NSString *channelMethod = nil;
+    NSString *axis = nil;
+    if ([property isEqualToString:@"positionX"]) { channelMethod = @"positionChannel3D"; axis = @"x"; }
+    else if ([property isEqualToString:@"positionY"]) { channelMethod = @"positionChannel3D"; axis = @"y"; }
+    else if ([property isEqualToString:@"positionZ"]) { channelMethod = @"positionChannel3D"; axis = @"z"; }
+    else if ([property isEqualToString:@"scaleX"]) { channelMethod = @"scaleChannel3D"; axis = @"x"; }
+    else if ([property isEqualToString:@"scaleY"]) { channelMethod = @"scaleChannel3D"; axis = @"y"; }
+    else if ([property isEqualToString:@"rotation"]) { channelMethod = @"rotationChannel3D"; axis = @"z"; }
+    else if ([property isEqualToString:@"anchorX"]) { channelMethod = @"anchorChannel3D"; axis = @"x"; }
+    else if ([property isEqualToString:@"anchorY"]) { channelMethod = @"anchorChannel3D"; axis = @"y"; }
+    else return nil;
+
+    id effect = [effectStack respondsToSelector:@selector(xform3DEffect)]
+        ? ((id (*)(id, SEL))objc_msgSend)(effectStack, @selector(xform3DEffect)) : nil;
+    SEL addSel = @selector(addIntrinsicEffectForEffectID:);
+    if (!effect && [effectStack respondsToSelector:addSel]) {
+        effect = ((id (*)(id, SEL, id))objc_msgSend)(effectStack, addSel, @"HEXForm3D");
+    }
+    SEL channelSel = NSSelectorFromString(channelMethod);
+    return [effect respondsToSelector:channelSel]
+        ? SpliceKit_subChannel(((id (*)(id, SEL))objc_msgSend)(effect, channelSel), axis) : nil;
+}
+
 NSDictionary *SpliceKit_handleInspectorSet(NSDictionary *params) {
-    NSString *property = params[@"property"]; // "opacity", "positionX", "positionY", "rotation", "scaleX", "scaleY", "volume", etc.
-    NSNumber *value = params[@"value"];
-    if (!property || !value) return @{@"error": @"property and value parameters required"};
+    NSString *property = SpliceKit_jsonString(params[@"property"]);
+    NSNumber *value = SpliceKit_jsonNumber(params[@"value"]);
+    if (property.length == 0 || !value) return @{@"error": @"A property string and a finite numeric value are required"};
 
-    __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
-        @try {
-            id timeline = SpliceKit_getActiveTimelineModule();
-            if (!timeline) { result = @{@"error": @"No active timeline module"}; return; }
-
-            id clip = nil;
-            id effectStack = SpliceKit_getSelectedClipEffectStack(timeline, &clip);
-            if (!effectStack) { result = @{@"error": @"No clip selected or clip has no effect stack"}; return; }
-
-            double val = [value doubleValue];
-            BOOL success = NO;
-            NSString *desc = [NSString stringWithFormat:@"Set %@", property];
-
-            // Begin undo action
-            @try {
-                SEL beginSel = NSSelectorFromString(@"actionBegin:animationHint:deferUpdates:");
-                if ([effectStack respondsToSelector:beginSel]) {
-                    ((void (*)(id, SEL, id, id, BOOL))objc_msgSend)(
-                        effectStack, beginSel, desc, nil, YES);
+    NSString *error = SpliceKit_performTimelineEdit([@"Set " stringByAppendingString:property],
+        ^NSString *(id timeline, id sequence, id root) {
+            id channel = nil;
+            if ([property hasPrefix:@"handle:"]) {
+                channel = SpliceKit_resolveHandle([property substringFromIndex:7]);
+                if (!channel) return @"Handle not found";
+                if (!SpliceKit_inspectorContainsChannel(root, channel)) {
+                    return @"Handle is not a channel on the active timeline";
                 }
-            } @catch (NSException *e) {}
-
-            // OPACITY
-            if ([property isEqualToString:@"opacity"]) {
-                @try {
-                    SEL bSel = NSSelectorFromString(@"intrinsicCompositeEffectCreateIfAbsent:");
-                    id blendEffect = ((id (*)(id, SEL, BOOL))objc_msgSend)(effectStack, bSel, YES);
-                    id opChan = ((id (*)(id, SEL))objc_msgSend)(blendEffect, NSSelectorFromString(@"opacityChannel"));
-                    success = SpliceKit_setChannelValue(opChan, val);
-                } @catch (NSException *e) {}
-            }
-            // TRANSFORM: position, scale, rotation, anchor
-            else if ([property hasPrefix:@"position"] || [property hasPrefix:@"scale"] ||
-                     [property hasPrefix:@"rotation"] || [property hasPrefix:@"anchor"]) {
-                @try {
-                    // Get or create xform3D effect
-                    id xfEffect = nil;
-                    SEL xfSel = NSSelectorFromString(@"xform3DEffect");
-                    if ([effectStack respondsToSelector:xfSel])
-                        xfEffect = ((id (*)(id, SEL))objc_msgSend)(effectStack, xfSel);
-                    // Create if absent using the known effect ID
-                    if (!xfEffect) {
-                        SEL addSel = NSSelectorFromString(@"addIntrinsicEffectForEffectID:");
-                        if ([effectStack respondsToSelector:addSel]) {
-                            xfEffect = ((id (*)(id, SEL, id))objc_msgSend)(
-                                effectStack, addSel, @"HEXForm3D");
-                        }
-                    }
-                    if (xfEffect) {
-                        NSString *channelMethod = nil;
-                        NSString *axis = nil;
-                        if ([property isEqualToString:@"positionX"]) { channelMethod = @"positionChannel3D"; axis = @"x"; }
-                        else if ([property isEqualToString:@"positionY"]) { channelMethod = @"positionChannel3D"; axis = @"y"; }
-                        else if ([property isEqualToString:@"positionZ"]) { channelMethod = @"positionChannel3D"; axis = @"z"; }
-                        else if ([property isEqualToString:@"scaleX"]) { channelMethod = @"scaleChannel3D"; axis = @"x"; }
-                        else if ([property isEqualToString:@"scaleY"]) { channelMethod = @"scaleChannel3D"; axis = @"y"; }
-                        else if ([property isEqualToString:@"rotation"]) { channelMethod = @"rotationChannel3D"; axis = @"z"; }
-                        else if ([property isEqualToString:@"anchorX"]) { channelMethod = @"anchorChannel3D"; axis = @"x"; }
-                        else if ([property isEqualToString:@"anchorY"]) { channelMethod = @"anchorChannel3D"; axis = @"y"; }
-
-                        if (channelMethod && axis) {
-                            id ch3d = ((id (*)(id, SEL))objc_msgSend)(xfEffect, NSSelectorFromString(channelMethod));
-                            id axisCh = SpliceKit_subChannel(ch3d, axis);
-                            success = SpliceKit_setChannelValue(axisCh, val);
-                        }
-                    }
-                } @catch (NSException *e) {}
-            }
-            // VOLUME
-            else if ([property isEqualToString:@"volume"]) {
-                @try {
-                    SEL volSel = NSSelectorFromString(@"audioLevelChannel");
-                    id volChan = [effectStack respondsToSelector:volSel]
-                        ? ((id (*)(id, SEL))objc_msgSend)(effectStack, volSel) : nil;
-                    if (volChan) success = SpliceKit_setChannelValue(volChan, val);
-                } @catch (NSException *e) {}
-            }
-            // CHANNEL BY HANDLE (generic - set any channel by its handle)
-            else if ([property hasPrefix:@"handle:"]) {
-                NSString *handle = [property substringFromIndex:7];
-                id channel = SpliceKit_resolveHandle(handle);
-                if (channel) success = SpliceKit_setChannelValue(channel, val);
-                else result = @{@"error": @"Handle not found"};
-            }
-
-            // End undo action
-            @try {
-                SEL endSel = NSSelectorFromString(@"actionEnd:save:error:");
-                if ([effectStack respondsToSelector:endSel]) {
-                    ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
-                        effectStack, endSel, desc, YES, nil);
+            } else {
+                id clip = nil;
+                id stack = SpliceKit_getSelectedClipEffectStack(timeline, &clip);
+                if (!stack || ![clip respondsToSelector:@selector(sequence)] ||
+                    ((id (*)(id, SEL))objc_msgSend)(clip, @selector(sequence)) != sequence) {
+                    return @"Select a clip on the active timeline";
                 }
-            } @catch (NSException *e) {}
-
-            if (!result) {
-                result = success
-                    ? @{@"status": @"ok", @"property": property, @"value": @(val)}
-                    : @{@"error": [NSString stringWithFormat:@"Failed to set '%@'", property]};
+                channel = SpliceKit_inspectorPropertyChannel(stack, property);
             }
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
-        }
-    });
-    return result ?: @{@"error": @"Inspector set failed"};
+            return SpliceKit_setChannelValue(channel, value.doubleValue) ? nil
+                : [NSString stringWithFormat:@"Failed to set '%@'", property];
+        });
+    return error ? @{@"error": error} : @{@"status": @"ok", @"property": property, @"value": value};
 }

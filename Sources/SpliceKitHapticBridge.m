@@ -45,16 +45,16 @@
 #import <objc/message.h>
 #import <execinfo.h>
 #import <dlfcn.h>
+#import <os/lock.h>
 
-// Map of swizzled class -> original IMP, keyed by class pointer (NSValue).
-static NSMutableDictionary<NSValue *, NSValue *> *sOriginalImps = nil;
-static dispatch_queue_t sStateQueue = NULL;
-static BOOL sHapticBridgeInstalled = NO;
+static _Atomic(BOOL) sHapticBridgeInstalled = NO;
+static __thread const void *sHapticForwardingPerformer;
 
 // Throttle log spam during long drags (snap-grid haptics fire on every guide
 // crossing). We always broadcast the event — this gates the per-event log.
 static NSTimeInterval sLastLogTimestamp = 0;
 static NSString *sLastLogEventName = nil;
+static os_unfair_lock sHapticLogLock = OS_UNFAIR_LOCK_INIT;
 
 // Thread-local override used by SpliceKit_emitHaptic. When set, the swizzle
 // uses this name verbatim instead of running its dladdr classifier — that's
@@ -115,12 +115,7 @@ static NSString *SK_haptic_eventNameFromBacktrace(void **frames, int n,
     return @"unknown";
 }
 
-// Replacement IMP for -[<NSHapticFeedbackPerformer> performFeedbackPattern:performanceTime:].
-// Signature: -(void)performFeedbackPattern:(NSHapticFeedbackPattern)pattern
-//                          performanceTime:(NSHapticFeedbackPerformanceTime)time;
-static void SK_haptic_swizzledPerform(id self, SEL _cmd,
-                                       NSHapticFeedbackPattern pattern,
-                                       NSHapticFeedbackPerformanceTime time) {
+static void SK_haptic_recordFeedback(NSHapticFeedbackPattern pattern, NSHapticFeedbackPerformanceTime time) {
     NSString *rawSymbol = nil;
     NSString *eventName;
     if (sEmitOverrideName) {
@@ -152,23 +147,14 @@ static void SK_haptic_swizzledPerform(id self, SEL _cmd,
     // Throttled log: at most one line per second per event name. The viewer
     // snap path can fire tens of times during a single drag.
     NSTimeInterval now = [NSDate date].timeIntervalSince1970;
-    if (![sLastLogEventName isEqualToString:eventName] || (now - sLastLogTimestamp) > 1.0) {
+    os_unfair_lock_lock(&sHapticLogLock);
+    BOOL shouldLog = ![sLastLogEventName isEqualToString:eventName] || (now - sLastLogTimestamp) > 1.0;
+    if (shouldLog) {
         sLastLogTimestamp = now;
         sLastLogEventName = eventName;
-        SpliceKit_log(@"[HapticBridge] haptic '%@' (caller=%@)", eventName, rawSymbol ?: @"<unknown>");
     }
-
-    // Forward to the original so the Force Touch trackpad still fires.
-    Class cls = object_getClass(self);
-    __block IMP origImp = NULL;
-    dispatch_sync(sStateQueue, ^{
-        NSValue *box = sOriginalImps[[NSValue valueWithPointer:(__bridge const void *)cls]];
-        if (box) origImp = (IMP)[box pointerValue];
-    });
-    if (origImp) {
-        ((void (*)(id, SEL, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime))origImp)(
-            self, _cmd, pattern, time);
-    }
+    os_unfair_lock_unlock(&sHapticLogLock);
+    if (shouldLog) SpliceKit_log(@"[HapticBridge] haptic '%@' (caller=%@)", eventName, rawSymbol ?: @"<unknown>");
 }
 
 static BOOL SK_haptic_isPerformerClass(Class cls, Protocol *protocol, SEL selector) {
@@ -181,21 +167,35 @@ static BOOL SK_haptic_isPerformerClass(Class cls, Protocol *protocol, SEL select
 }
 
 static BOOL SK_haptic_swizzlePerformerClass(Class cls, SEL selector) {
-    NSValue *key = [NSValue valueWithPointer:(__bridge const void *)cls];
-    __block BOOL alreadySwizzled = NO;
-    dispatch_sync(sStateQueue, ^{
-        alreadySwizzled = (sOriginalImps[key] != nil);
-    });
-    if (alreadySwizzled) return NO;
+    Method method = class_getInstanceMethod(cls, selector);
+    IMP imp = method_getImplementation(method);
+    Dl_info info;
+    if (!imp || !dladdr((void *)imp, &info)) return NO;
 
-    IMP original = SpliceKit_swizzleMethod(cls, selector, (IMP)SK_haptic_swizzledPerform);
-    if (!original) {
-        SpliceKit_log(@"[HapticBridge] swizzle failed on %@", NSStringFromClass(cls));
+    void (*original)(id, SEL, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime) =
+        (void (*)(id, SEL, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime))imp;
+    IMP hook = imp_implementationWithBlock(^(id performer, NSHapticFeedbackPattern pattern,
+                                             NSHapticFeedbackPerformanceTime time) {
+        const void *previous = sHapticForwardingPerformer;
+        const void *current = (__bridge const void *)performer;
+        sHapticForwardingPerformer = current;
+        @try {
+            if (previous != current) {
+                @try {
+                    SK_haptic_recordFeedback(pattern, time);
+                } @catch (NSException *exception) {
+                    SpliceKit_log(@"[HapticBridge] Could not record feedback: %@", exception.reason);
+                }
+            }
+            original(performer, selector, pattern, time);
+        } @finally {
+            sHapticForwardingPerformer = previous;
+        }
+    });
+    if (!SpliceKit_swizzleMethod(cls, selector, hook)) {
+        imp_removeBlock(hook);
         return NO;
     }
-    dispatch_sync(sStateQueue, ^{
-        sOriginalImps[key] = [NSValue valueWithPointer:(const void *)original];
-    });
     SpliceKit_log(@"[HapticBridge] swizzled %@ -performFeedbackPattern:performanceTime:",
                   NSStringFromClass(cls));
     return YES;
@@ -229,9 +229,11 @@ static NSUInteger SK_haptic_swizzlePerformerClasses(void) {
     NSUInteger swizzled = 0;
     for (unsigned int i = 0; i < count; i++) {
         Class cls = classList[i];
-        if (SK_haptic_isPerformerClass(cls, protocol, selector)) {
-            swizzled += SK_haptic_swizzlePerformerClass(cls, selector);
-        }
+        if (!SK_haptic_isPerformerClass(cls, protocol, selector)) continue;
+        Class superclass = class_getSuperclass(cls);
+        if (class_getInstanceMethod(cls, selector) == class_getInstanceMethod(superclass, selector) &&
+            SK_haptic_isPerformerClass(superclass, protocol, selector)) continue;
+        swizzled += SK_haptic_swizzlePerformerClass(cls, selector);
     }
     free(classList);
     return swizzled;
@@ -239,10 +241,6 @@ static NSUInteger SK_haptic_swizzlePerformerClasses(void) {
 
 void SpliceKit_installHapticBridge(void) {
     if (sHapticBridgeInstalled) return;
-
-    sStateQueue = dispatch_queue_create("com.splicekit.hapticbridge.state",
-                                        DISPATCH_QUEUE_SERIAL);
-    sOriginalImps = [NSMutableDictionary dictionary];
 
     NSUInteger n = SK_haptic_swizzlePerformerClasses();
 

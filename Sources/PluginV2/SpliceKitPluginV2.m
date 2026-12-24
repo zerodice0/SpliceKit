@@ -19,9 +19,6 @@ static BOOL sLoading;
 BOOL sStopping;
 
 @implementation SpliceKitPluginOwnerV2
-
-
-
 @end
 
 void State(void) {
@@ -298,7 +295,7 @@ NSDictionary *SpliceKitPluginInstallPinnedV2(NSString *path, NSString *pluginId,
                         else {
                             SpliceKitPluginAPI legacy = LegacyAPI(owner);
                             NSError *initError = nil;
-                            SpliceKitLegacyInitScope *scope = SpliceKit_beginLegacyPluginInit(owner);
+                            SpliceKitLegacyInitScope *scope = SpliceKit_beginLegacyPluginInit(nil);
                             @try {
                                 ok = entry(&legacy, &sHost, owner, &initError);
                                 if (!ok) Fail(error, SpliceKitPluginInitErrorV2, @"initV2 rejected installation");
@@ -334,16 +331,21 @@ BOOL SpliceKitV2LoadLegacy(NSString *path, NSString *pluginId, BOOL (^initialize
     NSMutableDictionary *record = Reserve(identity, pluginId, NO, error);
     if (!record) { close(fd); return NO; }
     BOOL ok = NO; void *handle = NULL;
+    SpliceKitLegacyInitScope *scope = nil;
     @try {
+        scope = SpliceKit_beginLegacyPluginInit(identity[@"path"]);
         handle = dlopen([identity[@"path"] fileSystemRepresentation], RTLD_NOW | RTLD_LOCAL);
         NSDictionary *after = handle ? Image(identity[@"path"], NULL, error) : nil;
         if (handle && [after isEqual:identity]) ok = initialize ? initialize(handle) : YES;
         if (!ok) Fail(error, SpliceKitPluginImageErrorV2, @"legacy image initialization failed");
     } @catch (NSException *exception) { Fail(error, SpliceKitPluginExceptionV2, @"legacy image exception"); }
     @finally {
-        close(fd); [sLock lock];
-        if (handle) record[@"handle"] = [NSValue valueWithPointer:handle];
-        record[@"state"] = ok ? @"legacy" : @"failed"; sLoading = NO; [sLock unlock];
+        @try { if (scope) SpliceKit_endLegacyPluginInit(scope, ok); }
+        @finally {
+            close(fd); [sLock lock];
+            if (handle) record[@"handle"] = [NSValue valueWithPointer:handle];
+            record[@"state"] = ok ? @"legacy" : @"failed"; sLoading = NO; [sLock unlock];
+        }
     }
     return ok;
 }
@@ -388,31 +390,30 @@ NSDictionary *SpliceKitV2DebugLoad(NSDictionary *params) {
     State();
     if ([action isEqual:@"list"]) {
         [sLock lock]; NSMutableArray *paths = [NSMutableArray new];
-        for (NSDictionary *r in sImages) [paths addObject:r[@"image"][@"path"]];
+        for (NSDictionary *r in sImages) if (![r[@"state"] isEqual:@"inactive"]) [paths addObject:r[@"image"][@"path"]];
         [sLock unlock]; return @{@"plugins": paths, @"count": @(paths.count)};
     }
-    NSString *path = params[@"path"];
+    NSString *path = SpliceKit_jsonString(params[@"path"]), *binary = path;
+    if ([path hasSuffix:@".bundle"] || [path hasSuffix:@".framework"]) binary = [NSBundle bundleWithPath:path].executablePath;
+    NSError *error = nil;
     if ([action isEqual:@"load"]) {
-        // NSBundle executable paths also enter the same pre-constructor registry.
-        NSString *binary = path;
-        if ([path hasSuffix:@".bundle"] || [path hasSuffix:@".framework"]) binary = [NSBundle bundleWithPath:path].executablePath;
-        NSError *error = nil;
         return SpliceKitV2LoadLegacy(binary, nil, nil, &error) ? @{@"status": @"ok", @"path": path, @"type": @"dylib"} : SpliceKitV2RPCError(error);
     }
-    NSError *error = nil;
     if ([action isEqual:@"unload"]) {
-        NSDictionary *identity = Image(path, NULL, &error);
+        NSDictionary *identity = Image(binary, NULL, &error);
         if (!identity) return SpliceKitV2RPCError(error);
         [sLock lock]; NSMutableDictionary *target = nil;
         for (NSMutableDictionary *r in sImages) if (SameImage(identity, r[@"image"])) { target = r; break; }
-        if (!target || [target[@"pinned"] boolValue] || sLoading) {
-            NSInteger code = target && [target[@"pinned"] boolValue] ? SpliceKitPluginProtectedV2 : SpliceKitPluginBusyV2;
-            [sLock unlock]; Fail(&error, code, @"image cannot be unloaded"); return SpliceKitV2RPCError(error);
+        if (![target[@"state"] isEqual:@"legacy"] || [target[@"pinned"] boolValue] || sLoading) {
+            NSInteger code = [target[@"pinned"] boolValue] ? SpliceKitPluginProtectedV2 : SpliceKitPluginBusyV2;
+            [sLock unlock]; Fail(&error, code, @"image cannot be deactivated"); return SpliceKitV2RPCError(error);
         }
-        sLoading = YES; void *handle = [target[@"handle"] pointerValue]; [sLock unlock];
-        BOOL ok = handle && dlclose(handle) == 0;
-        [sLock lock]; if (ok) [sImages removeObjectIdenticalTo:target]; sLoading = NO; [sLock unlock];
-        if (!ok) { Fail(&error, SpliceKitPluginImageErrorV2, @"dlclose failed"); return SpliceKitV2RPCError(error); }
+        // A native plugin can leave timers, observers, and IMPs pointing into its image.
+        target[@"state"] = @"inactive";
+        __attribute__((objc_precise_lifetime)) NSDictionary *retired = SpliceKit_retireLegacyImageMethods(target[@"image"][@"path"]);
+        for (NSString *name in retired) { [sLegacyNames removeObject:name]; [sLegacyRevisions removeObjectForKey:name]; }
+        [sLock unlock];
+        SpliceKit_log(@"[Plugin] Deactivated %@; native code stays loaded until restart", path);
         return @{@"status": @"ok", @"path": path, @"type": @"dylib"};
     }
     Fail(&error, SpliceKitPluginInvalidArgumentV2, @"unknown loader action"); return SpliceKitV2RPCError(error);
@@ -422,21 +423,32 @@ BOOL SpliceKitV2HasMethod(NSString *method) {
     State(); [sLock lock]; BOOL exists = sMethods[method] != nil; [sLock unlock]; return exists;
 }
 
-BOOL SpliceKitV2MutateLegacyMethod(NSString *method,
-    void (^mutation)(NSObject *, NSObject *, BOOL)) {
+BOOL SpliceKitV2MutateLegacyRegistration(NSString *method, NSString *imagePath,
+    BOOL (^mutation)(NSObject *, NSObject *, BOOL, NSString *)) {
     State(); [sLock lock];
     @try {
         if (sMethods[method]) return NO;
-        NSObject *previous = sLegacyRevisions[method];
-        BOOL wasReserved = [sLegacyNames containsObject:method];
+        NSString *owner = nil;
+        if (imagePath) for (NSDictionary *record in sImages) {
+            if (![record[@"image"][@"path"] isEqual:imagePath] || [record[@"pinned"] boolValue]) continue;
+            if ([record[@"state"] isEqual:@"inactive"] || [record[@"state"] isEqual:@"failed"]) return NO;
+            owner = imagePath;
+            break;
+        }
         NSObject *revision = [NSObject new];
+        if (!mutation(sLegacyRevisions[method], revision, [sLegacyNames containsObject:method], owner)) return NO;
         sLegacyRevisions[method] = revision;
         [sLegacyNames addObject:method];
-        mutation(previous, revision, wasReserved);
         return YES;
-    } @finally {
-        [sLock unlock];
-    }
+    } @finally { [sLock unlock]; }
+}
+
+BOOL SpliceKitV2MutateLegacyMethod(NSString *method, void (^mutation)(NSObject *, NSObject *, BOOL)) {
+    return SpliceKitV2MutateLegacyRegistration(method, nil, ^BOOL(NSObject *previous, NSObject *revision,
+                                                                 BOOL reserved, NSString *image) {
+        mutation(previous, revision, reserved);
+        return YES;
+    });
 }
 
 BOOL SpliceKitV2SetLegacyMethod(NSString *method, dispatch_block_t mutation) {

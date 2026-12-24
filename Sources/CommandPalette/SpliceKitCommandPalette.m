@@ -8,6 +8,48 @@
 
 #import "SpliceKitCommandPaletteInternal.h"
 
+void FCPPaletteRunAIWorker(dispatch_block_t work, void (^onError)(NSString *)) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @try {
+            work();
+        } @catch (NSException *e) {
+            NSString *error = e.reason ?: e.name;
+            SpliceKit_log(@"[Palette AI] %@", error);
+            SpliceKit_executeOnMainThreadAsync(^{ onError(error); });
+        }
+    });
+}
+
+NSString *FCPPaletteReadTaskOutput(NSTask *task, NSPipe *outPipe, NSPipe *errPipe,
+                                   NSData **output, NSData **diagnostics) {
+    NSFileHandle *stderrReader = errPipe.fileHandleForReading;
+    dispatch_group_t readers = dispatch_group_create();
+    __block NSData *stderrData = nil;
+    __block NSString *stderrFailure = nil;
+    // Either pipe can fill while the other is quiet, so drain them concurrently.
+    dispatch_group_async(readers, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @try {
+            NSError *error = nil;
+            stderrData = [stderrReader readDataToEndOfFileAndReturnError:&error];
+            stderrFailure = error.localizedDescription;
+            if (error) [stderrReader closeAndReturnError:nil];
+        } @catch (NSException *e) {
+            stderrFailure = e.reason ?: e.name;
+            [stderrReader closeAndReturnError:nil];
+        }
+    });
+
+    NSFileHandle *stdoutReader = outPipe.fileHandleForReading;
+    NSError *stdoutError = nil;
+    *output = [stdoutReader readDataToEndOfFileAndReturnError:&stdoutError];
+    if (stdoutError) [stdoutReader closeAndReturnError:nil];
+
+    dispatch_group_wait(readers, DISPATCH_TIME_FOREVER);
+    [task waitUntilExit];
+    *diagnostics = stderrData;
+    return stdoutError.localizedDescription ?: stderrFailure;
+}
+
 #pragma mark - SpliceKitCommandPalette
 static NSString * const kCommandRowID = @"SpliceKitCommandRow";
 static NSString * const kAIRowID = @"FCPAIRow";
@@ -429,13 +471,13 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
 }
 
 - (void)setAiEngine:(SpliceKitAIEngine)aiEngine {
-    _aiEngine = aiEngine;
-    // Keep the popup in sync whenever the property changes (API, init, or UI)
-    if (self.aiEnginePopup && self.aiEnginePopup.indexOfSelectedItem != (NSInteger)aiEngine) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self.aiEnginePopup selectItemAtIndex:(NSInteger)aiEngine];
-        });
-    }
+    SpliceKit_executeOnMainThread(^{
+        self->_aiEngine = aiEngine;
+        if (aiEngine >= 0 && aiEngine < self.aiEnginePopup.numberOfItems &&
+            self.aiEnginePopup.indexOfSelectedItem != aiEngine) {
+            [self.aiEnginePopup selectItemAtIndex:aiEngine];
+        }
+    });
 }
 
 @end

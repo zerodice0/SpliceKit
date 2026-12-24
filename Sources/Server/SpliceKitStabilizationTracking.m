@@ -4,192 +4,98 @@
 //
 
 #import "SpliceKitStabilizationInternal.h"
+#import <Vision/Vision.h>
 
 NSDictionary *SpliceKit_trackStabilizationSubject(const SpliceKitStabilizationClip *clip,
                                                   SpliceKitStabilizationTracking *tracking) {
-    __unsafe_unretained NSURL *mediaURL = clip->mediaURL;
-    double trimStart = clip->trimStart;
-    double playheadTime = clip->playheadTime;
-    double clipStart = clip->clipStart;
-    double clipDuration = clip->clipDuration;
-    double frameRate = clip->frameRate;
+    AVAsset *asset = [AVAsset assetWithURL:clip->mediaURL];
+    CMTime fileStart = CMTimeSubtract(clip->clippedRange.start, clip->mediaOrigin);
+    if (!CMTIME_IS_NUMERIC(fileStart) || fileStart.value < 0) return @{@"error": @"Could not resolve the clip's range in the media file"};
+    CMTime relativeTime = CMTimeSubtract(clip->playhead, clip->timelineRange.start);
+    CMTime refTime = CMTimeAdd(fileStart, relativeTime);
+    AVAssetImageGenerator *generator = [[AVAssetImageGenerator alloc] initWithAsset:asset];
+    generator.appliesPreferredTrackTransform = NO;
+    generator.requestedTimeToleranceBefore = kCMTimeZero;
+    generator.requestedTimeToleranceAfter = kCMTimeZero;
 
-    // Step 2: Use Vision framework to track subject
-    // Load the video and get the reference frame
-    AVAsset *asset = [AVAsset assetWithURL:mediaURL];
-    if (!asset) {
-        return @{@"error": @"Could not load media asset"};
-    }
+    NSError *error = nil;
+    CGImageRef refImage = [generator copyCGImageAtTime:refTime actualTime:NULL error:&error];
+    if (!refImage) return @{@"error": error.localizedDescription ?: @"Could not read the reference frame"};
 
-    // The playhead time in source media coordinates
-    double sourceTime = trimStart + (playheadTime - clipStart);
-    CMTime refTime = CMTimeMakeWithSeconds(sourceTime, 600);
-
-    // Generate reference frame
-    AVAssetImageGenerator *gen = [[AVAssetImageGenerator alloc] initWithAsset:asset];
-    gen.appliesPreferredTrackTransform = YES;
-    gen.requestedTimeToleranceBefore = kCMTimeZero;
-    gen.requestedTimeToleranceAfter = kCMTimeZero;
-
-    NSError *imgErr = nil;
-    CGImageRef refImage = [gen copyCGImageAtTime:refTime actualTime:nil error:&imgErr];
-    if (!refImage) {
-        return @{@"error": [NSString stringWithFormat:@"Could not get reference frame: %@", imgErr.localizedDescription]};
-    }
-
-    size_t imgWidth = CGImageGetWidth(refImage);
-    size_t imgHeight = CGImageGetHeight(refImage);
-
-    // Use Vision to detect the subject at the reference frame
-    // Default: track center region (40% of frame) if no specific subject
-    CGRect initialBBox = CGRectMake(0.3, 0.3, 0.4, 0.4); // normalized, center region
-
-    // Try to detect a person/face first
-    Class vnDetectReq = NSClassFromString(@"VNDetectHumanRectanglesRequest");
-    if (vnDetectReq) {
-        id request = [[vnDetectReq alloc] init];
-        Class vnHandler = NSClassFromString(@"VNImageRequestHandler");
-        id handler = ((id (*)(id, SEL, CGImageRef, id))objc_msgSend)(
-            [vnHandler alloc], NSSelectorFromString(@"initWithCGImage:options:"), refImage, @{});
-        NSError *vnErr = nil;
-        ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(
-            handler, NSSelectorFromString(@"performRequests:error:"), @[request], &vnErr);
-        NSArray *results = ((id (*)(id, SEL))objc_msgSend)(request, @selector(results));
-        if (results.count > 0) {
-            id obs = results[0];
-            CGRect bbox = ((CGRect (*)(id, SEL))STRET_MSG)(obs, NSSelectorFromString(@"boundingBox"));
-            initialBBox = bbox;
-            SpliceKit_log(@"[Stabilize] Detected human at (%.2f, %.2f, %.2f, %.2f)",
-                bbox.origin.x, bbox.origin.y, bbox.size.width, bbox.size.height);
-        }
-    }
-
-    CGImageRelease(refImage);
-
-    // Step 3: Track the subject across all frames using VNTrackObjectRequest
-    SpliceKit_log(@"[Stabilize] Tracking subject across %.1fs of video...", clipDuration);
-
-    // Track center of initial bbox as reference point
-    double refCenterX = initialBBox.origin.x + initialBBox.size.width / 2.0;
-    double refCenterY = initialBBox.origin.y + initialBBox.size.height / 2.0;
-
-    // Read frames and track
-    AVAssetReader *reader = nil;
+    CGRect bounds = CGRectMake(0.3, 0.3, 0.4, 0.4);
+    size_t width, height;
     @try {
-        NSArray *videoTracks = [asset tracksWithMediaType:AVMediaTypeVideo];
-        if (videoTracks.count == 0) {
-            return @{@"error": @"No video track in media"};
+        width = CGImageGetWidth(refImage);
+        height = CGImageGetHeight(refImage);
+        VNDetectHumanRectanglesRequest *request = [[VNDetectHumanRectanglesRequest alloc] init];
+        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:refImage options:@{}];
+        if (![handler performRequests:@[request] error:&error]) {
+            return @{@"error": error.localizedDescription ?: @"Could not detect the subject"};
         }
-        AVAssetTrack *videoTrack = videoTracks[0];
-
-        CMTime startCM = CMTimeMakeWithSeconds(trimStart, 600);
-        CMTime durCM = CMTimeMakeWithSeconds(clipDuration, 600);
-        CMTimeRange range = CMTimeRangeMake(startCM, durCM);
-
-        reader = [AVAssetReader assetReaderWithAsset:asset error:nil];
-        reader.timeRange = range;
-
-        NSDictionary *outputSettings = @{
-            (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)
-        };
-        AVAssetReaderTrackOutput *output = [AVAssetReaderTrackOutput
-            assetReaderTrackOutputWithTrack:videoTrack outputSettings:outputSettings];
-        output.alwaysCopiesSampleData = NO;
-        [reader addOutput:output];
-        [reader startReading];
-
-    } @catch (NSException *e) {
-        return @{@"error": [NSString stringWithFormat:@"Failed to read video: %@", e.reason]};
+        if (request.results.firstObject) bounds = request.results.firstObject.boundingBox;
+    } @finally {
+        CGImageRelease(refImage);
     }
 
-    // Collect position deltas per frame
-    NSMutableArray *frameDeltas = [NSMutableArray array]; // [{time, dx, dy}]
-    AVAssetReaderOutput *output = reader.outputs.firstObject;
+    AVAssetTrack *videoTrack = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    if (!videoTrack) return @{@"error": @"No video track in media"};
+    AVAssetReader *reader = [AVAssetReader assetReaderWithAsset:asset error:&error];
+    if (!reader) return @{@"error": error.localizedDescription ?: @"Could not open the clip reader"};
+    reader.timeRange = CMTimeRangeMake(fileStart, clip->timelineRange.duration);
+    AVAssetReaderTrackOutput *output = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:videoTrack
+        outputSettings:@{(NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)}];
+    output.alwaysCopiesSampleData = NO;
+    if (![reader canAddOutput:output]) return @{@"error": @"Could not configure video frame reading"};
+    [reader addOutput:output];
+    if (![reader startReading]) return @{@"error": reader.error.localizedDescription ?: @"Could not start reading video"};
 
-    Class vnTrackReqClass = NSClassFromString(@"VNTrackObjectRequest");
-    Class vnSeqHandler = NSClassFromString(@"VNSequenceRequestHandler");
-
-    if (!vnTrackReqClass || !vnSeqHandler) {
-        return @{@"error": @"Vision tracking not available"};
-    }
-
-    id observation = nil;
-    // Create initial observation from bbox
-    Class vnDetectedObj = NSClassFromString(@"VNDetectedObjectObservation");
-    observation = ((id (*)(Class, SEL, CGRect))objc_msgSend)(
-        vnDetectedObj, NSSelectorFromString(@"observationWithBoundingBox:"), initialBBox);
-
-    id sequenceHandler = [[vnSeqHandler alloc] init];
+    NSMutableArray *deltas = [NSMutableArray array];
+    double centerX = CGRectGetMidX(bounds), centerY = CGRectGetMidY(bounds);
+    VNDetectedObjectObservation *observation = [VNDetectedObjectObservation observationWithBoundingBox:bounds];
+    VNSequenceRequestHandler *handler = [[VNSequenceRequestHandler alloc] init];
     int frameCount = 0;
-    int totalFrames = (int)(clipDuration * frameRate);
-
-    CMSampleBufferRef sampleBuffer;
-    while ((sampleBuffer = [output copyNextSampleBuffer]) != NULL) {
-        @autoreleasepool {
-            CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
-            double frameTime = CMTimeGetSeconds(pts) - trimStart; // time within clip
-
-            CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
-            if (!pixelBuffer) {
-                CFRelease(sampleBuffer);
-                continue;
-            }
-
-            // Track the object in this frame
-            id trackRequest = ((id (*)(id, SEL, id))objc_msgSend)(
-                [vnTrackReqClass alloc],
-                NSSelectorFromString(@"initWithDetectedObjectObservation:"), observation);
-            ((void (*)(id, SEL, NSInteger))objc_msgSend)(
-                trackRequest, NSSelectorFromString(@"setTrackingLevel:"), 1); // Fast
-
-            NSError *trackErr = nil;
-            ((BOOL (*)(id, SEL, id, id, NSError **))objc_msgSend)(
-                sequenceHandler, NSSelectorFromString(@"performRequests:onCVPixelBuffer:error:"),
-                @[trackRequest], (__bridge id)pixelBuffer, &trackErr);
-
-            NSArray *trackResults = ((id (*)(id, SEL))objc_msgSend)(trackRequest, @selector(results));
-            if (trackResults.count > 0) {
-                observation = trackResults[0]; // Update observation for next frame
-                CGRect bbox = ((CGRect (*)(id, SEL))STRET_MSG)(
-                    observation, NSSelectorFromString(@"boundingBox"));
-                double cx = bbox.origin.x + bbox.size.width / 2.0;
-                double cy = bbox.origin.y + bbox.size.height / 2.0;
-
-                // Delta from reference position (in normalized coordinates)
-                double dx = cx - refCenterX;
-                double dy = cy - refCenterY;
-
-                [frameDeltas addObject:@{
-                    @"time": @(frameTime),
-                    @"dx": @(dx),    // normalized 0-1
-                    @"dy": @(dy),
-                }];
-            }
-
-            CFRelease(sampleBuffer);
-            frameCount++;
-
-            if (frameCount % 30 == 0) {
-                SpliceKit_log(@"[Stabilize] Tracked frame %d/%d", frameCount, totalFrames);
+    @try {
+        CMSampleBufferRef sample;
+        while ((sample = [output copyNextSampleBuffer]) != NULL) {
+            @try {
+                @autoreleasepool {
+                    if (++frameCount > 7200) return @{@"error": @"Source exceeds the 7,200-frame stabilization limit"};
+                    CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer(sample);
+                    CMTime time = CMTimeSubtract(CMSampleBufferGetPresentationTimeStamp(sample), fileStart);
+                    if (!pixels || !CMTIME_IS_NUMERIC(time) || CMTimeCompare(time, kCMTimeZero) < 0) continue;
+                    VNTrackObjectRequest *request = [[VNTrackObjectRequest alloc] initWithDetectedObjectObservation:observation];
+                    request.trackingLevel = VNRequestTrackingLevelFast;
+                    NSError *trackError = nil;
+                    if (![handler performRequests:@[request] onCVPixelBuffer:pixels error:&trackError]) {
+                        return @{@"error": trackError.localizedDescription ?: @"Could not track the subject in a video frame"};
+                    }
+                    VNDetectedObjectObservation *next = request.results.firstObject;
+                    if (!next) continue;
+                    observation = next;
+                    double dx = CGRectGetMidX(next.boundingBox) - centerX;
+                    double dy = CGRectGetMidY(next.boundingBox) - centerY;
+                    if (isfinite(dx) && isfinite(dy)) {
+                        [deltas addObject:@{@"time": @(CMTimeGetSeconds(time)), @"dx": @(dx), @"dy": @(dy)}];
+                    }
+                }
+            } @finally {
+                CFRelease(sample);
             }
         }
+        if (reader.status == AVAssetReaderStatusFailed || reader.status == AVAssetReaderStatusCancelled) {
+            return @{@"error": reader.error.localizedDescription ?: @"Video reading did not finish"};
+        }
+    } @finally {
+        if (reader.status == AVAssetReaderStatusReading) [reader cancelReading];
     }
 
-    [reader cancelReading];
-
-    SpliceKit_log(@"[Stabilize] Tracked %d frames, got %lu position deltas",
-        frameCount, (unsigned long)frameDeltas.count);
-
-    if (frameDeltas.count == 0) {
-        return @{@"error": @"No tracking data obtained"};
-    }
-
+    if (deltas.count == 0) return @{@"error": @"No tracking data obtained"};
     *tracking = (SpliceKitStabilizationTracking){
-        .frameDeltas = frameDeltas,
-        .imgWidth = imgWidth,
-        .imgHeight = imgHeight,
-        .refCenterX = refCenterX,
-        .refCenterY = refCenterY,
+        .frameDeltas = deltas,
+        .imgWidth = width,
+        .imgHeight = height,
+        .refCenterX = centerX,
+        .refCenterY = centerY,
         .frameCount = frameCount,
     };
     return nil;

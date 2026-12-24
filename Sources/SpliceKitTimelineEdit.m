@@ -11,6 +11,61 @@
 #define STRET_MSG objc_msgSend
 #endif
 
+// Edits this file has open on the main thread. Their nested edits are safe.
+static NSUInteger sOpenEdits = 0;
+
+NSString *SpliceKit_openEditError(id object) {
+    id handler = [object respondsToSelector:@selector(undoHandler)]
+        ? ((id (*)(id, SEL))objc_msgSend)(object, @selector(undoHandler)) : nil;
+    if (![handler respondsToSelector:@selector(actionLevel)]) return nil;
+    return ((NSUInteger (*)(id, SEL))objc_msgSend)(handler, @selector(actionLevel)) > 0
+        ? @"Final Cut Pro is still running another edit. Try again when it finishes." : nil;
+}
+
+// Runs `edit` inside one native action on `object`, which owns the library lock and undo step.
+static NSString *SpliceKit_runEdit(id object, NSString *name, NSString *(^edit)(void)) {
+    SEL beginSel = @selector(actionBegin:animationHint:deferUpdates:);
+    SEL endSel = @selector(actionEnd:save:error:);
+    SEL contextSel = @selector(performBlockUsingLibrary:scopeLabel:block:);
+    Class contextClass = objc_getClass("FFLibraryContext");
+    if (![object respondsToSelector:beginSel] || ![object respondsToSelector:endSel] ||
+        ![object respondsToSelector:@selector(library)] || ![contextClass respondsToSelector:contextSel]) {
+        return @"This version of Final Cut Pro does not support direct timeline edits";
+    }
+    // The run loop of a long import or export also runs our blocks. An edit begun there
+    // would join, and could close, the edit that is still open.
+    NSString *openEdit = sOpenEdits ? nil : SpliceKit_openEditError(object);
+    if (openEdit) return openEdit;
+
+    __block NSString *failure = nil;
+    void (^body)(void) = ^{
+        ((void (*)(id, SEL, id, id, BOOL))objc_msgSend)(object, beginSel, name, nil, YES);
+        sOpenEdits++;
+        @try {
+            failure = edit();
+        } @catch (NSException *e) {
+            failure = [NSString stringWithFormat:@"Exception: %@", e.reason];
+        } @finally {
+            sOpenEdits--;
+        }
+        NSError *error = nil;
+        BOOL ended = ((BOOL (*)(id, SEL, id, BOOL, NSError **))objc_msgSend)(
+            object, endSel, name, failure == nil, &error);
+        if (!ended && !failure) {
+            failure = error.localizedDescription ?: @"Final Cut Pro could not commit the edit";
+        }
+    };
+    @try {
+        // Caption roles resolve only while their library is the current one.
+        ((void (*)(id, SEL, id, id, dispatch_block_t))objc_msgSend)(
+            contextClass, contextSel, ((id (*)(id, SEL))objc_msgSend)(object, @selector(library)),
+            @"SpliceKit", body);
+    } @catch (NSException *e) {
+        failure = [NSString stringWithFormat:@"Exception: %@", e.reason];
+    }
+    return failure;
+}
+
 NSString *SpliceKit_performTimelineEdit(NSString *name, NSString *(^edit)(id timeline, id sequence, id root)) {
     // Stays set when the main thread is too busy to start the block.
     __block NSString *failure = @"Final Cut Pro is busy and did not start the edit";
@@ -24,39 +79,16 @@ NSString *SpliceKit_performTimelineEdit(NSString *name, NSString *(^edit)(id tim
         id root = [timeline respondsToSelector:@selector(rootItem)]
             ? ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(rootItem)) : nil;
         if (!root) root = ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject));
+        failure = root ? SpliceKit_runEdit(sequence, name, ^NSString *{ return edit(timeline, sequence, root); })
+                       : @"This version of Final Cut Pro does not support direct timeline edits";
+    });
+    return failure;
+}
 
-        SEL beginSel = @selector(actionBegin:animationHint:deferUpdates:);
-        SEL endSel = @selector(actionEnd:save:error:);
-        SEL contextSel = @selector(performBlockUsingLibrary:scopeLabel:block:);
-        Class contextClass = objc_getClass("FFLibraryContext");
-        if (!root || ![sequence respondsToSelector:beginSel] || ![sequence respondsToSelector:endSel] ||
-            ![sequence respondsToSelector:@selector(library)] || ![contextClass respondsToSelector:contextSel]) {
-            failure = @"This version of Final Cut Pro does not support direct timeline edits";
-            return;
-        }
-
-        void (^body)(void) = ^{
-            ((void (*)(id, SEL, id, id, BOOL))objc_msgSend)(sequence, beginSel, name, nil, YES);
-            @try {
-                failure = edit(timeline, sequence, root);
-            } @catch (NSException *e) {
-                failure = [NSString stringWithFormat:@"Exception: %@", e.reason];
-            }
-            NSError *error = nil;
-            BOOL ended = ((BOOL (*)(id, SEL, id, BOOL, NSError **))objc_msgSend)(
-                sequence, endSel, name, failure == nil, &error);
-            if (!ended && !failure) {
-                failure = error.localizedDescription ?: @"Final Cut Pro could not commit the edit";
-            }
-        };
-        @try {
-            // Caption roles resolve only while their library is the current one.
-            ((void (*)(id, SEL, id, id, dispatch_block_t))objc_msgSend)(
-                contextClass, contextSel, ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(library)),
-                @"SpliceKit", body);
-        } @catch (NSException *e) {
-            failure = [NSString stringWithFormat:@"Exception: %@", e.reason];
-        }
+NSString *SpliceKit_performLibraryEdit(id object, NSString *name, NSString *(^edit)(void)) {
+    __block NSString *failure = @"Final Cut Pro is busy and did not start the edit";
+    SpliceKit_executeOnMainThread(^{
+        failure = SpliceKit_runEdit(object, name, edit);
     });
     return failure;
 }

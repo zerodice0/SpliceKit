@@ -9,10 +9,17 @@
 
 #pragma mark - Silence Detection
 - (void)detectSilences {
-    [self.mutableSilences removeAllObjects];
+    if (![NSThread isMainThread]) {
+        SpliceKit_executeOnMainThread(^{ [self detectSilences]; });
+        return;
+    }
+    if (self.mutableWords.count < 2) {
+        [self.mutableSilences removeAllObjects];
+        return;
+    }
 
+    NSMutableArray<SpliceKitTranscriptSilence *> *silences = [NSMutableArray array];
     @synchronized (self.mutableWords) {
-        if (self.mutableWords.count < 2) return;
 
         // Compute median word duration to detect silence absorption.
         // Some engines (especially Parakeet) extend a word's endTime through trailing
@@ -55,7 +62,7 @@
                 silence.endTime = next.startTime;
                 silence.duration = gap;
                 silence.afterWordIndex = i;
-                [self.mutableSilences addObject:silence];
+                [silences addObject:silence];
                 silenceAdded = YES;
             }
 
@@ -70,7 +77,7 @@
                     silence.endTime = current.endTime;
                     silence.duration = intraGap;
                     silence.afterWordIndex = i;
-                    [self.mutableSilences addObject:silence];
+                    [silences addObject:silence];
                     silenceAdded = YES;
                 }
             }
@@ -91,7 +98,7 @@
                         silence.endTime = next.startTime;
                         silence.duration = silenceDuration;
                         silence.afterWordIndex = i;
-                        [self.mutableSilences addObject:silence];
+                        [silences addObject:silence];
                     }
                 }
             }
@@ -108,30 +115,38 @@
                 silence.endTime = lastWord.endTime;
                 silence.duration = intraGap;
                 silence.afterWordIndex = self.mutableWords.count - 1;
-                [self.mutableSilences addObject:silence];
+                [silences addObject:silence];
             }
         }
 
         // Sort by start time since intra-word silences may interleave with gap silences
-        [self.mutableSilences sortUsingComparator:^NSComparisonResult(SpliceKitTranscriptSilence *a, SpliceKitTranscriptSilence *b) {
-            return [@(a.startTime) compare:@(b.startTime)];
+        [silences sortUsingComparator:^NSComparisonResult(SpliceKitTranscriptSilence *a, SpliceKitTranscriptSilence *b) {
+            if (a.startTime < b.startTime) return NSOrderedAscending;
+            if (a.startTime > b.startTime) return NSOrderedDescending;
+            return NSOrderedSame;
         }];
     }
+    self.mutableSilences = silences;
 
     SpliceKit_log(@"[Transcript] Detected %lu silences (threshold: %.2fs, suspectThreshold: %.2fs)",
-                  (unsigned long)self.mutableSilences.count, self.silenceThreshold,
+                  (unsigned long)silences.count, self.silenceThreshold,
                   self.silenceThreshold * 2.0);
 }
 
-- (void)redetectSilencesAndRefreshUI {
-    if (self.status != SpliceKitTranscriptStatusReady) return;
+- (NSUInteger)redetectSilencesAndRefreshUI {
+    if (![NSThread isMainThread]) {
+        __block NSUInteger count = 0;
+        SpliceKit_executeOnMainThread(^{ count = [self redetectSilencesAndRefreshUI]; });
+        return count;
+    }
+    if (self.status != SpliceKitTranscriptStatusReady) return self.mutableSilences.count;
     [self detectSilences];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self rebuildTextView];
-        self.deleteSilencesButton.enabled = (self.mutableSilences.count > 0);
-        [self updateStatusUI:[NSString stringWithFormat:@"%lu words, %lu pauses",
-            (unsigned long)self.mutableWords.count, (unsigned long)self.mutableSilences.count]];
-    });
+    [self rebuildTextView];
+    NSUInteger count = self.mutableSilences.count;
+    self.deleteSilencesButton.enabled = count > 0;
+    [self updateStatusUI:[NSString stringWithFormat:@"%lu words, %lu pauses",
+        (unsigned long)self.mutableWords.count, (unsigned long)count]];
+    return count;
 }
 
 #pragma mark - Speaker Assignment
@@ -197,17 +212,21 @@
 }
 
 - (void)setSpeaker:(NSString *)speaker forWordsFrom:(NSUInteger)startIndex count:(NSUInteger)count {
+    if (![NSThread isMainThread]) {
+        SpliceKit_executeOnMainThread(^{ [self setSpeaker:speaker forWordsFrom:startIndex count:count]; });
+        return;
+    }
     [self ensurePersistedStateLoaded];
 
     @synchronized (self.mutableWords) {
-        NSUInteger end = MIN(startIndex + count, self.mutableWords.count);
+        NSUInteger total = self.mutableWords.count;
+        if (startIndex >= total || count == 0) return;
+        NSUInteger end = startIndex + MIN(count, total - startIndex);
         for (NSUInteger i = startIndex; i < end; i++) {
             self.mutableWords[i].speaker = speaker;
         }
     }
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self rebuildTextView];
-    });
+    [self rebuildTextView];
 }
 
 #pragma mark - Media URL Discovery

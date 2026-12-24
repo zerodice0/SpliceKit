@@ -9,6 +9,7 @@
 #pragma mark - Installation into FCP's View Hierarchy
 static BOOL sSectionsBarInstalled = NO;
 static NSPanel *sSectionsPanel = nil;
+static NSArray *sParentWindowObservers;
 
 static BOOL SpliceKit_findTimelineContextInView(NSView *view,
                                                 NSInteger depth,
@@ -44,13 +45,7 @@ static BOOL SpliceKit_findTimelineContextInView(NSView *view,
 static void SpliceKit_updateSectionsPanelPosition(void) {
     if (!sSectionsPanel || !sSectionsBarInstalled) return;
 
-    NSWindow *parentWindow = nil;
-    for (NSWindow *w in [NSApp windows]) {
-        if ([NSStringFromClass([w class]) containsString:@"PEWindow"]) {
-            parentWindow = w;
-            break;
-        }
-    }
+    NSWindow *parentWindow = sSectionsPanel.parentWindow;
     if (!parentWindow) return;
 
     // Find the scroll view containing the timeline
@@ -78,141 +73,125 @@ static void SpliceKit_updateSectionsPanelPosition(void) {
 static void SpliceKit_installSectionsBar(void) {
     if (sSectionsBarInstalled) return;
 
-    SpliceKit_executeOnMainThread(^{
-        NSWindow *parentWindow = nil;
-        for (NSWindow *w in [NSApp windows]) {
-            if ([NSStringFromClass([w class]) containsString:@"PEWindow"]) {
-                parentWindow = w;
-                break;
-            }
+    NSWindow *parentWindow = nil;
+    for (NSWindow *w in [NSApp windows]) {
+        if ([NSStringFromClass([w class]) containsString:@"PEWindow"]) {
+            parentWindow = w;
+            break;
         }
-        if (!parentWindow) {
-            SpliceKit_log(@"[Sections] PEWindow not found");
-            return;
-        }
+    }
+    if (!parentWindow) {
+        SpliceKit_log(@"[Sections] PEWindow not found");
+        return;
+    }
 
-        // Find FFProTimelineView
-        NSView *timelineView = nil;
-        NSClipView *clipView = nil;
-        NSView *scrollView = nil;
-        SpliceKit_findTimelineContextInView(parentWindow.contentView,
-                                            0,
-                                            &timelineView,
-                                            &clipView,
-                                            &scrollView);
+    NSView *timelineView = nil;
+    NSClipView *clipView = nil;
+    NSView *scrollView = nil;
+    SpliceKit_findTimelineContextInView(parentWindow.contentView, 0, &timelineView, &clipView, &scrollView);
+    if (!timelineView || !scrollView) {
+        SpliceKit_log(@"[Sections] FFProTimelineView not found");
+        return;
+    }
 
-        if (!timelineView || !scrollView) {
-            SpliceKit_log(@"[Sections] FFProTimelineView not found");
-            return;
-        }
+    SpliceKitSectionsBarView *bar = [SpliceKitSectionsBarView shared];
+    bar.timelineView = timelineView;
+    bar.clipView = clipView;
 
-        // Create the sections bar view
-        SpliceKitSectionsBarView *bar = [SpliceKitSectionsBarView shared];
-        bar.timelineView = timelineView;
-        bar.clipView = clipView;
+    NSRect scrollScreenFrame = [scrollView convertRect:scrollView.bounds toView:nil];
+    scrollScreenFrame = [parentWindow convertRectToScreen:scrollScreenFrame];
+    NSRect panelFrame = NSMakeRect(scrollScreenFrame.origin.x,
+                                  NSMaxY(scrollScreenFrame) - kSectionsBarHeight,
+                                  scrollScreenFrame.size.width, kSectionsBarHeight);
+    sSectionsPanel = [[NSPanel alloc] initWithContentRect:panelFrame
+                                               styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                                                 backing:NSBackingStoreBuffered defer:NO];
+    sSectionsPanel.level = NSNormalWindowLevel;
+    sSectionsPanel.backgroundColor = [NSColor clearColor];
+    sSectionsPanel.opaque = NO;
+    sSectionsPanel.hasShadow = NO;
+    sSectionsPanel.ignoresMouseEvents = NO;
+    sSectionsPanel.acceptsMouseMovedEvents = YES;
+    sSectionsPanel.floatingPanel = YES;
+    sSectionsPanel.becomesKeyOnlyIfNeeded = YES;
+    sSectionsPanel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                        NSWindowCollectionBehaviorTransient;
 
-        // Create a borderless floating panel (like transcript/caption panels)
-        // that sits exactly over the top of the timeline scroll area.
-        NSRect scrollScreenFrame = [scrollView convertRect:scrollView.bounds toView:nil];
-        scrollScreenFrame = [parentWindow convertRectToScreen:scrollScreenFrame];
+    bar.frame = NSMakeRect(0, 0, panelFrame.size.width, kSectionsBarHeight);
+    bar.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    sSectionsPanel.contentView = bar;
+    [parentWindow addChildWindow:sSectionsPanel ordered:NSWindowAbove];
+    [sSectionsPanel orderFront:nil];
+    [bar startObserving];
 
-        NSRect panelFrame = NSMakeRect(
-            scrollScreenFrame.origin.x,
-            scrollScreenFrame.origin.y + scrollScreenFrame.size.height - kSectionsBarHeight,
-            scrollScreenFrame.size.width,
-            kSectionsBarHeight
-        );
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    NSOperationQueue *queue = [NSOperationQueue mainQueue];
+    void (^reposition)(NSNotification *) = ^(__unused NSNotification *note) {
+        SpliceKit_updateSectionsPanelPosition();
+    };
+    sParentWindowObservers = @[
+        [center addObserverForName:NSWindowDidResizeNotification object:parentWindow queue:queue usingBlock:reposition],
+        [center addObserverForName:NSWindowDidMoveNotification object:parentWindow queue:queue usingBlock:reposition],
+    ];
 
-        // Use a custom NSPanel subclass that accepts mouse events and can become key
-        sSectionsPanel = [[NSPanel alloc] initWithContentRect:panelFrame
-                                                    styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-                                                      backing:NSBackingStoreBuffered
-                                                        defer:NO];
-        sSectionsPanel.level = NSNormalWindowLevel; // same level as FCP window
-        sSectionsPanel.backgroundColor = [NSColor clearColor];
-        sSectionsPanel.opaque = NO;
-        sSectionsPanel.hasShadow = NO;
-        sSectionsPanel.ignoresMouseEvents = NO;
-        sSectionsPanel.acceptsMouseMovedEvents = YES;
-        sSectionsPanel.floatingPanel = YES;
-        sSectionsPanel.becomesKeyOnlyIfNeeded = YES;
-        sSectionsPanel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                            NSWindowCollectionBehaviorTransient;
-
-        bar.frame = NSMakeRect(0, 0, panelFrame.size.width, kSectionsBarHeight);
-        bar.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        sSectionsPanel.contentView = bar;
-
-        [parentWindow addChildWindow:sSectionsPanel ordered:NSWindowAbove];
-        [sSectionsPanel orderFront:nil];
-
-        [bar startObserving];
-        [bar loadSections];
-
-        // Observe parent window resize/move to reposition the panel
-        [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidResizeNotification
-            object:parentWindow queue:nil usingBlock:^(NSNotification *note) {
-            SpliceKit_updateSectionsPanelPosition();
-        }];
-        [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidMoveNotification
-            object:parentWindow queue:nil usingBlock:^(NSNotification *note) {
-            SpliceKit_updateSectionsPanelPosition();
-        }];
-
-        sSectionsBarInstalled = YES;
-        SpliceKit_log(@"[Sections] Panel installed at %@", NSStringFromRect(panelFrame));
-    });
+    sSectionsBarInstalled = YES;
+    SpliceKit_log(@"[Sections] Panel installed at %@", NSStringFromRect(panelFrame));
 }
 
 #pragma mark - Bridge Handlers
 NSDictionary *SpliceKit_handleSectionsShow(NSDictionary *params) {
-    SpliceKit_installSectionsBar();
-
     NSArray *sections = params[@"sections"];
-    if ([sections isKindOfClass:[NSArray class]] && sections.count > 0) {
-        SpliceKit_executeOnMainThread(^{
-            [[SpliceKitSectionsBarView shared] setSectionsFromArray:sections];
-            [[SpliceKitSectionsBarView shared] saveSections];
-        });
-    } else {
-        // Try loading from saved state
-        SpliceKit_executeOnMainThread(^{
-            [[SpliceKitSectionsBarView shared] loadSections];
-        });
+    if (sections && ![sections isKindOfClass:[NSArray class]]) return @{@"error": @"sections must be an array"};
+    for (NSDictionary *entry in sections) {
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        NSNumber *start = SpliceKit_jsonNumber(entry[@"start"]), *end = SpliceKit_jsonNumber(entry[@"end"]);
+        if (!start || !end || end.doubleValue <= start.doubleValue ||
+            !isfinite(end.doubleValue - start.doubleValue)) {
+            return @{@"error": @"Each section needs finite start and end times, with end > start"};
+        }
     }
-
-    return @{
-        @"status": @"ok",
-        @"installed": @(sSectionsBarInstalled),
-        @"sectionCount": @([SpliceKitSectionsBarView shared].sections.count),
-    };
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{
+        SpliceKit_installSectionsBar();
+        SpliceKitSectionsBarView *bar = [SpliceKitSectionsBarView shared];
+        if (sections.count > 0) {
+            [bar setSectionsFromArray:sections];
+            [bar saveSections];
+        } else {
+            [bar loadSections];
+        }
+        result = @{@"status": @"ok", @"installed": @(sSectionsBarInstalled), @"sectionCount": @(bar.sections.count)};
+    });
+    return result ?: @{@"error": @"Final Cut Pro did not show the sections bar"};
 }
 
 NSDictionary *SpliceKit_handleSectionsHide(NSDictionary *params) {
-    if (!sSectionsBarInstalled) return @{@"status": @"ok", @"message": @"not installed"};
-
+    __block BOOL hidden = NO;
     SpliceKit_executeOnMainThread(^{
+        if (!sSectionsBarInstalled) return;
+        sSectionsBarInstalled = NO;
+        NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+        for (id observer in sParentWindowObservers) [center removeObserver:observer];
+        sParentWindowObservers = nil;
+        [[SpliceKitSectionsBarView shared] stopObserving];
         if (sSectionsPanel) {
             [sSectionsPanel.parentWindow removeChildWindow:sSectionsPanel];
             [sSectionsPanel orderOut:nil];
             sSectionsPanel = nil;
         }
-        sSectionsBarInstalled = NO;
+        hidden = YES;
     });
 
-    return @{@"status": @"ok", @"message": @"hidden"};
+    return @{@"status": @"ok", @"message": hidden ? @"hidden" : @"not installed"};
 }
 
 NSDictionary *SpliceKit_handleSectionsSetColor(NSDictionary *params) {
-    NSString *sectionId = params[@"id"];
-    NSString *label = params[@"label"];
-    NSDictionary *color = params[@"color"];
-    if (!color) return @{@"error": @"color required {r, g, b}"};
-
-    NSColor *nsColor = [NSColor colorWithSRGBRed:[color[@"r"] doubleValue]
-                                           green:[color[@"g"] doubleValue]
-                                            blue:[color[@"b"] doubleValue]
-                                           alpha:1.0];
+    NSString *sectionId = SpliceKit_jsonString(params[@"id"]);
+    NSString *label = SpliceKit_jsonString(params[@"label"]);
+    if ((params[@"id"] && !sectionId) || (params[@"label"] && !label))
+        return @{@"error": @"id and label must be strings"};
+    NSColor *nsColor = [SpliceKitSection colorFromDict:params[@"color"]];
+    if (!nsColor) return @{@"error": @"color requires finite r, g, b components"};
 
     __block BOOL found = NO;
     SpliceKit_executeOnMainThread(^{
@@ -235,31 +214,17 @@ NSDictionary *SpliceKit_handleSectionsSetColor(NSDictionary *params) {
 }
 
 NSDictionary *SpliceKit_handleSectionsAdd(NSDictionary *params) {
-    NSString *label = params[@"label"] ?: @"Section";
-    double start = [params[@"start"] doubleValue];
-    double end = [params[@"end"] doubleValue];
-    if (end <= start) return @{@"error": @"end must be > start"};
-
-    NSDictionary *color = params[@"color"];
-
-    SpliceKitSection *sec = [[SpliceKitSection alloc] init];
-    sec.label = label;
-    sec.startTime = start;
-    sec.endTime = end;
-    sec.sectionId = [[NSUUID UUID] UUIDString];
-    if (color) {
-        sec.color = [NSColor colorWithSRGBRed:[color[@"r"] doubleValue]
-                                        green:[color[@"g"] doubleValue]
-                                         blue:[color[@"b"] doubleValue]
-                                        alpha:1.0];
-    } else {
-        sec.color = [SpliceKitSection defaultColorForLabel:label];
-    }
-
-    SpliceKit_installSectionsBar();
+    SpliceKitSection *sec = [SpliceKitSection fromDict:params];
+    if (!sec) return @{@"error": @"Each section needs finite start and end times, with end > start"};
+    if (params[@"color"] && ![SpliceKitSection colorFromDict:params[@"color"]])
+        return @{@"error": @"color requires finite r, g, b components"};
+    if (params[@"id"]) sec.sectionId = [[NSUUID UUID] UUIDString];
 
     SpliceKit_executeOnMainThread(^{
+        BOOL wasInstalled = sSectionsBarInstalled;
+        SpliceKit_installSectionsBar();
         SpliceKitSectionsBarView *bar = [SpliceKitSectionsBarView shared];
+        if (!wasInstalled && sSectionsBarInstalled) [bar loadSections];
         [bar.sections addObject:sec];
         [bar.sections sortUsingComparator:^NSComparisonResult(SpliceKitSection *a, SpliceKitSection *b) {
             return a.startTime < b.startTime ? NSOrderedAscending : NSOrderedDescending;
@@ -268,13 +233,17 @@ NSDictionary *SpliceKit_handleSectionsAdd(NSDictionary *params) {
         [bar saveSections];
     });
 
-    return @{@"status": @"ok", @"id": sec.sectionId, @"label": label};
+    return @{@"status": @"ok", @"id": sec.sectionId, @"label": sec.label};
 }
 
 NSDictionary *SpliceKit_handleSectionsRemove(NSDictionary *params) {
-    NSString *sectionId = params[@"id"];
-    NSString *label = params[@"label"];
-    BOOL all = [params[@"all"] boolValue];
+    NSString *sectionId = SpliceKit_jsonString(params[@"id"]);
+    NSString *label = SpliceKit_jsonString(params[@"label"]);
+    if ((params[@"id"] && !sectionId) || (params[@"label"] && !label))
+        return @{@"error": @"id and label must be strings"};
+    NSNumber *allValue = SpliceKit_jsonNumber(params[@"all"]);
+    if (params[@"all"] && !allValue) return @{@"error": @"all must be a boolean"};
+    BOOL all = allValue.boolValue;
 
     __block NSUInteger removed = 0;
     SpliceKit_executeOnMainThread(^{
@@ -299,9 +268,13 @@ NSDictionary *SpliceKit_handleSectionsRemove(NSDictionary *params) {
 }
 
 NSDictionary *SpliceKit_handleSectionsGet(NSDictionary *params) {
-    return @{
-        @"status": @"ok",
-        @"installed": @(sSectionsBarInstalled),
-        @"sections": [[SpliceKitSectionsBarView shared] sectionsAsArray],
-    };
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{
+        result = @{
+            @"status": @"ok",
+            @"installed": @(sSectionsBarInstalled),
+            @"sections": [[SpliceKitSectionsBarView shared] sectionsAsArray],
+        };
+    });
+    return result ?: @{@"error": @"Final Cut Pro did not read the sections bar"};
 }

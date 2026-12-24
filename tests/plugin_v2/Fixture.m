@@ -1,4 +1,5 @@
 #import "FixtureAPI.h"
+#import "../../Sources/SpliceKit.h"
 #import <dlfcn.h>
 #import <fcntl.h>
 #import <unistd.h>
@@ -62,6 +63,12 @@ BOOL SpliceKitPlugin_initV2(const SpliceKitPluginAPI *legacy, const SpliceKitPlu
         [gLock lock]; gCloses++; gCloseWasLive |= live; [gLock unlock];
     }, error);
     return closed && !FIXTURE_FAIL;
+}
+
+void FixtureRegisterLegacyMethod(NSString *name) {
+    SpliceKit_registerPluginMethod(name, ^NSDictionary *(NSDictionary *params) {
+        return @{@"kind": @(FIXTURE_KIND)};
+    }, @{@"source": @"native fixture"});
 }
 
 NSDictionary *FixtureSnapshot(void) {

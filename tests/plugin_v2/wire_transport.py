@@ -203,6 +203,10 @@ def unserializable_response(root):
         load_fixture(root, peer, reader)
         peer.sendall(request("unserializable", PREFIX + ".transportUnserializable"))
         error(receive(reader, "unserializable"), -32603)
+        peer.sendall(b'{"jsonrpc":"2.0","id":-1e400,"method":"plugin.listMethods"}\n')
+        probe_reply(reader, None)
+        peer.sendall(request({"not": "a scalar"}, "events.status"))
+        assert not success(receive(reader, None))["subscribed"]
         probe(peer, reader)
 
 

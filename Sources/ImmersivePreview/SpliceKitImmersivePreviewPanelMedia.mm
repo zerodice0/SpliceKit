@@ -137,7 +137,7 @@ static NSString *SKIPTimelineClipPathNearPlayheadOnMainThread(void) {
     if (!item) return nil;
 
     NSURL *mediaURL = SKIPDirectMediaURLForClipObject(item);
-    NSString *path = mediaURL.path.stringByStandardizingPath;
+    NSString *path = mediaURL.path;
     return path.length > 0 ? path : nil;
 }
 
@@ -153,18 +153,6 @@ NSString *SpliceKit_copyTimelineClipPathNearPlayhead(void) {
     return path;
 }
 
-NSString *SKIPResolveFirstPathFromSelection(void) {
-    @try {
-        NSString *timelinePath = SpliceKit_copyTimelineClipPathNearPlayhead() ?: @"";
-        if (timelinePath.length == 0) return nil;
-
-        NSString *path = SpliceKitBRAWResolveOriginalPathForPublic(timelinePath) ?: @"";
-        if (path.length == 0 || ![[path.pathExtension lowercaseString] isEqualToString:@"braw"]) {
-            return nil;
-        }
-
-        return [[NSURL fileURLWithPath:path] URLByResolvingSymlinksInPath].path.stringByStandardizingPath;
-    } @catch (__unused NSException *exception) {
-        return nil;
-    }
+NSString *SKIPNormalizeImmersiveMediaPath(NSString *path) {
+    return path.length > 0 ? (SpliceKitBRAWResolveOriginalPathForPublic(path) ?: path) : @"";
 }

@@ -4,6 +4,7 @@
 //
 
 #import "SpliceKitServerInternal.h"
+#import "SpliceKitBatchExportInternal.h"
 
 #pragma mark - Export FCPXML Programmatically
 @protocol SpliceKit_XMLDefaultsOptions
@@ -11,11 +12,14 @@
 @end
 
 NSDictionary *SpliceKit_handleFCPXMLExport(NSDictionary *params) {
-    NSString *outputPath = params[@"path"] ?: @"/tmp/splicekit_export.fcpxml";
+    NSString *outputPath = SpliceKit_jsonString(params[@"path"] ?: @"/tmp/splicekit_export.fcpxml");
+    if (!outputPath.length) return @{@"error": @"path must be a non-empty string"};
 
     __block NSDictionary *result = nil;
 
     SpliceKit_executeOnMainThread(^{
+        NSString *busy = SpliceKit_exportBusyError();
+        if (busy) { result = @{@"error": busy}; return; }
         @try {
             // Use the same safe export path as FCP's own exportXML: action:
             //   1. Get the active sequence

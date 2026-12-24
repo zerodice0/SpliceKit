@@ -4,31 +4,58 @@
 //
 
 #import "SpliceKitServerInternal.h"
+#import "SpliceKitPlaybackRPCSpeed.h"
+#import <float.h>
 
 #pragma mark - Playback Speed Configuration
-static NSString * const kSpliceKitLLadder = @"SpliceKitLLadder";
-static NSString * const kSpliceKitJLadder = @"SpliceKitJLadder";
+
+static NSString *SpliceKit_playbackLadderKey(BOOL forward) {
+    return forward ? @"SpliceKitLLadder" : @"SpliceKitJLadder";
+}
+
+static NSArray<NSNumber *> *SpliceKit_normalizedPlaybackLadder(id value) {
+    if (![value isKindOfClass:[NSArray class]] || [value count] == 0) return nil;
+    NSArray<NSNumber *> *speeds = value;
+    double previous = 0;
+    BOOL sorted = YES;
+    for (id item in speeds) {
+        if (![item isKindOfClass:[NSNumber class]]) return nil;
+        double rate = [item doubleValue];
+        // The player consumes floats, not doubles.
+        if (!(rate > 0 && rate <= FLT_MAX) || (float)rate == 0) return nil;
+        if (rate < previous) sorted = NO;
+        previous = rate;
+    }
+    return sorted ? speeds : [speeds sortedArrayUsingSelector:@selector(compare:)];
+}
+
+static NSArray<NSNumber *> *SpliceKit_playbackLadder(BOOL forward) {
+    id stored = [[NSUserDefaults standardUserDefaults] objectForKey:SpliceKit_playbackLadderKey(forward)];
+    return SpliceKit_normalizedPlaybackLadder(stored) ?: @[@1, @2, @4, @8, @16, @32];
+}
+
+NSArray<NSNumber *> *SpliceKit_storePlaybackLadder(BOOL forward, id value) {
+    NSArray<NSNumber *> *speeds = SpliceKit_normalizedPlaybackLadder(value);
+    if (!speeds) return nil;
+    [[NSUserDefaults standardUserDefaults] setObject:speeds forKey:SpliceKit_playbackLadderKey(forward)];
+    SpliceKit_log(@"[Speed] %@ ladder set to: %@", forward ? @"L" : @"J", speeds);
+    return speeds;
+}
 
 NSArray<NSNumber *> *SpliceKit_getLLadder(void) {
-    NSArray *stored = [[NSUserDefaults standardUserDefaults] arrayForKey:kSpliceKitLLadder];
-    if (stored.count > 0) return stored;
-    return @[@1, @2, @4, @8, @16, @32];
+    return SpliceKit_playbackLadder(YES);
 }
 
 void SpliceKit_setLLadder(NSArray<NSNumber *> *speeds) {
-    [[NSUserDefaults standardUserDefaults] setObject:speeds forKey:kSpliceKitLLadder];
-    SpliceKit_log(@"[Speed] L ladder set to: %@", speeds);
+    SpliceKit_storePlaybackLadder(YES, speeds);
 }
 
 NSArray<NSNumber *> *SpliceKit_getJLadder(void) {
-    NSArray *stored = [[NSUserDefaults standardUserDefaults] arrayForKey:kSpliceKitJLadder];
-    if (stored.count > 0) return stored;
-    return @[@1, @2, @4, @8, @16, @32];
+    return SpliceKit_playbackLadder(NO);
 }
 
 void SpliceKit_setJLadder(NSArray<NSNumber *> *speeds) {
-    [[NSUserDefaults standardUserDefaults] setObject:speeds forKey:kSpliceKitJLadder];
-    SpliceKit_log(@"[Speed] J ladder set to: %@", speeds);
+    SpliceKit_storePlaybackLadder(NO, speeds);
 }
 
 // Helper to set playback rate via responder chain (always works)
@@ -156,16 +183,6 @@ static void SpliceKit_swizzled_fastForward(id self, SEL _cmd, id sender) {
             if ([player respondsToSelector:rateSel])
                 currentRate = ((double (*)(id, SEL))objc_msgSend)(player, rateSel);
         }
-    }
-
-    // Set loop range if not currently playing (required for playback to start)
-    SEL isPlayingSel = NSSelectorFromString(@"isPlaying");
-    BOOL playing = [self respondsToSelector:isPlayingSel]
-        ? ((BOOL (*)(id, SEL))objc_msgSend)(self, isPlayingSel) : NO;
-    if (!playing) {
-        // Call original just for loop range setup, then override rate
-        // Actually — just call playAtTime:rate: which _playWithRate: does internally.
-        // The loop range is set by the original. Let's call original and override.
     }
 
     // Find next speed in the L ladder

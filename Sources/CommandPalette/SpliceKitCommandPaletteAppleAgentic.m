@@ -248,7 +248,7 @@
     NSString *intervalStr = [lq substringWithRange:[match rangeAtIndex:1]];
     double interval = [intervalStr doubleValue];
     if (!isfinite(interval) || interval <= 0) {
-        completion(nil, @"Interval must be positive and finite");
+        SpliceKit_executeOnMainThreadAsync(^{ completion(nil, @"Interval must be positive and finite"); });
         return YES;
     }
 
@@ -265,58 +265,67 @@
         kind = @"standard";
     }
 
-    SpliceKit_log(@"[AI] Intercepted repeat pattern: %@ every %.1fs", action, interval);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        [self updateGemmaStatus:[NSString stringWithFormat:@"Executing %@ every %.0fs...", action, interval]];
+    FCPPaletteRunAIWorker(^{
+        NSDictionary *response = SpliceKit_handleRequest(@{@"method": @"timeline.getDetailedState",
+                                                           @"params": @{@"limit": @200}});
+        NSDictionary *state = response[@"result"];
+        double duration = SpliceKit_jsonNumber(state[@"duration"][@"seconds"]).doubleValue;
+        if (duration <= 0) {
+            for (NSDictionary *item in state[@"items"]) {
+                double end = SpliceKit_jsonNumber(item[@"endTime"][@"seconds"]).doubleValue;
+                duration = MAX(duration, end);
+            }
+        }
 
-        extern NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params);
-        __block double duration = 0;
-        SpliceKit_executeOnMainThread(^{
-            @try {
-                NSDictionary *state = SpliceKit_handleTimelineGetDetailedState(@{@"limit": @(200)});
-                duration = [state[@"duration"][@"seconds"] doubleValue];
-                if (duration <= 0) {
-                    for (NSDictionary *item in state[@"items"]) {
-                        double end = [item[@"endTime"][@"seconds"] doubleValue];
-                        if (end > duration) duration = end;
-                    }
-                }
-            } @catch (NSException *e) {}
-        });
-        if (!isfinite(duration) || duration <= 0) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(nil, @"Could not determine timeline duration");
-            });
+        double frameDuration = SpliceKit_jsonNumber(state[@"frameDuration"][@"seconds"]).doubleValue;
+        if (frameDuration <= 0) {
+            double fps = SpliceKit_jsonNumber(state[@"frameRate"]).doubleValue;
+            if (fps > 0) frameDuration = 1.0 / fps;
+        }
+        if (duration <= 0 || !isfinite(frameDuration) || frameDuration <= 0) {
+            NSString *error = response[@"error"][@"message"] ?: @"Could not determine timeline duration or frame rate";
+            SpliceKit_executeOnMainThreadAsync(^{ completion(nil, error); });
             return;
         }
 
+        const NSUInteger limit = kind ? 10000 : 2000; // timeline.bladeAtTimes accepts 2000 cuts.
+        double step = MAX(interval, frameDuration);
+        if (step * (limit + 1) < duration) {
+            NSString *error = [NSString stringWithFormat:
+                @"This interval would apply more than %lu edits. Choose a longer interval.", (unsigned long)limit];
+            SpliceKit_executeOnMainThreadAsync(^{ completion(nil, error); });
+            return;
+        }
+
+        [self updateGemmaStatus:[NSString stringWithFormat:@"Executing %@ every %.4gs...", action, step]];
         NSMutableArray *entries = [NSMutableArray array];
-        for (double t = interval; t < duration; t += interval) {
-            NSNumber *time = @(t);
+        for (NSUInteger i = 1; i <= limit && step * i < duration; i++) {
+            NSNumber *time = @(step * i);
             [entries addObject:kind ? (id)@{@"time": time, @"kind": kind} : time];
         }
+        if (!entries.count) {
+            SpliceKit_executeOnMainThreadAsync(^{ completion(@"No edit times fall within the timeline.", nil); });
+            return;
+        }
+
         NSString *method = kind ? @"timeline.addMarkers" : @"timeline.bladeAtTimes";
         NSString *key = kind ? @"markers" : @"times";
-        NSDictionary *response = SpliceKit_handleRequest(@{@"method": method, @"params": @{key: entries}});
+        response = SpliceKit_handleRequest(@{@"method": method, @"params": @{key: entries}});
         NSDictionary *result = response[@"result"];
         if (!result) {
             NSString *error = response[@"error"][@"message"] ?: @"No batch result";
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(nil, error);
-            });
+            SpliceKit_executeOnMainThreadAsync(^{ completion(nil, error); });
             return;
         }
 
         NSInteger applied = [result[@"applied"] integerValue];
         NSInteger failed = [result[@"count"] integerValue] - applied;
         NSString *suffix = failed > 0 ? [NSString stringWithFormat:@" (%ld failed)", (long)failed] : @"";
-        NSString *summary = [NSString stringWithFormat:@"Applied %@ %ld times at %.0fs intervals (%.1fs timeline)%@",
-                             action, (long)applied, interval, duration, suffix];
+        NSString *summary = [NSString stringWithFormat:@"Applied %@ %ld times at %.4gs intervals (%.1fs timeline)%@",
+                             action, (long)applied, step, duration, suffix];
         SpliceKit_log(@"[AI] Repeat done: %@", summary);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            completion(summary, nil);
-        });
-    });
+        SpliceKit_executeOnMainThreadAsync(^{ completion(summary, nil); });
+    }, ^(NSString *error) { completion(nil, error); });
     return YES;
 }
 
@@ -326,35 +335,22 @@
     // Check for repeat pattern first (model can't reliably loop)
     if ([self handleRepeatPatternIfNeeded:query completion:completion]) return;
 
-    NSDate *totalStart = [NSDate date];
-    SpliceKit_log(@"[AppleAI+] ═══ Starting query: \"%@\" ═══", query);
+    void (^fail)(NSString *) = ^(NSString *error) { completion(nil, error); };
+    FCPPaletteRunAIWorker(^{
+        NSDate *totalStart = [NSDate date];
+        SpliceKit_log(@"[AppleAI+] Starting query: \"%@\"", query);
+        NSDictionary *timelineCtx = [self getTimelineContext];
+        NSString *swiftScript = [self buildAgenticSwiftScript:query timelineContext:timelineCtx];
 
-    // Get timeline context
-    NSDate *phaseStart = [NSDate date];
-    NSDictionary *timelineCtx = [self getTimelineContext];
-    SpliceKit_log(@"[AppleAI+] Timeline context: %.1fs | clips=%@ duration=%@s",
-                  -[phaseStart timeIntervalSinceNow],
-                  timelineCtx[@"clipCount"] ?: @"?",
-                  timelineCtx[@"durationSeconds"] ?: @"?");
+        NSString *scriptPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"splicekit_ai_agentic.swift"];
+        NSError *writeError = nil;
+        if (![swiftScript writeToFile:scriptPath atomically:YES encoding:NSUTF8StringEncoding error:&writeError]) {
+            SpliceKit_executeOnMainThreadAsync(^{
+                fail(writeError.localizedDescription ?: @"Failed to write the agentic AI script");
+            });
+            return;
+        }
 
-    // Build script
-    phaseStart = [NSDate date];
-    NSString *swiftScript = [self buildAgenticSwiftScript:query timelineContext:timelineCtx];
-    SpliceKit_log(@"[AppleAI+] Script built: %.3fs (%lu bytes)", -[phaseStart timeIntervalSinceNow], (unsigned long)swiftScript.length);
-
-    // Write to temp file
-    NSString *scriptPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"splicekit_ai_agentic.swift"];
-    NSError *writeError = nil;
-    [swiftScript writeToFile:scriptPath atomically:YES encoding:NSUTF8StringEncoding error:&writeError];
-    if (writeError) {
-        SpliceKit_log(@"[AppleAI+] Failed to write script: %@", writeError.localizedDescription);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            completion(nil, [NSString stringWithFormat:@"Failed to write script: %@", writeError.localizedDescription]);
-        });
-        return;
-    }
-
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         [self updateGemmaStatus:@"Launching Apple Intelligence+..."];
         NSDate *swiftStart = [NSDate date];
         NSTask *task = [[NSTask alloc] init];
@@ -367,40 +363,41 @@
         task.standardError = errorPipe;
 
         NSError *launchError = nil;
-        [task launchAndReturnError:&launchError];
-        if (launchError) {
-            SpliceKit_log(@"[AppleAI+] Failed to launch: %@", launchError.localizedDescription);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(nil, [NSString stringWithFormat:@"Failed to launch: %@", launchError.localizedDescription]);
+        if (![task launchAndReturnError:&launchError]) {
+            SpliceKit_executeOnMainThreadAsync(^{
+                fail(launchError.localizedDescription ?: @"Failed to launch agentic AI");
             });
             return;
         }
 
-        SpliceKit_log(@"[AppleAI+] Swift process launched (pid=%d)", task.processIdentifier);
         [self updateGemmaStatus:@"Apple Intelligence+ thinking..."];
-        [task waitUntilExit];
+        NSData *outputData = nil, *errorData = nil;
+        NSString *readError = FCPPaletteReadTaskOutput(task, outputPipe, errorPipe, &outputData, &errorData);
+        if (readError) {
+            SpliceKit_executeOnMainThreadAsync(^{ fail(readError); });
+            return;
+        }
+
         NSTimeInterval swiftElapsed = -[swiftStart timeIntervalSinceNow];
-
-        NSData *outputData = [outputPipe.fileHandleForReading readDataToEndOfFile];
-        NSData *errorData = [errorPipe.fileHandleForReading readDataToEndOfFile];
-        NSString *output = [[NSString alloc] initWithData:outputData encoding:NSUTF8StringEncoding];
-        NSString *errorOutput = [[NSString alloc] initWithData:errorData encoding:NSUTF8StringEncoding];
-
         NSTimeInterval totalElapsed = -[totalStart timeIntervalSinceNow];
         SpliceKit_log(@"[AppleAI+] Swift exited: status=%d, elapsed=%.1fs, output=%lu bytes, stderr=%lu bytes",
                       task.terminationStatus, swiftElapsed,
                       (unsigned long)outputData.length, (unsigned long)errorData.length);
 
         if (task.terminationStatus != 0) {
-            SpliceKit_log(@"[AppleAI+] Script failed: %@", errorOutput);
-            SpliceKit_log(@"[AppleAI+] ═══ Done: %.1fs total | FAILED ═══", totalElapsed);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                NSString *errMsg = errorOutput.length > 200 ? [errorOutput substringToIndex:200] : errorOutput;
-                completion(nil, [NSString stringWithFormat:@"Apple Intelligence+ failed: %@", errMsg]);
-            });
+            NSString *diagnostic = errorData.length ? [[NSString alloc] initWithData:errorData encoding:NSUTF8StringEncoding] : nil;
+            SpliceKit_log(@"[AppleAI+] Script failed: %@", diagnostic);
+            NSString *error = [NSString stringWithFormat:@"Apple Intelligence+ failed: %@",
+                               diagnostic.length ? [diagnostic substringToIndex:MIN(diagnostic.length, 200)] : @"No diagnostic output"];
+            SpliceKit_executeOnMainThreadAsync(^{ fail(error); });
             return;
         }
 
+        NSString *output = outputData.length ? [[NSString alloc] initWithData:outputData encoding:NSUTF8StringEncoding] : @"";
+        if (!output) {
+            SpliceKit_executeOnMainThreadAsync(^{ fail(@"Apple Intelligence+ returned invalid UTF-8"); });
+            return;
+        }
         NSString *result = [output stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         // Treat "null" output as success with no text (model completed tools but didn't summarize)
         if (result.length == 0 || [result isEqualToString:@"null"] || [result isEqualToString:@"(null)"]) {
@@ -409,9 +406,7 @@
         // Strip "Error: " prefix if present
         if ([result hasPrefix:@"Error: "]) {
             SpliceKit_log(@"[AppleAI+] ═══ Done: %.1fs total | ERROR: %@ ═══", totalElapsed, result);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(nil, result);
-            });
+            SpliceKit_executeOnMainThreadAsync(^{ fail(result); });
             return;
         }
 
@@ -419,10 +414,8 @@
                       totalElapsed, swiftElapsed,
                       result.length > 200 ? [result substringToIndex:200] : result);
 
-        dispatch_async(dispatch_get_main_queue(), ^{
-            completion(result.length > 0 ? result : @"Done.", nil);
-        });
-    });
+        SpliceKit_executeOnMainThreadAsync(^{ completion(result, nil); });
+    }, fail);
 }
 
 @end

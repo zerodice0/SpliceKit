@@ -9,7 +9,7 @@
 
 #pragma mark - Scene Detection Options
 - (void)showSceneDetectionOptionsPanel {
-    dispatch_async(dispatch_get_main_queue(), ^{
+    SpliceKit_executeOnMainThreadAsync(^{
         NSPanel *opts = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 380, 340)
             styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
             backing:NSBackingStoreBuffered defer:NO];
@@ -107,20 +107,22 @@
     // Show processing HUD
     NSPanel *hud = [self showProcessingHUD:@"Detecting scene changes..."];
 
-    // Run on background
-    extern NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSDictionary *r = SpliceKit_handleDetectSceneChanges(@{
+        NSDictionary *response = SpliceKit_handleRequest(@{@"method": @"scene.detect", @"params": @{
             @"action": action,
             @"threshold": @(threshold),
             @"sampleInterval": @(interval),
-        });
+        }});
         [self dismissProcessingHUD:hud];
-        dispatch_async(dispatch_get_main_queue(), ^{
+        SpliceKit_executeOnMainThreadAsync(^{
+            NSDictionary *r = response[@"result"];
+            // A failed action is reported inside the detection result.
+            id failure = response[@"error"] ?: r[@"error"];
+            NSString *error = SpliceKit_jsonString([failure isKindOfClass:[NSDictionary class]] ? failure[@"message"] : failure);
             NSAlert *a = [[NSAlert alloc] init];
-            if (r[@"error"]) {
+            if (!r || failure) {
                 a.messageText = @"Scene Detection Error";
-                a.informativeText = r[@"error"];
+                a.informativeText = error ?: @"Scene detection did not return a result.";
                 a.alertStyle = NSAlertStyleWarning;
             } else {
                 NSUInteger count = [r[@"count"] unsignedIntegerValue];
@@ -146,7 +148,7 @@
 
 #pragma mark - SpliceKit Options Panel
 - (void)showBridgeOptionsPanel {
-    dispatch_async(dispatch_get_main_queue(), ^{
+    SpliceKit_executeOnMainThreadAsync(^{
         NSPanel *opts = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 380, 380)
             styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
             backing:NSBackingStoreBuffered defer:NO];

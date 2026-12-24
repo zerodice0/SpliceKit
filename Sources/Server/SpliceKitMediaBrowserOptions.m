@@ -53,67 +53,47 @@ static NSSet *SpliceKit_videoOnlyPointerSet(NSArray *items) {
 static void SpliceKit_videoOnlyDisableNewClipAudio(id timelineModule, NSArray *selectedBefore) {
     if (!timelineModule) return;
 
-    NSArray *selectedAfter = SpliceKit_videoOnlyGetSelectedItems(timelineModule);
-    if (!selectedAfter.count) return;
+    @try {
+        id sequence = ((id (*)(id, SEL))objc_msgSend)(timelineModule, @selector(sequence));
+        NSArray *selectedAfter = SpliceKit_videoOnlyGetSelectedItems(timelineModule);
+        if (!sequence || !selectedAfter.count) return;
 
-    NSSet *beforeSet = SpliceKit_videoOnlyPointerSet(selectedBefore);
+        NSSet *beforeSet = SpliceKit_videoOnlyPointerSet(selectedBefore);
+        NSMutableArray *enabledSources = nil;
+        SEL hasSourcesSel = @selector(hasAudioComponentSources);
+        SEL sourcesSel = @selector(audioComponentSources:);
+        SEL enabledSel = @selector(enabled);
+        SEL setEnabledSel = @selector(setEnabled:);
+        for (id clip in selectedAfter) {
+            if ([beforeSet containsObject:[NSValue valueWithNonretainedObject:clip]] ||
+                ![clip respondsToSelector:hasSourcesSel] || ![clip respondsToSelector:sourcesSel] ||
+                !((BOOL (*)(id, SEL))objc_msgSend)(clip, hasSourcesSel)) continue;
 
-    // Get the sequence for undo grouping
-    id sequence = nil;
-    SEL seqSel = NSSelectorFromString(@"sequence");
-    if ([timelineModule respondsToSelector:seqSel]) {
-        sequence = ((id (*)(id, SEL))objc_msgSend)(timelineModule, seqSel);
-    }
-
-    // Begin undoable action
-    NSString *actionName = @"Disable Audio";
-    if (sequence) {
-        SEL beginSel = NSSelectorFromString(@"actionBegin:");
-        if ([sequence respondsToSelector:beginSel]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(sequence, beginSel, actionName);
-        }
-    }
-
-    NSInteger disabledCount = 0;
-    for (id clip in selectedAfter) {
-        if ([beforeSet containsObject:[NSValue valueWithNonretainedObject:clip]])
-            continue; // Not a new clip
-
-        SEL hasSel = NSSelectorFromString(@"hasAudioComponentSources");
-        if (![clip respondsToSelector:hasSel]) continue;
-        if (!((BOOL (*)(id, SEL))objc_msgSend)(clip, hasSel)) continue;
-
-        // Get all audio component sources (0 = all, not just active)
-        SEL acsSel = NSSelectorFromString(@"audioComponentSources:");
-        if (![clip respondsToSelector:acsSel]) continue;
-        id sources = ((id (*)(id, SEL, unsigned int))objc_msgSend)(clip, acsSel, (unsigned int)0);
-        if (![sources isKindOfClass:[NSArray class]]) continue;
-
-        for (id source in (NSArray *)sources) {
-            SEL enabledSel = NSSelectorFromString(@"enabled");
-            if (![source respondsToSelector:enabledSel]) continue;
-            if (!((BOOL (*)(id, SEL))objc_msgSend)(source, enabledSel)) continue;
-
-            SEL setEnabledSel = NSSelectorFromString(@"setEnabled:");
-            if ([source respondsToSelector:setEnabledSel]) {
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(source, setEnabledSel, NO);
-                disabledCount++;
+            // Mode zero includes inactive components.
+            id sources = ((id (*)(id, SEL, unsigned int))objc_msgSend)(clip, sourcesSel, 0);
+            if (![sources isKindOfClass:[NSArray class]]) continue;
+            for (id source in (NSArray *)sources) {
+                if ([source respondsToSelector:setEnabledSel] && [source respondsToSelector:enabledSel] &&
+                    ((BOOL (*)(id, SEL))objc_msgSend)(source, enabledSel)) {
+                    if (!enabledSources) enabledSources = [NSMutableArray array];
+                    [enabledSources addObject:source];
+                }
             }
         }
-    }
+        if (!enabledSources.count) return;
 
-    // End undoable action
-    if (sequence) {
-        SEL endSel = NSSelectorFromString(@"actionEnd:save:error:");
-        if ([sequence respondsToSelector:endSel]) {
-            ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
-                sequence, endSel, actionName, YES, nil);
-        }
-    }
-
-    if (disabledCount > 0) {
-        SpliceKit_log(@"[VideoOnlyKeepsAudio] Disabled %ld audio component sources on new clips",
-                      (long)disabledCount);
+        NSString *error = SpliceKit_performTimelineEdit(@"Disable Audio", ^NSString *(id timeline, id currentSequence, id root) {
+            if (timeline != timelineModule || currentSequence != sequence) return @"The active timeline changed";
+            for (id source in enabledSources) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(source, setEnabledSel, NO);
+            }
+            return nil;
+        });
+        if (error) SpliceKit_log(@"[VideoOnlyKeepsAudio] Could not disable audio: %@", error);
+        else SpliceKit_log(@"[VideoOnlyKeepsAudio] Disabled %lu audio component sources on new clips",
+                           (unsigned long)enabledSources.count);
+    } @catch (NSException *e) {
+        SpliceKit_log(@"[VideoOnlyKeepsAudio] Could not disable audio: %@", e.reason ?: e.name);
     }
 }
 

@@ -6,7 +6,7 @@
 #ifndef SpliceKitMixerBusRPCInternal_h
 #define SpliceKitMixerBusRPCInternal_h
 
-#import "SpliceKitServerInternal.h"
+#import "SpliceKitMixerBusEffectsInternal.h"
 
 #pragma GCC visibility push(hidden)
 

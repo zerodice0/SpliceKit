@@ -59,9 +59,8 @@ static NSDictionary *SpliceKitLua_request(NSDictionary *request) {
 // --- Timeline Actions ---
 
 // Generic timeline action: sk.timeline(action) or individual wrappers
-static int sk_timeline_action(lua_State *L) {
-    const char *action = luaL_checkstring(L, 1);
-    NSDictionary *params = @{@"action": @(action)};
+SK_LUA_BRIDGE(static, sk_timeline_action) {
+    NSDictionary *params = @{@"action": SpliceKitLua_checkString(L, 1)};
     NSDictionary *result = SpliceKitLua_callHandler(^{
         return SpliceKit_handleTimelineAction(params);
     });
@@ -70,9 +69,8 @@ static int sk_timeline_action(lua_State *L) {
 }
 
 // --- Playback Actions ---
-static int sk_playback_action(lua_State *L) {
-    const char *action = luaL_checkstring(L, 1);
-    NSDictionary *params = @{@"action": @(action)};
+SK_LUA_BRIDGE(static, sk_playback_action) {
+    NSDictionary *params = @{@"action": SpliceKitLua_checkString(L, 1)};
     NSDictionary *result = SpliceKitLua_callHandler(^{
         return SpliceKit_handlePlayback(params);
     });
@@ -81,8 +79,7 @@ static int sk_playback_action(lua_State *L) {
 }
 
 // --- Convenience Wrappers ---
-static int sk_blade(lua_State *L) {
-    (void)L;
+SK_LUA_BRIDGE(static, sk_blade) {
     NSDictionary *result = SpliceKitLua_callHandler(^{
         return SpliceKit_handleTimelineAction(@{@"action": @"blade"});
     });
@@ -90,7 +87,7 @@ static int sk_blade(lua_State *L) {
     return 1;
 }
 
-static int sk_undo(lua_State *L) {
+SK_LUA_BRIDGE(static, sk_undo) {
     NSDictionary *result = SpliceKitLua_callHandler(^{
         return SpliceKit_handleTimelineAction(@{@"action": @"undo"});
     });
@@ -98,7 +95,7 @@ static int sk_undo(lua_State *L) {
     return 1;
 }
 
-static int sk_redo(lua_State *L) {
+SK_LUA_BRIDGE(static, sk_redo) {
     NSDictionary *result = SpliceKitLua_callHandler(^{
         return SpliceKit_handleTimelineAction(@{@"action": @"redo"});
     });
@@ -106,7 +103,7 @@ static int sk_redo(lua_State *L) {
     return 1;
 }
 
-static int sk_play(lua_State *L) {
+SK_LUA_BRIDGE(static, sk_play) {
     NSDictionary *result = SpliceKitLua_callHandler(^{
         return SpliceKit_handlePlayback(@{@"action": @"playPause"});
     });
@@ -114,7 +111,7 @@ static int sk_play(lua_State *L) {
     return 1;
 }
 
-static int sk_go_to_start(lua_State *L) {
+SK_LUA_BRIDGE(static, sk_go_to_start) {
     NSDictionary *result = SpliceKitLua_callHandler(^{
         return SpliceKit_handlePlayback(@{@"action": @"goToStart"});
     });
@@ -122,7 +119,7 @@ static int sk_go_to_start(lua_State *L) {
     return 1;
 }
 
-static int sk_go_to_end(lua_State *L) {
+SK_LUA_BRIDGE(static, sk_go_to_end) {
     NSDictionary *result = SpliceKitLua_callHandler(^{
         return SpliceKit_handlePlayback(@{@"action": @"goToEnd"});
     });
@@ -131,7 +128,7 @@ static int sk_go_to_end(lua_State *L) {
 }
 
 static int sk_step_frames(lua_State *L, NSString *action) {
-    int count = (int)luaL_optinteger(L, 1, 1);
+    int count = (int)SpliceKitLua_optInteger(L, 1, 1);
     if (count <= 0) {
         lua_pushnil(L);
         return 1;
@@ -162,20 +159,20 @@ static int sk_step_frames(lua_State *L, NSString *action) {
     return 1;
 }
 
-static int sk_next_frame(lua_State *L) {
+SK_LUA_BRIDGE(static, sk_next_frame) {
     return sk_step_frames(L, @"nextFrame");
 }
 
-static int sk_prev_frame(lua_State *L) {
+SK_LUA_BRIDGE(static, sk_prev_frame) {
     return sk_step_frames(L, @"prevFrame");
 }
 
-static int sk_seek(lua_State *L) {
+SK_LUA_BRIDGE(static, sk_seek) {
     NSMutableDictionary *params = [NSMutableDictionary dictionary];
     if (lua_isnumber(L, 1)) {
         params[@"seconds"] = @(lua_tonumber(L, 1));
     } else {
-        params[@"timecode"] = @(luaL_checkstring(L, 1));
+        params[@"timecode"] = SpliceKitLua_checkString(L, 1);
     }
     NSDictionary *result = SpliceKitLua_callHandler(^{
         return SpliceKit_handlePlaybackSeek(params);
@@ -184,7 +181,7 @@ static int sk_seek(lua_State *L) {
     return 1;
 }
 
-static int sk_select_clip(lua_State *L) {
+SK_LUA_BRIDGE(static, sk_select_clip) {
     NSDictionary *result = SpliceKitLua_callHandler(^{
         return SpliceKit_handleTimelineAction(@{@"action": @"selectClipAtPlayhead"});
     });
@@ -192,7 +189,7 @@ static int sk_select_clip(lua_State *L) {
     return 1;
 }
 
-static int sk_add_marker(lua_State *L) {
+SK_LUA_BRIDGE(static, sk_add_marker) {
     NSDictionary *result = SpliceKitLua_callHandler(^{
         return SpliceKit_handleTimelineAction(@{@"action": @"addMarker"});
     });
@@ -200,7 +197,7 @@ static int sk_add_marker(lua_State *L) {
     return 1;
 }
 
-static int sk_color_board(lua_State *L) {
+SK_LUA_BRIDGE(static, sk_color_board) {
     NSDictionary *result = SpliceKitLua_callHandler(^{
         return SpliceKit_handleTimelineAction(@{@"action": @"addColorBoard"});
     });
@@ -209,7 +206,7 @@ static int sk_color_board(lua_State *L) {
 }
 
 // --- State Queries ---
-static int sk_clips(lua_State *L) {
+SK_LUA_BRIDGE(static, sk_clips) {
     // Return the detailed state with full item list — this is what scripts need
     // to iterate over clips, get durations, positions, etc.
     NSDictionary *result = SpliceKitLua_callUIHandler(NO, ^{
@@ -219,7 +216,7 @@ static int sk_clips(lua_State *L) {
     return 1;
 }
 
-static int sk_position(lua_State *L) {
+SK_LUA_BRIDGE(static, sk_position) {
     NSDictionary *result = SpliceKitLua_callUIHandler(NO, ^{
         return SpliceKit_handlePlaybackGetPosition(@{});
     });
@@ -227,7 +224,7 @@ static int sk_position(lua_State *L) {
     return 1;
 }
 
-static int sk_selected(lua_State *L) {
+SK_LUA_BRIDGE(static, sk_selected) {
     NSDictionary *request = @{
         @"method": @"selection.getSelectedClips",
         @"params": @{}
@@ -239,165 +236,82 @@ static int sk_selected(lua_State *L) {
 }
 
 // --- URL Import ---
-static int sk_import_url(lua_State *L) {
-    const char *url = luaL_checkstring(L, 1);
-    NSMutableDictionary *params = [NSMutableDictionary dictionaryWithObject:@(url) forKey:@"url"];
-    if (lua_istable(L, 2)) {
-        NSDictionary *options = SpliceKitLua_toNSDictionary(L, 2);
-        if (options) [params addEntriesFromDictionary:options];
-    }
-    NSDictionary *response = SpliceKitLua_request(@{
-        @"method": @"urlImport.import",
-        @"params": params
-    });
-    id result = response[@"result"];
-    SpliceKitLua_pushValue(L, result ?: response);
+static int SpliceKitLua_pushResponse(lua_State *L, NSString *method, NSDictionary *params) {
+    NSDictionary *response = SpliceKitLua_request(@{@"method": method, @"params": params});
+    SpliceKitLua_pushValue(L, response[@"result"] ?: response);
     return 1;
 }
 
-static int sk_import_url_start(lua_State *L) {
-    const char *url = luaL_checkstring(L, 1);
-    NSMutableDictionary *params = [NSMutableDictionary dictionaryWithObject:@(url) forKey:@"url"];
-    if (lua_istable(L, 2)) {
-        NSDictionary *options = SpliceKitLua_toNSDictionary(L, 2);
-        if (options) [params addEntriesFromDictionary:options];
-    }
-    NSDictionary *response = SpliceKitLua_request(@{
-        @"method": @"urlImport.start",
-        @"params": params
-    });
-    id result = response[@"result"];
-    SpliceKitLua_pushValue(L, result ?: response);
-    return 1;
+static int sk_import_url_with_method(lua_State *L, NSString *method) {
+    NSMutableDictionary *params = [NSMutableDictionary dictionaryWithObject:SpliceKitLua_checkString(L, 1) forKey:@"url"];
+    NSDictionary *options = SpliceKitLua_toNSDictionary(L, 2);
+    if (options) [params addEntriesFromDictionary:options];
+    return SpliceKitLua_pushResponse(L, method, params);
 }
 
-static int sk_import_url_status(lua_State *L) {
-    const char *jobID = luaL_checkstring(L, 1);
-    NSDictionary *response = SpliceKitLua_request(@{
-        @"method": @"urlImport.status",
-        @"params": @{@"job_id": @(jobID)}
-    });
-    id result = response[@"result"];
-    SpliceKitLua_pushValue(L, result ?: response);
-    return 1;
+SK_LUA_BRIDGE(static, sk_import_url) {
+    return sk_import_url_with_method(L, @"urlImport.import");
 }
 
-static int sk_import_url_cancel(lua_State *L) {
-    const char *jobID = luaL_checkstring(L, 1);
-    NSDictionary *response = SpliceKitLua_request(@{
-        @"method": @"urlImport.cancel",
-        @"params": @{@"job_id": @(jobID)}
-    });
-    id result = response[@"result"];
-    SpliceKitLua_pushValue(L, result ?: response);
-    return 1;
+SK_LUA_BRIDGE(static, sk_import_url_start) {
+    return sk_import_url_with_method(L, @"urlImport.start");
+}
+
+SK_LUA_BRIDGE(static, sk_import_url_status) {
+    return SpliceKitLua_pushResponse(L, @"urlImport.status", @{@"job_id": SpliceKitLua_checkString(L, 1)});
+}
+
+SK_LUA_BRIDGE(static, sk_import_url_cancel) {
+    return SpliceKitLua_pushResponse(L, @"urlImport.cancel", @{@"job_id": SpliceKitLua_checkString(L, 1)});
 }
 
 // --- Generic RPC Passthrough ---
 
 // sk.rpc("method.name", {param = value}) → calls any RPC method
-static int sk_rpc(lua_State *L) {
-    const char *method = luaL_checkstring(L, 1);
-    NSDictionary *params = @{};
-    if (lua_istable(L, 2)) {
-        params = SpliceKitLua_toNSDictionary(L, 2) ?: @{};
-    }
-    NSDictionary *request = @{
-        @"method": @(method),
-        @"params": params
-    };
-    NSDictionary *response = SpliceKitLua_request(request);
-    id result = response[@"result"];
-    SpliceKitLua_pushValue(L, result ?: response);
-    return 1;
+SK_LUA_BRIDGE(static, sk_rpc) {
+    NSString *method = SpliceKitLua_checkString(L, 1);
+    NSDictionary *params = SpliceKitLua_toNSDictionary(L, 2) ?: @{};
+    return SpliceKitLua_pushResponse(L, method, params);
 }
 
 // --- ObjC Bridge ---
 
 // sk.eval("NSApp.delegate._targetLibrary.displayName")
-static int sk_eval(lua_State *L) {
-    const char *expr = luaL_checkstring(L, 1);
-    NSDictionary *request = @{
-        @"method": @"debug.eval",
-        @"params": @{@"expression": @(expr)}
-    };
-    NSDictionary *response = SpliceKitLua_request(request);
-    id result = response[@"result"];
-    SpliceKitLua_pushValue(L, result ?: response);
-    return 1;
+SK_LUA_BRIDGE(static, sk_eval) {
+    return SpliceKitLua_pushResponse(L, @"debug.eval", @{@"expression": SpliceKitLua_checkString(L, 1)});
 }
 
 // sk.call("FFLibraryDocument", "copyActiveLibraries")
 // sk.call(handle, "methodName:", {args})
-static int sk_call(lua_State *L) {
-    const char *target = luaL_checkstring(L, 1);
-    const char *selector = luaL_optstring(L, 2, NULL);
-
-    NSMutableDictionary *params = [NSMutableDictionary dictionary];
-
-    // Determine if target is a handle or a class name
-    if (strncmp(target, "obj_", 4) == 0) {
-        params[@"target"] = @(target);
-    } else {
-        params[@"className"] = @(target);
-    }
-
-    if (selector) {
-        params[@"selector"] = @(selector);
-    }
-
-    // Args table (optional 3rd argument)
-    if (lua_istable(L, 3)) {
-        NSArray *args = SpliceKitLua_toNSArray(L, 3);
-        if (args) params[@"args"] = args;
-    }
-
-    // Always return a handle for objects
-    params[@"returnHandle"] = @YES;
-
-    NSDictionary *request = @{
-        @"method": @"system.callMethodWithArgs",
-        @"params": params
-    };
-    NSDictionary *response = SpliceKitLua_request(request);
-    id result = response[@"result"];
-    SpliceKitLua_pushValue(L, result ?: response);
-    return 1;
+SK_LUA_BRIDGE(static, sk_call) {
+    NSString *target = SpliceKitLua_checkString(L, 1);
+    NSString *selector = SpliceKitLua_optString(L, 2, nil);
+    NSString *targetKey = [target hasPrefix:@"obj_"] ? @"target" : @"className";
+    NSMutableDictionary *params = [@{targetKey: target, @"returnHandle": @YES} mutableCopy];
+    params[@"selector"] = selector;
+    params[@"args"] = SpliceKitLua_toNSArray(L, 3);
+    return SpliceKitLua_pushResponse(L, @"system.callMethodWithArgs", params);
 }
 
 // sk.release(handle) — release an object handle
-static int sk_release(lua_State *L) {
-    const char *handle = luaL_checkstring(L, 1);
-    NSDictionary *request = @{
-        @"method": @"object.release",
-        @"params": @{@"handle": @(handle)}
-    };
-    NSDictionary *response = SpliceKitLua_request(request);
-    SpliceKitLua_pushValue(L, response[@"result"] ?: response);
-    return 1;
+SK_LUA_BRIDGE(static, sk_release) {
+    return SpliceKitLua_pushResponse(L, @"object.release", @{@"handle": SpliceKitLua_checkString(L, 1)});
 }
 
 // sk.release_all() — release all handles
-static int sk_release_all(lua_State *L) {
-    NSDictionary *request = @{
-        @"method": @"object.releaseAll",
-        @"params": @{}
-    };
-    NSDictionary *response = SpliceKitLua_request(request);
-    SpliceKitLua_pushValue(L, response[@"result"] ?: response);
-    return 1;
+SK_LUA_BRIDGE(static, sk_release_all) {
+    return SpliceKitLua_pushResponse(L, @"object.releaseAll", @{});
 }
 
 // --- Logging ---
-static int sk_log(lua_State *L) {
-    const char *msg = luaL_checkstring(L, 1);
-    SpliceKit_log(@"[Lua] %s", msg);
+SK_LUA_BRIDGE(static, sk_log) {
+    SpliceKit_log(@"[Lua] %@", SpliceKitLua_checkString(L, 1));
     return 0;
 }
 
 // --- Sleep ---
-static int sk_sleep(lua_State *L) {
-    double seconds = luaL_checknumber(L, 1);
+SK_LUA_BRIDGE(static, sk_sleep) {
+    double seconds = SpliceKitLua_checkNumber(L, 1);
     if (seconds > 0 && seconds < 60) {
         usleep((useconds_t)(seconds * 1000000));
     }

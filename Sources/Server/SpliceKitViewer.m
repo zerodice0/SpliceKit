@@ -225,9 +225,10 @@ NSDictionary *SpliceKit_handleViewerGetZoom(NSDictionary *params) {
 }
 
 NSDictionary *SpliceKit_handleViewerSetZoom(NSDictionary *params) {
-    NSNumber *zoomNum = params[@"zoom"];
-    if (!zoomNum) return @{@"error": @"'zoom' parameter required (float: 0.0=fit, 1.0=100%, etc.)"};
-    float zoom = [zoomNum floatValue];
+    NSNumber *zoomNum = SpliceKit_jsonNumber(params[@"zoom"]);
+    if (!zoomNum) return @{@"error": @"'zoom' must be a finite number (0.0=fit, 1.0=100%, etc.)"};
+    double requestedZoom = zoomNum.doubleValue;
+    float zoom = requestedZoom == 0 ? 0 : (float)fmin(8.0, fmax(0.0625, requestedZoom));
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{

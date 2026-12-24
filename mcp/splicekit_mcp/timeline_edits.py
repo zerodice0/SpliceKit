@@ -224,6 +224,8 @@ def batch_timeline_actions(actions: str) -> str:
             i = indices[offset + index]
             results[i] = f"[{i}] {label} -> {outcome}"
         failed += response.get("failed", chunk_failed)
+        if response.get("stopReason"):
+            interrupted = f"{response['stopReason']}. The remaining actions did not run."
         if interrupted:
             break
 
@@ -377,6 +379,8 @@ def blade_at_times(times: str) -> str:
         return f"Error: {r.get('error', r)}"
 
     lines = [f"Applied {r.get('applied', 0)}/{r.get('count', 0)} cuts"]
+    if r.get("stopReason"):
+        lines.append(f"{r['stopReason']}. The remaining cuts were not made.")
     for c in r.get("cuts", []):
         status = "OK" if c.get("success") else f"FAILED: {c.get('error', '?')}"
         lines.append(f"  {c['time']:.2f}s -> {status}")

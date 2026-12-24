@@ -55,10 +55,11 @@ compiler = subprocess.check_output([clang, "--version"], text=True)
 (run / "compiler.txt").write_text(compiler)
 flags = [clang, "-isysroot", sdk, "-arch", "arm64", "-mmacosx-version-min=14.0", "-fobjc-arc", "-fblocks", "-fmodules",
          "-fmodules-cache-path=" + str(out / "ModuleCache"), "-Wno-nullability-completeness",
-         "-Wno-deprecated-declarations", "-I", str(repo / "Sources"), "-framework", "Foundation", "-framework", "AppKit"]
+         "-Wno-deprecated-declarations", "-I", str(repo / "Sources"),
+         "-I", str(repo / "vendor/lua-5.4.7/src"), "-framework", "Foundation", "-framework", "AppKit"]
 plugin_v2 = repo / "Sources/PluginV2"
 headers = list((repo / "Sources").glob("*.h")) + list(tests.glob("*.h"))
-headers.append(plugin_v2 / "SpliceKitPluginV2Internal.h")
+headers.extend(sorted(plugin_v2.glob("*.h")))
 lib = out / "libPluginV2Harness.dylib"
 
 def build(output, sources, extra, label, dependencies=()):

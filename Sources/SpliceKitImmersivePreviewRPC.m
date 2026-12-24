@@ -35,39 +35,42 @@ static NSString *SKIPValidatedBRAWPath(id value, NSString **errorMessage) {
 }
 
 NSDictionary *SpliceKit_handleImmersivePreviewShow(NSDictionary *params) {
+    NSString *surface = SpliceKit_jsonString(params[@"surface"]).lowercaseString;
+    if (surface.length == 0) surface = SpliceKit_jsonString(params[@"mode"]).lowercaseString;
+    if ([surface isEqualToString:@"panel"] || [surface isEqualToString:@"window"]) {
+        return SKIPError(@"The custom immersive popup viewer is disabled; use FCP's native 360 viewer");
+    }
+    if ([SpliceKit_jsonNumber(params[@"useLoaded"]) boolValue]) {
+        return SKIPError(@"FCP's native 360 viewer requires a selected timeline/browser clip; loadPath is decode diagnostics only");
+    }
+    if ([NSThread isMainThread]) return SKIPError(@"immersivePreview.show must run on an RPC worker");
+
+    SpliceKitImmersivePreviewPanel *panel = [SpliceKitImmersivePreviewPanel sharedPanel];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __block NSDictionary *status = nil;
-    SpliceKit_executeOnMainThread(^{
-        NSString *surface = [params[@"surface"] isKindOfClass:[NSString class]] ? [params[@"surface"] lowercaseString] : @"";
-        if (surface.length == 0) surface = [params[@"mode"] isKindOfClass:[NSString class]] ? [params[@"mode"] lowercaseString] : @"";
-        SpliceKitImmersivePreviewPanel *panel = [SpliceKitImmersivePreviewPanel sharedPanel];
-        if ([surface isEqualToString:@"panel"] || [surface isEqualToString:@"window"]) {
-            status = SKIPError(@"The custom immersive popup viewer is disabled; use FCP's native 360 viewer");
-            return;
+    [panel showInViewerForCurrentSelectionWithCompletion:^(BOOL ok, NSError *error) {
+        @try {
+            if (!ok) {
+                status = SKIPError(error.localizedDescription ?: @"show viewer failed");
+                return;
+            }
+            NSMutableDictionary *snapshot = [[panel statusSnapshot] mutableCopy];
+            snapshot[@"status"] = @"ok";
+            snapshot[@"surface"] = @"fcp_native_360";
+            snapshot[@"customRendererActive"] = @NO;
+            snapshot[@"timelinePath"] = snapshot[@"nativeViewer"][@"timelinePath"] ?: @"";
+            snapshot[@"resolvedPath"] = snapshot[@"nativeViewer"][@"path"] ?: @"";
+            status = [snapshot copy];
+        } @catch (NSException *exception) {
+            status = SKIPError(exception.reason ?: exception.name);
+        } @finally {
+            dispatch_semaphore_signal(done);
         }
-
-        NSError *error = nil;
-        BOOL useLoaded = [params[@"useLoaded"] respondsToSelector:@selector(boolValue)] && [params[@"useLoaded"] boolValue];
-        BOOL ok = useLoaded
-            ? [panel showLoadedInViewer:&error]
-            : [panel showInViewerForCurrentSelection:&error];
-        if (!ok) {
-            status = SKIPError(error.localizedDescription ?: @"show viewer failed");
-            return;
-        }
-
-        NSString *timelinePath = SpliceKit_copyTimelineClipPathNearPlayhead() ?: @"";
-        NSString *resolvedPath = timelinePath.length > 0
-            ? (SpliceKitBRAWResolveOriginalPathForPublic(timelinePath) ?: timelinePath)
-            : @"";
-        NSMutableDictionary *snapshot = [[panel statusSnapshot] mutableCopy];
-        snapshot[@"status"] = @"ok";
-        snapshot[@"surface"] = @"fcp_native_360";
-        snapshot[@"customRendererActive"] = @NO;
-        snapshot[@"timelinePath"] = timelinePath;
-        snapshot[@"resolvedPath"] = resolvedPath;
-        status = [snapshot copy];
-    });
-    return status ?: @{@"visible": @NO};
+    }];
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 13LL * NSEC_PER_SEC)) != 0) {
+        return SKIPError(@"show viewer timed out");
+    }
+    return status;
 }
 
 NSDictionary *SpliceKit_handleImmersivePreviewHide(NSDictionary *params) {
@@ -97,30 +100,19 @@ NSDictionary *SpliceKit_handleImmersivePreviewStatus(NSDictionary *params) {
 
 NSDictionary *SpliceKit_handleImmersivePreviewResolveSelectedPath(NSDictionary *params) {
     (void)params;
-    __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
-        NSString *timelinePath = SpliceKit_copyTimelineClipPathNearPlayhead() ?: @"";
-        NSString *resolvedPath = timelinePath.length > 0
-            ? (SpliceKitBRAWResolveOriginalPathForPublic(timelinePath) ?: @"")
-            : @"";
-        result = @{
-            @"timelinePath": timelinePath,
-            @"resolvedPath": resolvedPath,
-            @"isBRAW": @([[resolvedPath.pathExtension lowercaseString] isEqualToString:@"braw"]),
-        };
-    });
-    return result ?: SKIPError(@"resolveSelectedPath failed");
+    NSString *timelinePath = SpliceKit_copyTimelineClipPathNearPlayhead() ?: @"";
+    NSString *resolvedPath = timelinePath.length > 0 ? (SpliceKitBRAWResolveOriginalPathForPublic(timelinePath) ?: @"") : @"";
+    return @{
+        @"timelinePath": timelinePath,
+        @"resolvedPath": resolvedPath,
+        @"isBRAW": @([[resolvedPath.pathExtension lowercaseString] isEqualToString:@"braw"]),
+    };
 }
 
 NSDictionary *SpliceKit_handleImmersivePreviewLoadSelected(NSDictionary *params) {
     (void)params;
-    __block NSString *path = nil;
-    SpliceKit_executeOnMainThread(^{
-        path = SpliceKit_copyTimelineClipPathNearPlayhead() ?: @"";
-        if (path.length > 0) {
-            path = SpliceKitBRAWResolveOriginalPathForPublic(path) ?: @"";
-        }
-    });
+    NSString *path = SpliceKit_copyTimelineClipPathNearPlayhead();
+    if (path.length > 0) path = SpliceKitBRAWResolveOriginalPathForPublic(path);
     NSString *pathError = nil;
     path = SKIPValidatedBRAWPath(path, &pathError);
     if (path.length == 0) {

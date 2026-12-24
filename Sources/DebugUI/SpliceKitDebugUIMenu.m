@@ -180,13 +180,12 @@ static NSMenuItem *SKDebug_buildDebugMenuItem(void) {
     return topLevel;
 }
 
-static BOOL sDebugMenuInstalled = NO;
+static _Atomic(BOOL) sDebugMenuInstalled = NO;
 
 BOOL SpliceKit_installDebugMenuBar(void) {
-    if (sDebugMenuInstalled) return YES;
-
     __block BOOL success = NO;
     dispatch_block_t work = ^{
+        if (sDebugMenuInstalled) { success = YES; return; }
         NSMenu *mainMenu = [NSApp mainMenu];
         if (!mainMenu) return;
         if ([mainMenu indexOfItemWithTitle:@"Debug"] >= 0) {
@@ -216,14 +215,19 @@ BOOL SpliceKit_installDebugMenuBar(void) {
         }
     };
 
-    if ([NSThread isMainThread]) work(); else dispatch_sync(dispatch_get_main_queue(), work);
+    @try {
+        SpliceKit_executeOnMainThread(work);
+    } @catch (NSException *exception) {
+        SpliceKit_log(@"Debug menu installation failed: %@", exception.reason);
+        return NO;
+    }
     return success;
 }
 
 BOOL SpliceKit_uninstallDebugMenuBar(void) {
-    if (!sDebugMenuInstalled) return YES;
     __block BOOL success = NO;
     dispatch_block_t work = ^{
+        if (!sDebugMenuInstalled) { success = YES; return; }
         NSMenu *mainMenu = [NSApp mainMenu];
         NSInteger idx = [mainMenu indexOfItemWithTitle:@"Debug"];
         if (idx >= 0) [mainMenu removeItemAtIndex:idx];
@@ -232,7 +236,12 @@ BOOL SpliceKit_uninstallDebugMenuBar(void) {
         sDebugMenuInstalled = NO;
         success = YES;
     };
-    if ([NSThread isMainThread]) work(); else dispatch_sync(dispatch_get_main_queue(), work);
+    @try {
+        SpliceKit_executeOnMainThread(work);
+    } @catch (NSException *exception) {
+        SpliceKit_log(@"Debug menu removal failed: %@", exception.reason);
+        return NO;
+    }
     return success;
 }
 

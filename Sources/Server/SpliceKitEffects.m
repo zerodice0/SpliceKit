@@ -27,14 +27,23 @@ static BOOL SpliceKit_effectNameMatchesCategory(NSString *name, NSString *displa
          ([name hasPrefix:normalizedCategory] && [name hasSuffix:displayName]));
 }
 
-static NSDictionary *SpliceKit_effectDescriptorForID(Class ffEffect,
-                                                     NSString *effectID,
-                                                     NSString *requiredType) {
-    id typeObj = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, @selector(effectTypeForEffectID:), effectID);
-    NSString *type = [typeObj isKindOfClass:[NSString class]] ? typeObj : @"";
-    if (requiredType && ![type isEqualToString:requiredType]) {
-        return @{@"error": [NSString stringWithFormat:@"Effect '%@' is type '%@', expected '%@'",
-                            effectID, type.length ? type : @"unknown", requiredType]};
+static NSString *SpliceKit_effectType(Class ffEffect, NSString *effectID) {
+    return SpliceKit_jsonString(((id (*)(id, SEL, id))objc_msgSend)(
+        (id)ffEffect, @selector(effectTypeForEffectID:), effectID));
+}
+
+static BOOL SpliceKit_isTitleEffectType(NSString *type) {
+    return [type isEqualToString:@"effect.video.title"] || [type isEqualToString:@"effect.video.generator"];
+}
+
+static NSDictionary *SpliceKit_effectDescriptorForID(Class ffEffect, NSString *effectID, NSString *requiredType) {
+    NSString *type = SpliceKit_effectType(ffEffect, effectID);
+    BOOL allowed = requiredType ? [type isEqualToString:requiredType] :
+        [type isEqualToString:@"effect.video.filter"] || [type isEqualToString:@"effect.audio.effect"];
+    if (!allowed) {
+        NSString *expected = requiredType ?: @"effect.video.filter or effect.audio.effect";
+        return @{@"error": [NSString stringWithFormat:@"Effect '%@' is type '%@', expected %@",
+                            effectID, type.length ? type : @"unknown", expected]};
     }
 
     id name = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, @selector(displayNameForEffectID:), effectID);
@@ -54,7 +63,7 @@ NSDictionary *SpliceKit_resolveEffectDescriptor(NSString *effectID,
         (!effectID && name && ![name isKindOfClass:[NSString class]])) {
         return @{@"error": @"effectID or name must be a string"};
     }
-    if (!effectID && !name.length) {
+    if (effectID ? !effectID.length : !name.length) {
         return @{@"error": @"effectID or name parameter required"};
     }
 
@@ -63,8 +72,7 @@ NSDictionary *SpliceKit_resolveEffectDescriptor(NSString *effectID,
     NSString *audioType = @"effect.audio.effect";
     NSString *requiredType = scope == SpliceKitEffectScopeTransition ? @"effect.video.transition" :
                              scope == SpliceKitEffectScopeAudioBus ? audioType : nil;
-    if (effectID) return SpliceKit_effectDescriptorForID(ffEffect, effectID,
-        scope == SpliceKitEffectScopeAudioBus ? requiredType : nil);
+    if (effectID) return SpliceKit_effectDescriptorForID(ffEffect, effectID, requiredType);
 
     id allIDs = ((id (*)(id, SEL))objc_msgSend)((id)ffEffect, @selector(userVisibleEffectIDs));
     if (!allIDs) return @{@"error": @"No effect IDs returned"};
@@ -82,7 +90,7 @@ NSDictionary *SpliceKit_resolveEffectDescriptor(NSString *effectID,
     NSUInteger partialCount = 0;
     for (NSString *eid in allIDs) {
         @autoreleasepool {
-            id type = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, @selector(effectTypeForEffectID:), eid);
+            NSString *type = SpliceKit_effectType(ffEffect, eid);
             BOOL video = [@"effect.video.filter" isEqual:type];
             BOOL allowed = requiredType ? [requiredType isEqual:type] : video || [audioType isEqual:type];
             NSString *templateKind = nil;
@@ -195,8 +203,12 @@ NSDictionary *SpliceKit_handleEffectsApply(NSDictionary *params) {
             Class ffEffect = objc_getClass("FFEffect");
 
             // Get effect class for selected items lookup
-            id effectClass = ((id (*)(id, SEL, id))objc_msgSend)(
+            Class effectClass = ((Class (*)(id, SEL, id))objc_msgSend)(
                 (id)ffEffect, @selector(classForEffectID:), resolvedID);
+            if (!effectClass) {
+                result = @{@"error": [NSString stringWithFormat:@"Effect '%@' is unavailable", resolvedID]};
+                return;
+            }
 
             // Get selected items from the media browser container module
             // or fall back to timeline selection
@@ -251,69 +263,47 @@ NSDictionary *SpliceKit_handleEffectsApply(NSDictionary *params) {
 
 #pragma mark - Title/Generator Insert (via Pasteboard)
 NSDictionary *SpliceKit_handleTitleInsert(NSDictionary *params) {
-    NSString *effectID = params[@"effectID"];
-    NSString *name = params[@"name"];
-
-    if (!effectID && !name) {
-        return @{@"error": @"effectID or name parameter required"};
+    NSString *effectID = SpliceKit_jsonString(params[@"effectID"]);
+    NSString *name = SpliceKit_jsonString(params[@"name"]);
+    if ((params[@"effectID"] && !effectID.length) || (params[@"name"] && !name.length) ||
+        (!effectID && !name)) {
+        return @{@"error": @"Provide a non-empty title or generator effectID or name"};
     }
 
     __block NSDictionary *result = nil;
-    __block NSString *resolvedID = effectID;
 
     SpliceKit_executeOnMainThread(^{
         @try {
             Class ffEffect = objc_getClass("FFEffect");
             if (!ffEffect) { result = @{@"error": @"FFEffect class not found"}; return; }
 
-            // Resolve name -> effectID if needed
-            if (!resolvedID && name) {
+            NSString *resolvedID = effectID;
+            if (resolvedID && !SpliceKit_isTitleEffectType(SpliceKit_effectType(ffEffect, resolvedID))) {
+                result = @{@"error": [NSString stringWithFormat:@"Effect '%@' is not a title or generator", resolvedID]};
+                return;
+            }
+
+            if (!resolvedID) {
                 id allIDs = ((id (*)(id, SEL))objc_msgSend)((id)ffEffect, @selector(userVisibleEffectIDs));
-                SEL nameSel = @selector(displayNameForEffectID:);
-                NSString *lowerName = [name lowercaseString];
-
-                // Normalize: strip non-alphanumeric chars for fuzzy comparison
-                NSString *(^normalize)(NSString *) = ^NSString *(NSString *s) {
-                    NSMutableString *out = [NSMutableString stringWithCapacity:s.length];
-                    NSString *lower = [s lowercaseString];
-                    for (NSUInteger i = 0; i < lower.length; i++) {
-                        unichar c = [lower characterAtIndex:i];
-                        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
-                            [out appendFormat:@"%C", c];
-                    }
-                    return out;
-                };
-                NSString *normalizedName = normalize(name);
-
-                // Exact match first
+                NSString *lowerName = name.lowercaseString;
+                NSString *normalizedName = SpliceKit_normalizedEffectName(name);
+                enum { ExactMatch, NormalizedMatch, PartialMatch, NoMatch } best = NoMatch;
                 for (NSString *eid in allIDs) {
-                    id dn = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, nameSel, eid);
-                    if ([dn isKindOfClass:[NSString class]] &&
-                        [[(NSString *)dn lowercaseString] isEqualToString:lowerName]) {
+                    @autoreleasepool {
+                        NSString *display = SpliceKit_jsonString(((id (*)(id, SEL, id))objc_msgSend)(
+                            (id)ffEffect, @selector(displayNameForEffectID:), eid));
+                        if (!display.length) continue;
+
+                        NSString *lowerDisplay = display.lowercaseString;
+                        BOOL exact = [lowerDisplay isEqualToString:lowerName];
+                        BOOL normalized = !exact && normalizedName.length && best > NormalizedMatch &&
+                            [SpliceKit_normalizedEffectName(display) isEqualToString:normalizedName];
+                        BOOL partial = !exact && !normalized && best > PartialMatch && [lowerDisplay containsString:lowerName];
+                        if ((!exact && !normalized && !partial) ||
+                            !SpliceKit_isTitleEffectType(SpliceKit_effectType(ffEffect, eid))) continue;
                         resolvedID = eid;
-                        break;
-                    }
-                }
-                // Normalized match
-                if (!resolvedID) {
-                    for (NSString *eid in allIDs) {
-                        id dn = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, nameSel, eid);
-                        if ([dn isKindOfClass:[NSString class]] &&
-                            [normalize((NSString *)dn) isEqualToString:normalizedName]) {
-                            resolvedID = eid;
-                            break;
-                        }
-                    }
-                }
-                // Partial match fallback
-                if (!resolvedID) {
-                    for (NSString *eid in allIDs) {
-                        id dn = ((id (*)(id, SEL, id))objc_msgSend)((id)ffEffect, nameSel, eid);
-                        if ([dn isKindOfClass:[NSString class]] &&
-                            [[(NSString *)dn lowercaseString] containsString:lowerName]) {
-                            resolvedID = eid;
-                            break;
-                        }
+                        if (exact) break;
+                        best = normalized ? NormalizedMatch : PartialMatch;
                     }
                 }
                 if (!resolvedID) {

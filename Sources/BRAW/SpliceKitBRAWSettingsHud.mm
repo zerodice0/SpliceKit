@@ -4,6 +4,7 @@
 //
 
 #import "SpliceKitBRAWSettingsHudInternal.h"
+#import "SpliceKit.h"
 
 #pragma mark - Path / asset helpers
 static NSURL *SpliceKitBRAWHudURLFromValue(id value) {
@@ -80,12 +81,9 @@ static id SpliceKitBRAWHudResolveAsset(id root) {
     return nil;
 }
 
-static id SpliceKitBRAWHudCurrentSequence(void) {
-    id module = SpliceKit_getActiveTimelineModule();
-    if (!module) return nil;
-    SEL sel = NSSelectorFromString(@"sequence");
-    if (![module respondsToSelector:sel]) return nil;
-    return ((id (*)(id, SEL))objc_msgSend)(module, sel);
+static id SpliceKitBRAWHudLibrary(id object) {
+    return [object respondsToSelector:@selector(library)]
+        ? ((id (*)(id, SEL))objc_msgSend)(object, @selector(library)) : nil;
 }
 
 @implementation SpliceKitBRAWSettingsHud
@@ -103,6 +101,11 @@ static id SpliceKitBRAWHudCurrentSequence(void) {
         _readoutByKey = [NSMutableDictionary dictionary];
         _revertButtonByKey = [NSMutableDictionary dictionary];
         _adjustmentInfo = [SpliceKitBRAWAdjustmentInfo infoWithSettings:nil];
+        _closingLibraries = [NSHashTable weakObjectsHashTable];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(libraryWillClose:)
+                                                     name:@"FFLibraryDocumentWillCloseNotification"
+                                                   object:nil];
     }
     return self;
 }
@@ -112,8 +115,16 @@ static id SpliceKitBRAWHudCurrentSequence(void) {
 }
 
 - (void)openForItems:(NSArray *)items {
-    self.items = items;
-    [self resolveAssetFromItems];
+    if (self.persistPending) {
+        [self persistAssetSettingsNow];
+        if (self.persistPending) {
+            [_panel makeKeyAndOrderFront:nil];
+            return;
+        }
+    }
+    self.persistGeneration++;
+    self.persistPending = NO;
+    [self resolveAssetFromItems:items];
     [self reloadAdjustmentInfoFromAsset];
     [self ensurePanel];
     [self rebuildControls];
@@ -125,10 +136,11 @@ static id SpliceKitBRAWHudCurrentSequence(void) {
     [_panel orderOut:nil];
 }
 
-- (void)resolveAssetFromItems {
+- (void)resolveAssetFromItems:(NSArray *)items {
     self.currentAsset = nil;
     self.currentPath = nil;
-    for (id item in _items) {
+    self.currentLibrary = nil;
+    for (id item in items) {
         id asset = SpliceKitBRAWHudResolveAsset(item);
         if (!asset) continue;
         NSString *path = SpliceKitBRAWHudNormalizedPath(asset);
@@ -136,6 +148,7 @@ static id SpliceKitBRAWHudCurrentSequence(void) {
         if (path.length > 0) {
             self.currentAsset = asset;
             self.currentPath = path;
+            self.currentLibrary = SpliceKitBRAWHudLibrary(asset);
             return;
         }
     }
@@ -143,16 +156,33 @@ static id SpliceKitBRAWHudCurrentSequence(void) {
 
 - (void)reloadAdjustmentInfoFromAsset {
     NSDictionary *top = nil;
-    if ([_currentAsset respondsToSelector:@selector(rawProcessorSettings)]) {
-        id raw = ((id (*)(id, SEL))objc_msgSend)(_currentAsset, @selector(rawProcessorSettings));
+    id asset = self.currentAsset;
+    if ([asset respondsToSelector:@selector(rawProcessorSettings)]) {
+        id raw = ((id (*)(id, SEL))objc_msgSend)(asset, @selector(rawProcessorSettings));
         if ([raw isKindOfClass:[NSDictionary class]]) top = raw;
     }
     self.adjustmentInfo = [SpliceKitBRAWAdjustmentInfo infoFromRawProcessorSettings:top];
 }
 
-#pragma mark NSWindowDelegate
-- (void)windowWillClose:(NSNotification *)notification {
-    // Nothing special — the singleton keeps its state for next open.
+- (void)libraryWillClose:(NSNotification *)notification {
+    dispatch_block_t clear = ^{
+        id closing = notification.object;
+        id library = SpliceKitBRAWHudLibrary(closing) ?: closing;
+        if (library) [self.closingLibraries addObject:library];
+        if (library && self.currentLibrary && library != self.currentLibrary) return;
+
+        self.persistGeneration++;
+        if (self.persistPending && self.currentPath.length > 0) {
+            SpliceKitBRAW_SetRAWSettingsForPath((__bridge CFStringRef)self.currentPath, NULL);
+        }
+        self.persistPending = NO;
+        self.currentLibrary = nil;
+        self.currentAsset = nil;
+        self.currentPath = nil;
+        [self closeHUD];
+    };
+    if ([NSThread isMainThread]) clear();
+    else SpliceKit_executeOnMainThreadAsync(clear);
 }
 
 @end

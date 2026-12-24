@@ -292,14 +292,13 @@ static id SKDebug_getIvar(id obj, const char *name) {
     return object_getIvar(obj, iv);
 }
 
-static BOOL sDebugPrefsInstalled = NO;
+static _Atomic(BOOL) sDebugPrefsInstalled = NO;
 
 BOOL SpliceKit_installDebugSettingsPanel(void) {
-    if (sDebugPrefsInstalled) return YES;
-
     __block BOOL success = NO;
 
     dispatch_block_t work = ^{
+        if (sDebugPrefsInstalled) { success = YES; return; }
         Class moduleClass = objc_getClass("PEAppDebugPreferencesModule");
         if (!moduleClass) {
             SpliceKit_log(@"PEAppDebugPreferencesModule class not found — cannot install Debug panel");
@@ -319,8 +318,7 @@ BOOL SpliceKit_installDebugSettingsPanel(void) {
         }
 
         // Instantiate the module
-        id module = ((id (*)(id, SEL))objc_msgSend)((id)moduleClass, @selector(alloc));
-        module = ((id (*)(id, SEL))objc_msgSend)(module, @selector(init));
+        id module = [[moduleClass alloc] init];
         if (!module) {
             SpliceKit_log(@"Failed to init PEAppDebugPreferencesModule");
             return;
@@ -380,20 +378,19 @@ BOOL SpliceKit_installDebugSettingsPanel(void) {
         SpliceKit_log(@"Debug preferences pane installed");
     };
 
-    if ([NSThread isMainThread]) {
-        work();
-    } else {
-        dispatch_sync(dispatch_get_main_queue(), work);
+    @try {
+        SpliceKit_executeOnMainThread(work);
+    } @catch (NSException *exception) {
+        SpliceKit_log(@"Debug preferences installation failed: %@", exception.reason);
+        return NO;
     }
-
     return success;
 }
 
 BOOL SpliceKit_uninstallDebugSettingsPanel(void) {
-    if (!sDebugPrefsInstalled) return YES;
-
     __block BOOL success = NO;
     dispatch_block_t work = ^{
+        if (!sDebugPrefsInstalled) { success = YES; return; }
         Class prefsClass = objc_getClass("LKPreferences");
         if (!prefsClass) return;
         id shared = ((id (*)(id, SEL))objc_msgSend)((id)prefsClass, @selector(sharedPreferences));
@@ -421,7 +418,12 @@ BOOL SpliceKit_uninstallDebugSettingsPanel(void) {
         success = YES;
     };
 
-    if ([NSThread isMainThread]) work(); else dispatch_sync(dispatch_get_main_queue(), work);
+    @try {
+        SpliceKit_executeOnMainThread(work);
+    } @catch (NSException *exception) {
+        SpliceKit_log(@"Debug preferences removal failed: %@", exception.reason);
+        return NO;
+    }
     return success;
 }
 

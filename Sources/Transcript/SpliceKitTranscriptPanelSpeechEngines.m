@@ -10,8 +10,9 @@
 // on macOS, but still), we just fall back to other engines.
 static Class SFSpeechRecognizerClass = nil;
 static Class SFSpeechURLRecognitionRequestClass = nil;
+static NSOperationQueue *sSpeechCallbackQueue;
 
-void SpliceKitTranscript_loadSpeechFramework(void) {
+static void SpliceKitTranscript_loadSpeechFramework(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         NSBundle *speechBundle = [NSBundle bundleWithPath:
@@ -19,6 +20,9 @@ void SpliceKitTranscript_loadSpeechFramework(void) {
         if ([speechBundle load]) {
             SFSpeechRecognizerClass = objc_getClass("SFSpeechRecognizer");
             SFSpeechURLRecognitionRequestClass = objc_getClass("SFSpeechURLRecognitionRequest");
+            sSpeechCallbackQueue = [NSOperationQueue new];
+            sSpeechCallbackQueue.maxConcurrentOperationCount = 1;
+            sSpeechCallbackQueue.qualityOfService = NSQualityOfServiceUserInitiated;
             SpliceKit_log(@"[Transcript] Speech.framework loaded: recognizer=%@, request=%@",
                           SFSpeechRecognizerClass, SFSpeechURLRecognitionRequestClass);
         } else {
@@ -37,7 +41,8 @@ BOOL SpliceKitTranscript_isSpeakerDiarizationAvailable(void) {
 @implementation SpliceKitTranscriptPanel (SpeechEngines)
 
 #pragma mark - Speech Recognition Authorization
-- (void)requestSpeechAuthorizationWithCompletion:(void(^)(BOOL authorized))completion {
+- (void)requestSpeechAuthorizationForJob:(NSObject *)job completion:(void(^)(BOOL authorized))completion {
+    SpliceKitTranscript_loadSpeechFramework();
     if (!SFSpeechRecognizerClass) {
         SpliceKit_log(@"[Transcript] Speech framework not loaded");
         completion(NO);
@@ -55,16 +60,17 @@ BOOL SpliceKitTranscript_isSpeakerDiarizationAvailable(void) {
         return;
     }
 
-    if (status == 0) { // notDetermined — request it, which should trigger the system dialog
+    // A host without a usage description cannot request access. Try on-device recognition.
+    NSString *usage = SpliceKit_jsonString([[NSBundle mainBundle] objectForInfoDictionaryKey:@"NSSpeechRecognitionUsageDescription"]);
+    if (status == 0 && usage.length) {
         SpliceKit_log(@"[Transcript] Requesting speech recognition authorization...");
         SEL reqSel = NSSelectorFromString(@"requestAuthorization:");
         ((void (*)(Class, SEL, id))objc_msgSend)(SFSpeechRecognizerClass, reqSel,
             ^(NSInteger newStatus) {
-                SpliceKit_log(@"[Transcript] Authorization callback: %ld", (long)newStatus);
-                // Always proceed — FCP's process can't show the permission dialog (no
-                // NSSpeechRecognitionUsageDescription), so authorization will typically
-                // return denied. On-device recognition often works regardless.
-                completion(YES);
+                [self runTranscriptionWorkForJob:job work:^{
+                    SpliceKit_log(@"[Transcript] Authorization callback: %ld", (long)newStatus);
+                    completion(YES);
+                }];
             });
         return;
     }
@@ -80,6 +86,8 @@ BOOL SpliceKitTranscript_isSpeakerDiarizationAvailable(void) {
                   trimStart:(double)trimStart
                trimDuration:(double)trimDuration
                  clipHandle:(NSString *)clipHandle
+                   speakers:(BOOL)speakers
+                        job:(NSObject *)job
                  completion:(void(^)(NSArray<SpliceKitTranscriptWord *> *, NSError *))completion {
 
     if (!SFSpeechRecognizerClass || !SFSpeechURLRecognitionRequestClass) {
@@ -109,6 +117,7 @@ BOOL SpliceKitTranscript_isSpeakerDiarizationAvailable(void) {
         return;
     }
 
+    ((void (*)(id, SEL, id))objc_msgSend)(recognizer, NSSelectorFromString(@"setQueue:"), sSpeechCallbackQueue);
     BOOL isAvailable = ((BOOL (*)(id, SEL))objc_msgSend)(recognizer, NSSelectorFromString(@"isAvailable"));
     if (!isAvailable) {
         completion(nil, [NSError errorWithDomain:@"SpliceKitTranscript" code:4
@@ -139,8 +148,8 @@ BOOL SpliceKitTranscript_isSpeakerDiarizationAvailable(void) {
     }
 
     // macOS 26+: Enable speaker diarization if user opted in
-    __block BOOL useSpeakerDiarization = NO;
-    if (self.speakerDetectionEnabled && SpliceKitTranscript_isSpeakerDiarizationAvailable()) {
+    BOOL useSpeakerDiarization = NO;
+    if (speakers && SpliceKitTranscript_isSpeakerDiarizationAvailable()) {
         SEL speakerSel = NSSelectorFromString(@"setAddsSpeakerAttribution:");
         if ([request respondsToSelector:speakerSel]) {
             ((void (*)(id, SEL, BOOL))objc_msgSend)(request, speakerSel, YES);
@@ -154,15 +163,16 @@ BOOL SpliceKitTranscript_isSpeakerDiarizationAvailable(void) {
     // Track last partial word count for progress updates
     __block NSUInteger lastPartialCount = 0;
 
-    SEL taskSel = NSSelectorFromString(@"recognitionTaskWithRequest:resultHandler:");
-    ((id (*)(id, SEL, id, id))objc_msgSend)(recognizer, taskSel, request,
-        ^(id result, NSError *error) {
-            if (error && !result) {
+    __block BOOL finished = NO;
+    void (^handleResult)(id, NSError *) = ^(id result, NSError *error) {
+        if (finished) return;
+        @try {
+            BOOL isFinal = ((BOOL (*)(id, SEL))objc_msgSend)(result, NSSelectorFromString(@"isFinal"));
+            finished = isFinal || error != nil;
+            if (error && !isFinal) {
                 completion(nil, error);
                 return;
             }
-
-            BOOL isFinal = ((BOOL (*)(id, SEL))objc_msgSend)(result, NSSelectorFromString(@"isFinal"));
 
             id transcription = ((id (*)(id, SEL))objc_msgSend)(result,
                 NSSelectorFromString(@"bestTranscription"));
@@ -194,12 +204,12 @@ BOOL SpliceKitTranscript_isSpeakerDiarizationAvailable(void) {
                     double progressFraction = (trimDuration > 0) ? (latestTime - trimStart) / trimDuration : 0;
                     progressFraction = MIN(MAX(progressFraction, 0), 0.99);
 
-                    dispatch_async(dispatch_get_main_queue(), ^{
+                    [self enqueueTranscriptionUpdateForJob:job update:^{
                         self.progressBar.indeterminate = NO;
                         self.progressBar.doubleValue = progressFraction;
                         [self updateStatusUI:[NSString stringWithFormat:@"Transcribing... %lu words (%.0f%%)",
                             (unsigned long)segCount, progressFraction * 100]];
-                    });
+                    }];
                 }
                 return; // Wait for final result
             }
@@ -209,8 +219,9 @@ BOOL SpliceKitTranscript_isSpeakerDiarizationAvailable(void) {
             NSMutableSet *speakerNames = [NSMutableSet set];
 
             for (id segment in (NSArray *)segments) {
-                NSString *text = ((id (*)(id, SEL))objc_msgSend)(segment,
-                    NSSelectorFromString(@"substring"));
+                NSString *text = SpliceKit_jsonString(((id (*)(id, SEL))objc_msgSend)(segment,
+                    NSSelectorFromString(@"substring")));
+                if (!text.length) continue;
                 double timestamp = ((double (*)(id, SEL))objc_msgSend)(segment,
                     NSSelectorFromString(@"timestamp"));
                 double duration = ((double (*)(id, SEL))objc_msgSend)(segment,
@@ -287,7 +298,16 @@ BOOL SpliceKitTranscript_isSpeakerDiarizationAvailable(void) {
                 SpliceKit_log(@"[Transcript] Got %lu words from segments", (unsigned long)words.count);
             }
             completion(words, nil);
-        });
+        } @catch (NSException *e) {
+            finished = YES;
+            [self failTranscriptionForJob:job error:e.reason ?: e.name];
+        }
+    };
+    SEL taskSel = NSSelectorFromString(@"recognitionTaskWithRequest:resultHandler:");
+    id task = ((id (*)(id, SEL, id, id))objc_msgSend)(recognizer, taskSel, request, handleResult);
+    if (!task) {
+        [self failTranscriptionForJob:job error:@"Could not start speech recognition"];
+    }
 }
 
 - (void)transcribeFromURL:(NSURL *)audioURL {
@@ -299,68 +319,37 @@ BOOL SpliceKitTranscript_isSpeakerDiarizationAvailable(void) {
        trimStart:(double)trimStart
        trimDuration:(double)trimDuration {
 
-    SpliceKit_log(@"[Transcript] Transcribing file: %@", audioURL.path);
+    if (![NSThread isMainThread]) {
+        SpliceKit_executeOnMainThread(^{
+            [self transcribeFromURL:audioURL timelineStart:timelineStart trimStart:trimStart trimDuration:trimDuration];
+        });
+        return;
+    }
 
-    dispatch_async(dispatch_get_main_queue(), ^{
-        self.status = SpliceKitTranscriptStatusTranscribing;
-        self.errorMessage = nil;
-        [self updateStatusUI:@"Transcribing audio file..."];
-        self.spinner.hidden = NO;
-        [self.spinner startAnimation:nil];
-        self.progressBar.hidden = NO;
-        self.progressBar.indeterminate = YES;
-        [self.progressBar startAnimation:nil];
-        self.refreshButton.enabled = NO;
-        self.deleteSilencesButton.enabled = NO;
-    });
+    NSObject *job = [self beginTranscriptionWithMessage:@"Transcribing audio file..."];
+    if (!job) return;
+    BOOL speakers = self.speakerDetectionEnabled;
+    [self runTranscriptionWorkForJob:job work:^{
+        [self requestSpeechAuthorizationForJob:job completion:^(BOOL authorized) {
+            if (!authorized) {
+                [self failTranscriptionForJob:job error:@"Apple Speech framework is unavailable."];
+                return;
+            }
 
-    [self requestSpeechAuthorizationWithCompletion:^(BOOL authorized) {
-        if (!authorized) {
-            [self openSpeechRecognitionSettings];
-            [self setErrorState:@"Speech recognition not authorized. Opening System Settings..."];
-            return;
-        }
-
-        [self.mutableWords removeAllObjects];
-        [self.mutableSilences removeAllObjects];
-
-        [self transcribeAudioFile:audioURL
-                    timelineStart:timelineStart
-                        trimStart:trimStart
-                     trimDuration:(trimDuration == HUGE_VAL ? 7200.0 : trimDuration)
-                       clipHandle:nil
-                       completion:^(NSArray<SpliceKitTranscriptWord *> *words, NSError *error) {
-            dispatch_async(dispatch_get_main_queue(), ^{
+            [self transcribeAudioFile:audioURL
+                        timelineStart:timelineStart
+                            trimStart:trimStart
+                         trimDuration:(trimDuration == HUGE_VAL ? 7200.0 : trimDuration)
+                           clipHandle:nil
+                             speakers:speakers
+                                  job:job
+                           completion:^(NSArray<SpliceKitTranscriptWord *> *words, NSError *error) {
                 if (error) {
-                    [self setErrorState:[NSString stringWithFormat:@"Transcription error: %@",
-                        error.localizedDescription]];
+                    [self failTranscriptionForJob:job error:[NSString stringWithFormat:@"Transcription error: %@", error.localizedDescription]];
                 } else {
-                    @synchronized (self.mutableWords) {
-                        [self.mutableWords addObjectsFromArray:words];
-                        for (NSUInteger i = 0; i < self.mutableWords.count; i++) {
-                            self.mutableWords[i].wordIndex = i;
-                        }
-                    }
-
-                    [self detectSilences];
-                    [self assignSpeakers];
-
-                    self.status = SpliceKitTranscriptStatusReady;
-                    [self rebuildTextView];
-                    [self startPlayheadTimer];
-                    self.deleteSilencesButton.enabled = (self.mutableSilences.count > 0);
-
-                    NSUInteger silenceCount = self.mutableSilences.count;
-                    [self updateStatusUI:[NSString stringWithFormat:@"%lu words, %lu pauses",
-                        (unsigned long)self.mutableWords.count, (unsigned long)silenceCount]];
-                    [[NSNotificationCenter defaultCenter] postNotificationName:@"SpliceKitTranscriptDidComplete" object:self];
+                    [self finishTranscriptionForJob:job words:words engineName:nil startTime:nil clipCount:1];
                 }
-
-                self.spinner.hidden = YES;
-                [self.spinner stopAnimation:nil];
-                self.progressBar.hidden = YES;
-                self.refreshButton.enabled = YES;
-            });
+            }];
         }];
     }];
 }

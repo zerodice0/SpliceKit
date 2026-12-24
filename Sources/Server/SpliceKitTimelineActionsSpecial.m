@@ -4,43 +4,23 @@
 //
 
 #import "SpliceKitTimelineActionsInternal.h"
+#import "SpliceKitTimelineEdit.h"
 
 BOOL SpliceKit_tryTimelineHistoryAction(NSString *action, NSDictionary *__strong *result) {
     // Undo/redo are special — they don't go through the timeline module's responder chain.
-    // Instead we need to find the document's undo manager directly. The path is:
-    // PEAppController -> _targetLibrary -> libraryDocument -> undoManager
+    // They go to the library document's undo manager instead.
     if ([action isEqualToString:@"undo"] || [action isEqualToString:@"redo"]) {
         __block NSDictionary *undoResult = nil;
         SpliceKit_executeOnMainThread(^{
             @try {
-                id app = ((id (*)(id, SEL))objc_msgSend)(
-                    objc_getClass("NSApplication"), @selector(sharedApplication));
-                id delegate = ((id (*)(id, SEL))objc_msgSend)(app, @selector(delegate));
-                // PEAppController -> _targetLibrary -> libraryDocument -> undoManager
-                SEL libSel = NSSelectorFromString(@"_targetLibrary");
-                id library = nil;
-                if ([delegate respondsToSelector:libSel]) {
-                    library = ((id (*)(id, SEL))objc_msgSend)(delegate, libSel);
-                }
-                if (!library) {
-                    // Fallback: get first active library
-                    id libs = SpliceKit_activeLibraries();
-                    if ([libs respondsToSelector:@selector(firstObject)]) {
-                        library = ((id (*)(id, SEL))objc_msgSend)(libs, @selector(firstObject));
-                    }
-                }
-                if (!library) {
-                    undoResult = @{@"error": @"No library found for undo"};
-                    return;
-                }
-                id doc = ((id (*)(id, SEL))objc_msgSend)(library, @selector(libraryDocument));
-                if (!doc) {
-                    undoResult = @{@"error": @"No document found for undo"};
-                    return;
-                }
-                id um = ((id (*)(id, SEL))objc_msgSend)(doc, @selector(undoManager));
+                id um = SpliceKit_getUndoManager();
                 if (!um) {
-                    undoResult = @{@"error": @"No undo manager"};
+                    undoResult = @{@"error": @"No library with an undo manager is open"};
+                    return;
+                }
+                NSString *openEdit = SpliceKit_openEditError(um);
+                if (openEdit) {
+                    undoResult = @{@"error": openEdit};
                     return;
                 }
 
@@ -157,16 +137,23 @@ BOOL SpliceKit_tryTimelineKeyframeAction(NSString *action, NSDictionary *__stron
                     return;
                 }
 
-                NSUInteger channelsCleared = 0;
-                NSUInteger keyframesRemoved = 0;
+                __block NSUInteger channelsCleared = 0;
+                __block NSUInteger keyframesRemoved = 0;
                 NSMutableArray *targetResults = [NSMutableArray array];
-                for (id target in SpliceKit_keyframeTargetsForClip(clip)) {
-                    NSDictionary *targetResult = SpliceKit_removeAllKeyframesFromEffectStack(
-                        target, @"Remove All Keyframes");
-                    if (!targetResult) continue;
-                    channelsCleared += [targetResult[@"channelsCleared"] unsignedIntegerValue];
-                    keyframesRemoved += [targetResult[@"keyframesRemoved"] unsignedIntegerValue];
-                    [targetResults addObject:targetResult];
+                NSString *editName = @"Remove All Keyframes";
+                NSString *editError = SpliceKit_performTimelineEdit(editName, ^NSString *(__unused id timeline, __unused id sequence, __unused id root) {
+                    for (id target in SpliceKit_keyframeTargetsForClip(clip)) {
+                        NSDictionary *targetResult = SpliceKit_removeAllKeyframesFromEffectStack(target, editName);
+                        if (targetResult[@"error"]) return targetResult[@"error"];
+                        channelsCleared += [targetResult[@"channelsCleared"] unsignedIntegerValue];
+                        keyframesRemoved += [targetResult[@"keyframesRemoved"] unsignedIntegerValue];
+                        [targetResults addObject:targetResult];
+                    }
+                    return nil;
+                });
+                if (editError) {
+                    clearResult = @{@"error": editError};
+                    return;
                 }
 
                 NSMutableDictionary *payload = [@{
@@ -285,6 +272,11 @@ BOOL SpliceKit_tryTimelineAudioAction(NSString *action, NSDictionary *__strong *
                 } else {
                     // Unmute: undo the mute (restore previous volume via undo manager)
                     id um = SpliceKit_getUndoManager();
+                    NSString *openEdit = SpliceKit_openEditError(um);
+                    if (openEdit) {
+                        muteResult = @{@"error": openEdit};
+                        return;
+                    }
                     if (um && ((BOOL (*)(id, SEL))objc_msgSend)(um, @selector(canUndo))) {
                         NSString *undoName = ((id (*)(id, SEL))objc_msgSend)(um, @selector(undoActionName));
                         if ([undoName containsString:@"Mute"] || [undoName containsString:@"Volume"]) {

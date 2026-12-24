@@ -22,21 +22,30 @@
     };
 }
 
++ (NSColor *)colorFromDict:(NSDictionary *)dict {
+    if (![dict isKindOfClass:[NSDictionary class]]) return nil;
+    NSNumber *r = SpliceKit_jsonNumber(dict[@"r"]);
+    NSNumber *g = SpliceKit_jsonNumber(dict[@"g"]);
+    NSNumber *b = SpliceKit_jsonNumber(dict[@"b"]);
+    if (!r || !g || !b) return nil;
+    return [NSColor colorWithSRGBRed:MIN(MAX(r.doubleValue, 0), 1)
+                               green:MIN(MAX(g.doubleValue, 0), 1)
+                                blue:MIN(MAX(b.doubleValue, 0), 1) alpha:1.0];
+}
+
 + (instancetype)fromDict:(NSDictionary *)d {
+    if (![d isKindOfClass:[NSDictionary class]]) return nil;
+    NSNumber *start = SpliceKit_jsonNumber(d[@"start"]);
+    NSNumber *end = SpliceKit_jsonNumber(d[@"end"]);
+    if (!start || !end || end.doubleValue <= start.doubleValue ||
+        !isfinite(end.doubleValue - start.doubleValue)) return nil;
+
     SpliceKitSection *s = [[SpliceKitSection alloc] init];
-    s.label = d[@"label"] ?: @"Section";
-    s.startTime = [d[@"start"] doubleValue];
-    s.endTime = [d[@"end"] doubleValue];
-    s.sectionId = d[@"id"] ?: [[NSUUID UUID] UUIDString];
-    NSDictionary *c = d[@"color"];
-    if (c) {
-        s.color = [NSColor colorWithSRGBRed:[c[@"r"] doubleValue]
-                                      green:[c[@"g"] doubleValue]
-                                       blue:[c[@"b"] doubleValue]
-                                      alpha:1.0];
-    } else {
-        s.color = [self defaultColorForLabel:s.label];
-    }
+    s.label = SpliceKit_jsonString(d[@"label"]) ?: @"Section";
+    s.startTime = start.doubleValue;
+    s.endTime = end.doubleValue;
+    s.sectionId = SpliceKit_jsonString(d[@"id"]) ?: [[NSUUID UUID] UUIDString];
+    s.color = [self colorFromDict:d[@"color"]] ?: [self defaultColorForLabel:s.label];
     return s;
 }
 
@@ -64,7 +73,8 @@
 - (void)setSectionsFromArray:(NSArray<NSDictionary *> *)arr {
     [_sections removeAllObjects];
     for (NSDictionary *d in arr) {
-        [_sections addObject:[SpliceKitSection fromDict:d]];
+        SpliceKitSection *section = [SpliceKitSection fromDict:d];
+        if (section) [_sections addObject:section];
     }
     [self closeGaps];
     [self rebuildLayers];

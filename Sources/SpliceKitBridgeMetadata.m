@@ -68,8 +68,8 @@ static void SpliceKit_initBuiltinMetadata(void) {
             @"timeline.assembleRandomClipsToBeats": meta(@"destructive", @"Build beat-synced cut from browser pool."),
             @"timeline.batchActions": meta(@"destructive", @"Run a sequence of timeline+playback actions."),
             @"timeline.batchExport": meta(@"destructive", @"Export each clip via Share."),
-            @"timeline.beginEdit": meta(@"state_dependent", @"Open an FFEditActionMgr group for atomic edits."),
-            @"timeline.endEdit": meta(@"state_dependent", @"Close the current edit group."),
+            @"timeline.beginEdit": meta(@"state_dependent", @"Removed. Returns an error; use timeline.batchActions."),
+            @"timeline.endEdit": meta(@"state_dependent", @"Removed. Returns an error; use timeline.batchActions."),
 
             // spine.*
             @"spine.getItems": meta(@"safe", @"Read spine-level items from primary storyline."),

@@ -55,13 +55,20 @@ struct AlignedBaseClass {
 
 struct VP9Decoder {
     CFAllocatorRef allocator { nullptr };
-    VTVideoDecoderSession ourSession { nullptr };
-    CMVideoFormatDescriptionRef formatDescription { nullptr };
     VTDecompressionSessionRef childSession { nullptr };
     CFMutableDictionaryRef supportedProperties { nullptr };
     CFMutableDictionaryRef decoderProperties { nullptr };
     CFArrayRef supportedPixelFormats { nullptr };
     std::mutex decodeMutex;
+    std::mutex pixelFormatsMutex;
+    bool invalidated { false };
+
+    static void DrainSession(VTDecompressionSessionRef session) {
+        if (!session) return;
+        VTDecompressionSessionWaitForAsynchronousFrames(session);
+        VTDecompressionSessionInvalidate(session);
+        CFRelease(session);
+    }
 
     explicit VP9Decoder(CFAllocatorRef inAllocator)
         : allocator((CFAllocatorRef)CFRetain(inAllocator ?: kCFAllocatorDefault))
@@ -96,17 +103,18 @@ struct VP9Decoder {
     }
 
     void closeRuntime() {
-        if (childSession) {
-            VTDecompressionSessionInvalidate(childSession);
-            CFRelease(childSession);
-            childSession = nullptr;
+        std::lock_guard<std::mutex> lock(decodeMutex);
+        invalidated = true;
+        VTDecompressionSessionRef child = childSession;
+        childSession = nullptr;
+        DrainSession(child);
+        {
+            std::lock_guard<std::mutex> formatsLock(pixelFormatsMutex);
+            if (supportedPixelFormats) {
+                CFRelease(supportedPixelFormats);
+                supportedPixelFormats = nullptr;
+            }
         }
-        if (supportedPixelFormats) {
-            CFRelease(supportedPixelFormats);
-            supportedPixelFormats = nullptr;
-        }
-        if (formatDescription) { CFRelease(formatDescription); formatDescription = nullptr; }
-        ourSession = nullptr;
     }
 };
 
@@ -143,19 +151,12 @@ static CFArrayRef CopyPixelFormatArray(CFAllocatorRef allocator, CFTypeRef pixel
     return nullptr;
 }
 
-static void RefreshSupportedPixelFormats(VP9Decoder *self_) {
-    if (!self_) return;
-    if (self_->supportedPixelFormats) {
-        CFRelease(self_->supportedPixelFormats);
-        self_->supportedPixelFormats = nullptr;
-    }
-    if (!self_->ourSession) return;
-
-    CFDictionaryRef attrs = VTDecoderSessionGetDestinationPixelBufferAttributes(self_->ourSession);
-    if (!attrs) return;
-
-    CFTypeRef pixelFormatsValue = CFDictionaryGetValue(attrs, kCVPixelBufferPixelFormatTypeKey);
-    self_->supportedPixelFormats = CopyPixelFormatArray(self_->allocator, pixelFormatsValue);
+static void RefreshSupportedPixelFormats(VP9Decoder *self_, CFDictionaryRef attrs) {
+    CFTypeRef formats = attrs ? CFDictionaryGetValue(attrs, kCVPixelBufferPixelFormatTypeKey) : nullptr;
+    CFArrayRef next = CopyPixelFormatArray(self_->allocator, formats);
+    std::lock_guard<std::mutex> lock(self_->pixelFormatsMutex);
+    if (self_->supportedPixelFormats) CFRelease(self_->supportedPixelFormats);
+    self_->supportedPixelFormats = next;
 }
 
 static void MergeDecoderProperties(VP9Decoder *self_, CFDictionaryRef properties) {
@@ -190,7 +191,9 @@ static OSStatus CopyProperty(CMBaseObjectRef object, CFStringRef key, CFAllocato
     if (CFEqual(key, kVTDecompressionPropertyKey_SupportedPixelFormatsOrderedByQuality) ||
         CFEqual(key, kVTDecompressionPropertyKey_SupportedPixelFormatsOrderedByPerformance) ||
         CFEqual(key, kVTDecompressionPropertyKey_PixelFormatsWithReducedResolutionSupport)) {
-        if (!self_ || !self_->supportedPixelFormats) return kCMBaseObjectError_ValueNotAvailable;
+        if (!self_) return kCMBaseObjectError_ValueNotAvailable;
+        std::lock_guard<std::mutex> lock(self_->pixelFormatsMutex);
+        if (!self_->supportedPixelFormats) return kCMBaseObjectError_ValueNotAvailable;
         *reinterpret_cast<CFArrayRef *>(out) = CFArrayCreateCopy(allocator ?: self_->allocator,
                                                                  self_->supportedPixelFormats);
         return *reinterpret_cast<CFArrayRef *>(out) ? noErr : kCMBaseObjectError_ValueNotAvailable;
@@ -223,10 +226,9 @@ static void ChildOutputCallback(void *decompressionOutputRefCon,
                                  VTDecodeInfoFlags infoFlags,
                                  CVImageBufferRef imageBuffer,
                                  CMTime /*pts*/, CMTime /*dur*/) {
-    VP9Decoder *self_ = (VP9Decoder *)decompressionOutputRefCon;
+    VTVideoDecoderSession session = (VTVideoDecoderSession)decompressionOutputRefCon;
     VTVideoDecoderFrame frame = (VTVideoDecoderFrame)sourceFrameRefCon;
-    if (!self_ || !self_->ourSession) return;
-    VTDecoderSessionEmitDecodedFrame(self_->ourSession, frame, status, infoFlags, imageBuffer);
+    VTDecoderSessionEmitDecodedFrame(session, frame, status, infoFlags, imageBuffer);
 }
 
 // Build a decoder specification that steers VT away from picking *us* for the
@@ -243,30 +245,19 @@ static CFDictionaryRef CopyChildDecoderSpec(CFAllocatorRef alloc) {
     return d;
 }
 
-static OSStatus CreateChildSession(VP9Decoder *self_, CMVideoFormatDescriptionRef fd) {
-    if (self_->childSession) {
-        VTDecompressionSessionInvalidate(self_->childSession);
-        CFRelease(self_->childSession);
-        self_->childSession = nullptr;
-    }
-    RefreshSupportedPixelFormats(self_);
-    VTDecompressionOutputCallbackRecord cb = { ChildOutputCallback, self_ };
+static OSStatus CreateChildSession(VP9Decoder *self_, VTVideoDecoderSession session,
+                                   CMVideoFormatDescriptionRef fd) {
+    CFDictionaryRef imageBufferAttrs = VTDecoderSessionGetDestinationPixelBufferAttributes(session);
+    RefreshSupportedPixelFormats(self_, imageBufferAttrs);
+    VTDecompressionOutputCallbackRecord cb = { ChildOutputCallback, session };
     CFDictionaryRef spec = CopyChildDecoderSpec(self_->allocator);
-    CFDictionaryRef imageBufferAttrs = self_->ourSession
-        ? VTDecoderSessionGetDestinationPixelBufferAttributes(self_->ourSession)
-        : nullptr;
+    if (!spec) return kVTAllocationFailedErr;
     OSStatus st = VTDecompressionSessionCreate(self_->allocator, fd, spec, imageBufferAttrs, &cb,
                                                &self_->childSession);
-    if (spec) CFRelease(spec);
-    if (st != noErr) {
-        VP9Log(@"spec'd child session create failed st=%d, retrying without spec", (int)st);
-        st = VTDecompressionSessionCreate(self_->allocator, fd, NULL, imageBufferAttrs, &cb,
-                                          &self_->childSession);
-    }
     if (st != noErr && imageBufferAttrs) {
-        VP9Log(@"child session create with host attrs failed st=%d, retrying without host attrs", (int)st);
-        st = VTDecompressionSessionCreate(self_->allocator, fd, NULL, NULL, &cb, &self_->childSession);
+        st = VTDecompressionSessionCreate(self_->allocator, fd, spec, nullptr, &cb, &self_->childSession);
     }
+    CFRelease(spec);
     if (st == noErr) {
         ApplyDecoderPropertiesToChildSession(self_);
     }
@@ -278,11 +269,20 @@ static OSStatus StartSession(VTVideoDecoderRef ref, VTVideoDecoderSession sessio
                               CMVideoFormatDescriptionRef fd) {
     VP9Decoder *self_ = DecoderFromRef(ref);
     if (!self_ || !session || !fd) return paramErr;
+    static thread_local bool starting = false;
+    if (starting) return kVTVideoDecoderNotAvailableNowErr;
+    struct StartGuard {
+        bool &flag;
+        explicit StartGuard(bool &flag) : flag(flag) { flag = true; }
+        ~StartGuard() { flag = false; }
+    } guard(starting);
+
     std::lock_guard<std::mutex> lock(self_->decodeMutex);
-    self_->ourSession = session;
-    if (self_->formatDescription) CFRelease(self_->formatDescription);
-    self_->formatDescription = (CMVideoFormatDescriptionRef)CFRetain(fd);
-    return CreateChildSession(self_, fd);
+    if (self_->invalidated) return kVTVideoDecoderNotAvailableNowErr;
+    VTDecompressionSessionRef child = self_->childSession;
+    self_->childSession = nullptr;
+    VP9Decoder::DrainSession(child);
+    return CreateChildSession(self_, session, fd);
 }
 
 static OSStatus DecodeFrame(VTVideoDecoderRef ref, VTVideoDecoderFrame frame,

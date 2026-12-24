@@ -4,6 +4,7 @@
 //
 
 #import "SpliceKitImmersivePreviewPanelInternal.h"
+#import "SpliceKitTimelineEdit.h"
 
 typedef id (*SKIPNewProjectedImageForPlayerFrameIMP)(id, SEL, id);
 typedef int (*SKIPFFPlayerFrameCameraModeIMP)(id, SEL);
@@ -219,42 +220,12 @@ void SKIPInstallNativeFCP360ProjectionPatch(void) {
     }
 }
 
-NSDictionary *SKIPPrepareNativeFCP360ForImmersiveBRAW(NSString *resolvedPath,
-                                                            NSDictionary *clipSummary,
-                                                            NSError **error) {
-    if (![NSThread isMainThread]) {
-        __block NSDictionary *result = nil;
-        __block NSError *mainError = nil;
-        SpliceKit_executeOnMainThread(^{
-            result = SKIPPrepareNativeFCP360ForImmersiveBRAW(resolvedPath, clipSummary, &mainError);
-        });
-        if (!result && error) *error = mainError;
-        return result;
-    }
-
-    NSDictionary *immersive = [clipSummary[@"immersive"] isKindOfClass:[NSDictionary class]]
-        ? clipSummary[@"immersive"]
-        : nil;
-    BOOL immersiveAvailable = [immersive[@"available"] respondsToSelector:@selector(boolValue)]
-        ? [immersive[@"available"] boolValue]
-        : NO;
-    if (!immersiveAvailable) {
-        if (error) {
-            *error = SKIPImmersivePreviewError(-33,
-                                               @"Selected BRAW is not immersive; leaving normal BRAW viewer settings unchanged");
-        }
-        return nil;
-    }
-
-    id timeline = SKIPActiveTimelineModuleForPreview();
-    id sequence = (timeline && [timeline respondsToSelector:@selector(sequence)])
-        ? ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence))
-        : nil;
-    if (!sequence || ![sequence respondsToSelector:@selector(videoProps)]) {
-        if (error) *error = SKIPImmersivePreviewError(-34, @"Could not find the active FCP project sequence");
-        return nil;
-    }
-
+static NSDictionary *SKIPApplyNativeFCP360Projection(id sequence,
+                                                    id timelineItem,
+                                                    NSString *timelinePath,
+                                                    NSString *resolvedPath,
+                                                    NSDictionary *clipSummary,
+                                                    NSError **error) {
     id oldVideoProps = ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(videoProps));
     NSInteger oldCameraMode = SKIPCameraModeForVideoProps(oldVideoProps);
     BOOL frameProjectionPatchInstalled = SKIPNativeFCP360ProjectionPatchIsInstalled();
@@ -268,7 +239,6 @@ NSDictionary *SKIPPrepareNativeFCP360ForImmersiveBRAW(NSString *resolvedPath,
     // 360 viewer can project it. Setting the sequence itself to DualFisheye gets
     // silently rejected by FCP and leaves the 360 pipeline with nothing to render.
     NSInteger targetCameraMode = 1;
-    sSKIPNativeFCP360CameraModeOverrideValue.store(1, std::memory_order_release);
 
     if (!SKIPApplySequenceCameraProjectionMode(sequence, targetCameraMode, &changedThisStep, &projectionError)) {
         if (error) *error = projectionError;
@@ -283,25 +253,8 @@ NSDictionary *SKIPPrepareNativeFCP360ForImmersiveBRAW(NSString *resolvedPath,
         SKIPSetIntegerIfSupported(primaryObject, @"setHeroEye:", clipHeroEyeMode);
     }
 
-    NSString *timelinePath = @"";
-    id timelineItem = SKIPTimelineClipNearPlayhead();
     NSDictionary *forcedConformStatus = nil;
     if (timelineItem) {
-        NSURL *mediaURL = SKIPDirectMediaURLForClipObject(timelineItem);
-        timelinePath = mediaURL.path.stringByStandardizingPath ?: @"";
-        NSString *resolvedTimelinePath = timelinePath.length > 0
-            ? (SpliceKitBRAWResolveOriginalPathForPublic(timelinePath) ?: timelinePath)
-            : @"";
-        resolvedTimelinePath = resolvedTimelinePath.length > 0
-            ? [[NSURL fileURLWithPath:resolvedTimelinePath] URLByResolvingSymlinksInPath].path.stringByStandardizingPath
-            : @"";
-        if (resolvedPath.length > 0 &&
-            resolvedTimelinePath.length > 0 &&
-            ![resolvedTimelinePath isEqualToString:resolvedPath]) {
-            if (error) *error = SKIPImmersivePreviewError(-35, @"The active timeline clip no longer matches the selected immersive BRAW file");
-            return nil;
-        }
-
         SKIPSetIntegerIfSupported(timelineItem, @"setSphericalProjectionMode:", clipSphericalMode);
         SKIPSetIntegerIfSupported(timelineItem, @"setStereoscopicMode:", 0);
         SKIPSetIntegerIfSupported(timelineItem, @"setHeroEye:", clipHeroEyeMode);
@@ -320,6 +273,10 @@ NSDictionary *SKIPPrepareNativeFCP360ForImmersiveBRAW(NSString *resolvedPath,
 
     id finalVideoProps = ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(videoProps));
     NSInteger finalCameraMode = SKIPCameraModeForVideoProps(finalVideoProps);
+    if (finalCameraMode != targetCameraMode) {
+        if (error) *error = SKIPImmersivePreviewError(-37, @"FCP did not apply the requested 360 projection");
+        return nil;
+    }
     SEL propDescSel = NSSelectorFromString(@"_propertyDescription");
     if ([finalVideoProps respondsToSelector:propDescSel]) {
         id desc = ((id (*)(id, SEL))objc_msgSend)(finalVideoProps, propDescSel);
@@ -370,4 +327,40 @@ NSDictionary *SKIPPrepareNativeFCP360ForImmersiveBRAW(NSString *resolvedPath,
     }
 
     return [status copy];
+}
+
+NSDictionary *SKIPPrepareNativeFCP360ForImmersiveBRAW(id expectedSequence, id expectedItem,
+                                                    NSString *timelinePath, NSString *resolvedPath,
+                                                    NSDictionary *clipSummary,
+                                                    NSDictionary **outRestoreState, NSError **error) {
+    NSDictionary *immersive = [clipSummary[@"immersive"] isKindOfClass:[NSDictionary class]]
+        ? clipSummary[@"immersive"] : nil;
+    if (![immersive[@"available"] boolValue]) {
+        if (error) *error = SKIPImmersivePreviewError(-33, @"Selected BRAW is not immersive");
+        return nil;
+    }
+
+    __block NSDictionary *restoreState = nil;
+    __block NSDictionary *status = nil;
+    NSString *failure = SpliceKit_performTimelineEdit(@"Open Immersive Preview", ^NSString *(id timeline, id sequence, id root) {
+        if (sequence != expectedSequence || SKIPTimelineClipNearPlayhead() != expectedItem ||
+            ![SKIPDirectMediaURLForClipObject(expectedItem).path isEqualToString:timelinePath]) {
+            return @"The active project or BRAW clip changed while its metadata was loading";
+        }
+        restoreState = SKIPCaptureNativeFCP360RestoreState(sequence, expectedItem);
+        if (!restoreState) return @"Could not capture the active project's projection settings";
+
+        NSError *applyError = nil;
+        status = SKIPApplyNativeFCP360Projection(sequence, expectedItem, timelinePath, resolvedPath, clipSummary, &applyError);
+        return status ? nil : (applyError.localizedDescription ?: @"Could not prepare the FCP 360 viewer");
+    });
+    if (failure) {
+        if (error) *error = SKIPImmersivePreviewError(-34, failure);
+        return nil;
+    }
+
+    sSKIPNativeFCP360CameraModeOverrideValue.store(1, std::memory_order_release);
+    if ([status[@"sequenceChanged"] boolValue]) SKIPForceSequenceFormatRefresh(expectedSequence);
+    if (outRestoreState) *outRestoreState = restoreState;
+    return status;
 }

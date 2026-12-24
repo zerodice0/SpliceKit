@@ -106,9 +106,10 @@ static BOOL SpliceKitBRAWLoadBundleAtPath(NSString *path, NSString *label, NSMut
 
 void SpliceKitBRAWRegisterProfessionalWorkflowPlugins(NSMutableDictionary *details) {
     SpliceKitBRAWTrace(@"[register] professional workflow registration start");
-    details[@"mediaExtensionsEnabled"] = @(((BOOL (*)(id, SEL))objc_msgSend)(
-        objc_getClass("Flexo"),
-        NSSelectorFromString(@"mediaExtensionsEnabled")));
+    Class flexo = objc_getClass("Flexo");
+    SEL enabledSel = NSSelectorFromString(@"mediaExtensionsEnabled");
+    details[@"mediaExtensionsEnabled"] = @([flexo respondsToSelector:enabledSel] &&
+        ((BOOL (*)(id, SEL))objc_msgSend)(flexo, enabledSel));
 
     NSString *formatReaderBundlePath = SpliceKitBRAWBundlePath(@"FormatReaders/SpliceKitBRAWImport.bundle");
     NSString *videoDecoderBundlePath = SpliceKitBRAWBundlePath(@"Codecs/SpliceKitBRAWDecoder.bundle");

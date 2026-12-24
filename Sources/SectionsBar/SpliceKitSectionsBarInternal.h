@@ -19,6 +19,8 @@
 @property (nonatomic) double endTime;
 @property (nonatomic, strong) NSColor *color;
 @property (nonatomic, copy) NSString *sectionId;
++ (instancetype)fromDict:(NSDictionary *)dict;
++ (NSColor *)colorFromDict:(NSDictionary *)dict;
 + (NSColor *)defaultColorForLabel:(NSString *)label;
 @end
 
@@ -63,6 +65,7 @@ typedef NS_ENUM(NSInteger, SBDragMode) {
     SpliceKitSection *_clickedSection;
 }
 - (void)startObserving;
+- (void)stopObserving;
 @end
 
 @interface SpliceKitSectionsBarView (Layout)

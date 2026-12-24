@@ -4,6 +4,150 @@
 //
 
 #import "SpliceKitServerInternal.h"
+#import "SpliceKitDebugMethodHook.h"
+#import <os/lock.h>
+#import <stdatomic.h>
+#import <stdbool.h>
+#import <stdlib.h>
+#import <string.h>
+
+@interface SpliceKitDebugMethodHook : NSObject {
+@public
+    atomic_bool observing;
+    _Atomic(IMP) original;
+}
+@property(nonatomic) Method method;
+@property(nonatomic) IMP trampoline;
+@end
+
+@implementation SpliceKitDebugMethodHook
+@end
+
+static os_unfair_lock sDebugMethodLock = OS_UNFAIR_LOCK_INIT;
+static CFMutableSetRef sDebugMethods;
+static _Thread_local BOOL sInsideDebugHook;
+
+void SpliceKit_withoutDebugMethodObservation(dispatch_block_t execute) {
+    BOOL wasInside = sInsideDebugHook;
+    sInsideDebugHook = YES;
+    @try { execute(); }
+    @finally { sInsideDebugHook = wasInside; }
+}
+
+NSString *SpliceKit_debugMethodKey(NSString *className, NSString *selectorName, BOOL classMethod) {
+    return [NSString stringWithFormat:@"%@%@.%@", classMethod ? @"+" : @"", className, selectorName];
+}
+
+NSString *SpliceKit_debugObjectLabel(id object) {
+    return object ? [NSString stringWithFormat:@"<%s: %p>", object_getClassName(object), (__bridge void *)object] : @"nil";
+}
+
+static void SpliceKit_observeDebugMethod(SpliceKitDebugMethodHook *hook,
+    void (^observe)(id, id), id receiver, id argument) {
+    if (sInsideDebugHook || !atomic_load_explicit(&hook->observing, memory_order_relaxed)) return;
+    sInsideDebugHook = YES;
+    @try { observe(receiver, argument); }
+    @catch (NSException *exception) { /* Diagnostics must not change the call. */ }
+    @finally { sInsideDebugHook = NO; }
+}
+
+// Integer and pointer values travel in general registers, so one trampoline can pass them on.
+static BOOL SpliceKit_isGeneralRegisterType(const char *type) {
+    while (*type && strchr("rnNoORVA", *type)) type++;
+    return *type && strchr("@#:cislqCISLQB*^", *type) != NULL;
+}
+
+static BOOL SpliceKit_canHookMethod(NSMethodSignature *signature, NSString *name) {
+    static NSSet *lifetime;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        lifetime = [NSSet setWithArray:@[@"dealloc", @"finalize", @"retain", @"release", @"autorelease",
+            @"retainCount", @"_tryRetain", @"_isDeallocating", @"allowsWeakReference", @"retainWeakReference"]];
+    });
+    if (!signature || signature.numberOfArguments > 6 || [lifetime containsObject:name] || [name hasPrefix:@".cxx_"]) return NO;
+    for (NSString *variadic in @[@"WithFormat:", @"appendFormat:", @":format:", @"WithObjects:", @"ObjectsAndKeys:"]) {
+        if ([name hasSuffix:variadic]) return NO;
+    }
+    if (strcmp(signature.methodReturnType, @encode(void)) != 0 &&
+        !SpliceKit_isGeneralRegisterType(signature.methodReturnType)) return NO;
+    for (NSUInteger i = 2; i < signature.numberOfArguments; i++) {
+        if (!SpliceKit_isGeneralRegisterType([signature getArgumentTypeAtIndex:i])) return NO;
+    }
+    return YES;
+}
+
+SpliceKitDebugMethodHook *SpliceKit_installDebugMethodHook(Class cls, SEL selector, BOOL classMethod,
+    void (^observe)(id, id), NSMutableDictionary *metadata, NSString **error) {
+    Class target = classMethod ? object_getClass(cls) : cls;
+    Method method = class_getInstanceMethod(target, selector);
+    if (!method) {
+        *error = [NSString stringWithFormat:@"Method not found: %@", NSStringFromSelector(selector)];
+        return nil;
+    }
+    unsigned count = 0;
+    Method *methods = class_copyMethodList(target, &count);
+    BOOL direct = NO;
+    for (unsigned i = 0; i < count; i++) {
+        if (methods[i] == method) { direct = YES; break; }
+    }
+    free(methods);
+    if (!direct) {
+        *error = @"Method must be implemented by the specified class";
+        return nil;
+    }
+
+    const char *encoding = method_getTypeEncoding(method);
+    NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:encoding];
+    NSUInteger args = signature.numberOfArguments;
+    if (!SpliceKit_canHookMethod(signature, NSStringFromSelector(selector))) {
+        *error = @"Unsupported method: only up to four integer, pointer or object arguments and such a result can be intercepted, and no variadic or object-lifetime methods";
+        return nil;
+    }
+    BOOL hasObjectArgument = args > 2 && [signature getArgumentTypeAtIndex:2][0] == '@';
+    metadata[@"argCount"] = @(args);
+    metadata[@"typeEncoding"] = @(encoding);
+
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sDebugMethods = CFSetCreateMutable(NULL, 0, NULL); });
+    SpliceKitDebugMethodHook *hook = [SpliceKitDebugMethodHook new];
+    hook.method = method;
+    atomic_init(&hook->observing, true);
+    atomic_init(&hook->original, NULL);
+    // Registers beyond the real arguments hold leftovers that the original ignores.
+    IMP trampoline = imp_implementationWithBlock(^uintptr_t(id receiver, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
+        SpliceKit_observeDebugMethod(hook, observe, receiver, hasObjectArgument ? (__bridge id)(void *)a : nil);
+        typedef uintptr_t (*Original)(id, SEL, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+        return ((Original)atomic_load(&hook->original))(receiver, selector, a, b, c, d);
+    });
+    if (!trampoline) {
+        *error = @"Could not create method hook";
+        return nil;
+    }
+    hook.trampoline = trampoline;
+    os_unfair_lock_lock(&sDebugMethodLock);
+    if (CFSetContainsValue(sDebugMethods, method)) {
+        os_unfair_lock_unlock(&sDebugMethodLock);
+        imp_removeBlock(trampoline);
+        *error = @"Method already has a trace or breakpoint";
+        return nil;
+    }
+    CFSetAddValue(sDebugMethods, method);
+    atomic_store(&hook->original, method_getImplementation(method));
+    atomic_store(&hook->original, method_setImplementation(method, trampoline));
+    os_unfair_lock_unlock(&sDebugMethodLock);
+    return hook;
+}
+
+void SpliceKit_removeDebugMethodHook(SpliceKitDebugMethodHook *hook) {
+    os_unfair_lock_lock(&sDebugMethodLock);
+    atomic_store(&hook->observing, false);
+    if (method_getImplementation(hook.method) == hook.trampoline) {
+        method_setImplementation(hook.method, atomic_load(&hook->original));
+    }
+    CFSetRemoveValue(sDebugMethods, hook.method);
+    os_unfair_lock_unlock(&sDebugMethodLock);
+    // An in-flight objc_msgSend may still enter the old trampoline.
+}
 
 #pragma mark - Debug & Diagnostics
 //
@@ -85,30 +229,36 @@ NSArray *SpliceKit_logCategoryNames(void) {
 
 #pragma mark - Debug: Crash Handler
 //
-// Catches NSExceptions and Unix signals (SIGABRT, SIGSEGV, SIGBUS) with full
-// stack traces. Replaces debugger crash catching for when lldb isn't attached.
-//
-static BOOL sCrashHandlerInstalled = NO;
-static NSMutableArray<NSDictionary *> *sCrashLog = nil;
+static os_unfair_lock sCrashLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray<NSDictionary *> *sCrashLog;
+static _Atomic(NSUncaughtExceptionHandler *) sPreviousExceptionHandler;
 
 static void SpliceKit_exceptionHandler(NSException *exception) {
-    NSDictionary *info = @{
-        @"type": @"exception",
-        @"name": exception.name ?: @"unknown",
-        @"reason": exception.reason ?: @"unknown",
-        @"callStack": [exception callStackSymbols] ?: @[],
-        @"userInfo": [exception.userInfo description] ?: @"nil",
-        @"timestamp": @([[NSDate date] timeIntervalSince1970])
-    };
-    if (sCrashLog) [sCrashLog addObject:info];
-
-    SpliceKit_log(@"[CRASH] Uncaught exception: %@ - %@", exception.name, exception.reason);
-    for (NSString *frame in [exception callStackSymbols]) {
-        SpliceKit_log(@"  %@", frame);
+    NSUncaughtExceptionHandler *previous = atomic_load(&sPreviousExceptionHandler);
+    @try {
+        if (os_unfair_lock_trylock(&sCrashLock)) {
+            @try {
+                [sCrashLog addObject:@{
+                    @"type": @"exception",
+                    @"name": exception.name ?: @"unknown",
+                    @"reason": exception.reason ?: @"unknown",
+                    @"callStack": exception.callStackSymbols ?: @[],
+                    @"userInfo": SpliceKit_debugObjectLabel(exception.userInfo),
+                    @"timestamp": @(NSDate.date.timeIntervalSince1970)
+                }];
+            } @finally {
+                os_unfair_lock_unlock(&sCrashLock);
+            }
+        }
+        if (!previous) {
+            SpliceKit_log(@"[CRASH] Uncaught exception: %@ - %@\n%@", exception.name,
+                          exception.reason, [exception.callStackSymbols componentsJoinedByString:@"\n"]);
+        }
+    } @catch (NSException *reportError) {
+        // The existing handler must still run if our diagnostics fail.
+    } @finally {
+        if (previous) previous(exception);
     }
-
-    // Broadcast to any connected clients
-    SpliceKit_broadcastEvent(@{@"type": @"crash", @"data": info});
 }
 
 static void SpliceKit_signalHandler(int sig) {
@@ -125,36 +275,36 @@ static void SpliceKit_signalHandler(int sig) {
 NSDictionary *SpliceKit_handleDebugCrashHandler(NSDictionary *params) {
     NSString *act = params[@"action"] ?: @"install";
 
-    if ([act isEqualToString:@"install"]) {
-        if (sCrashHandlerInstalled) {
-            return @{@"status": @"ok", @"message": @"Crash handler already installed"};
+    os_unfair_lock_lock(&sCrashLock);
+    @try {
+        if ([act isEqualToString:@"install"]) {
+            if (sCrashLog) return @{@"status": @"ok", @"message": @"Crash handler already installed"};
+            sCrashLog = [NSMutableArray array];
+            atomic_store(&sPreviousExceptionHandler, NSGetUncaughtExceptionHandler());
+            NSSetUncaughtExceptionHandler(SpliceKit_exceptionHandler);
+            const int signals[] = {SIGABRT, SIGSEGV, SIGBUS, SIGFPE, SIGILL};
+            for (NSUInteger i = 0; i < sizeof(signals) / sizeof(*signals); i++) {
+                struct sigaction current;
+                if (sigaction(signals[i], NULL, &current) == 0 && current.sa_handler == SIG_DFL) {
+                    signal(signals[i], SpliceKit_signalHandler);
+                }
+            }
+            return @{@"status": @"ok", @"message": @"Crash handler installed (exceptions + signals)"};
         }
-        sCrashLog = [NSMutableArray array];
-        NSSetUncaughtExceptionHandler(SpliceKit_exceptionHandler);
-        signal(SIGABRT, SpliceKit_signalHandler);
-        signal(SIGSEGV, SpliceKit_signalHandler);
-        signal(SIGBUS,  SpliceKit_signalHandler);
-        signal(SIGFPE,  SpliceKit_signalHandler);
-        signal(SIGILL,  SpliceKit_signalHandler);
-        sCrashHandlerInstalled = YES;
-        return @{@"status": @"ok", @"message": @"Crash handler installed (exceptions + signals)"};
+        if ([act isEqualToString:@"status"]) {
+            return @{@"installed": sCrashLog ? @YES : @NO, @"crashCount": @(sCrashLog.count)};
+        }
+        if ([act isEqualToString:@"getLog"]) {
+            return @{@"crashes": [sCrashLog copy] ?: @[], @"count": @(sCrashLog.count)};
+        }
+        if ([act isEqualToString:@"clearLog"]) {
+            [sCrashLog removeAllObjects];
+            return @{@"status": @"ok", @"message": @"Crash log cleared"};
+        }
+        return @{@"error": [NSString stringWithFormat:@"Unknown action: %@", act]};
+    } @finally {
+        os_unfair_lock_unlock(&sCrashLock);
     }
-
-    if ([act isEqualToString:@"status"]) {
-        return @{@"installed": @(sCrashHandlerInstalled),
-                 @"crashCount": @(sCrashLog ? sCrashLog.count : 0)};
-    }
-
-    if ([act isEqualToString:@"getLog"]) {
-        return @{@"crashes": sCrashLog ?: @[], @"count": @(sCrashLog ? sCrashLog.count : 0)};
-    }
-
-    if ([act isEqualToString:@"clearLog"]) {
-        [sCrashLog removeAllObjects];
-        return @{@"status": @"ok", @"message": @"Crash log cleared"};
-    }
-
-    return @{@"error": [NSString stringWithFormat:@"Unknown action: %@", act]};
 }
 
 #pragma mark - Debug: Thread Inspection
@@ -184,7 +334,7 @@ NSDictionary *SpliceKit_handleDebugThreads(NSDictionary *params) {
     // Get main thread info
     __block NSMutableDictionary *mainInfo = nil;
     if (!currentThread.isMainThread) {
-        dispatch_sync(dispatch_get_main_queue(), ^{
+        SpliceKit_executeOnMainThread(^{
             mainInfo = [NSMutableDictionary dictionary];
             mainInfo[@"name"] = @"main";
             mainInfo[@"isMain"] = @YES;
@@ -192,6 +342,7 @@ NSDictionary *SpliceKit_handleDebugThreads(NSDictionary *params) {
                 mainInfo[@"callStack"] = [NSThread callStackSymbols];
             }
         });
+        if (!mainInfo) return @{@"error": @"Could not inspect the main thread"};
     }
 
     // Get all operation queues we know about

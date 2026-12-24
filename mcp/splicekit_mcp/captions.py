@@ -180,9 +180,9 @@ def set_caption_grouping(mode: str = "social", max_words: int = 3,
 
 
 @server.tool(annotations=_tool_annotations("generate_captions"))
-def generate_captions(style: str = "", position: str = "center",
-                      animation: str = "pop", word_highlight: bool = True,
-                      max_words: int = 3, all_caps: bool = True) -> str:
+def generate_captions(style: str = "", position: str | None = None,
+                      animation: str | None = None, word_highlight: bool | None = None,
+                      max_words: int = 3, all_caps: bool | None = None) -> str:
     """Generate social-media-style captions and add them to the USER's timeline.
 
     One-shot tool: uses the current transcription (or existing words),
@@ -190,31 +190,35 @@ def generate_captions(style: str = "", position: str = "center",
     user's timeline. Captions from an earlier run are replaced. This is one
     edit with one undo step; the playhead and clipboard stay unchanged.
 
-    After insertion, the pipeline self-verifies by inspecting the first
-    title's text channel — returns verified text, font size, and font
-    family in the response.
+    Returns when generation starts. Use get_caption_state() for the final
+    result and verification of the first title's text, font size, and family.
 
     Requires words to be loaded first via open_captions() or set_caption_words().
 
     Args:
-        style: Preset ID (e.g. "bold_pop", "social_bold"). Empty = current style.
-        position: "bottom", "center", "top"
-        animation: "none", "fade", "pop", "slide_up", "typewriter", "bounce"
-        word_highlight: Word-by-word karaoke highlighting (default True)
-        max_words: Max words per caption segment (default 3)
-        all_caps: Convert text to uppercase
+        style: Preset ID (e.g. "bold_pop", "social_bold"). Empty keeps the current style.
+        position: "bottom", "center", or "top". Defaults to "center" with a preset.
+        animation: "none", "fade", "pop", "slide_up", "typewriter", or "bounce".
+            Defaults to "pop" with a preset.
+        word_highlight: Word-by-word karaoke highlighting. Defaults to True with a preset.
+        max_words: Max words per caption segment (default 3).
+        all_caps: Convert text to uppercase. Defaults to True with a preset.
 
-    Returns the number of caption clips generated, import status,
-    and self-verification results (text, fontSize, fontFamily).
+    Without a preset, omitted style options keep their current values.
     """
-    params = {}
+    params = {"maxWords": max_words}
     if style:
         params["style"] = style
-    params["position"] = position
-    params["animation"] = animation
-    params["wordByWordHighlight"] = word_highlight
-    params["maxWords"] = max_words
-    params["allCaps"] = all_caps
+    for key, value, preset_default in (
+        ("position", position, "center"),
+        ("animation", animation, "pop"),
+        ("wordByWordHighlight", word_highlight, True),
+        ("allCaps", all_caps, True),
+    ):
+        if value is not None:
+            params[key] = value
+        elif style:
+            params[key] = preset_default
 
     r = bridge.call("captions.generate", **params)
     if _err(r):

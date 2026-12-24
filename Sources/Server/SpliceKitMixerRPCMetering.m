@@ -24,31 +24,18 @@ static void SpliceKit_searchLayerTreeForMeterPeak(CALayer *layer,
 static void SpliceKit_updateMixerPlayerMetering(id timeline, NSMutableArray *indexed,
                                                BOOL transportPlaying, BOOL toolSkimming,
                                                SpliceKitMixerMetering *metering) {
-    // Audio metering: call FFPlayer.meterAudioLevelsForRole: directly.
-    // The C++ FFAudioPlayer has a metering enable byte at offset 291 that gates
-    // all level reporting. We flip it to 1 so metering works without the Audio
-    // Meters panel being visible. Peak values are returned as linear amplitudes.
+    // The player reports live levels only while it is running.
     @try {
         id player = nil;
         if ([timeline respondsToSelector:@selector(player)])
             player = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(player));
 
         if (player && (transportPlaying || toolSkimming)) {
-            metering->playerMeteringEnabled = YES;
-            // Enable metering on the C++ FFAudioPlayer (byte at offset 291)
-            Ivar apIvar = class_getInstanceVariable([player class], "_audioPlayer");
-            void *audioPlayer = NULL;
-            if (apIvar) {
-                audioPlayer = *(void **)((char *)(__bridge void *)player + ivar_getOffset(apIvar));
-                if (audioPlayer) {
-                    *(uint8_t *)((char *)audioPlayer + 291) = 1;
-                }
-            }
-
             SEL meterSel = NSSelectorFromString(@"meterAudioLevelsForRole:channels:peakValues:loudnessValues:");
             typedef struct { float a, b, c, d; } LoudnessValues;
 
             if ([player respondsToSelector:meterSel]) {
+                metering->playerMeteringEnabled = YES;
                 for (NSMutableDictionary *fader in indexed) {
                     id clipHandle = fader[@"clipHandle"];
                     id clip = clipHandle ? SpliceKit_resolveHandle(clipHandle) : nil;

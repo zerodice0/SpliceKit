@@ -264,11 +264,11 @@ def debug_eval(expression: str = "", chain: str = "", target: str = "",
 # ---------------------------------------------------------------------------
 # Debug: Hot Plugin Loading
 # ---------------------------------------------------------------------------
-# dlopen/dlclose for live-patching FCP without restarting.
+# dlopen for live-patching FCP without restarting.
 
 @server.tool(annotations=_tool_annotations("debug_load_plugin"))
 def debug_load_plugin(action: str = "list", path: str = "") -> str:
-    """Dynamically load or unload code in FCP's running process.
+    """Load code into FCP's running process, or stop its RPC methods.
 
     Load compiled .dylib or .bundle files without restarting FCP.
     The dylib's __attribute__((constructor)) runs immediately on load.
@@ -277,7 +277,8 @@ def debug_load_plugin(action: str = "list", path: str = "") -> str:
     Args:
         action: One of:
             - "load": Load a dylib or bundle into FCP
-            - "unload": Unload a previously loaded dylib
+            - "unload": Stop the RPC methods of a loaded dylib. Its code stays
+              loaded until FCP restarts, so load a rebuilt dylib after a restart
             - "list": List currently loaded plugins
         path: File path to the .dylib or .bundle to load/unload
 
@@ -286,7 +287,7 @@ def debug_load_plugin(action: str = "list", path: str = "") -> str:
     2. Compile: clang -dynamiclib -framework Foundation -o /tmp/fix.dylib fix.m
     3. Load: debug_load_plugin(action="load", path="/tmp/fix.dylib")
     4. Test the change
-    5. Unload: debug_load_plugin(action="unload", path="/tmp/fix.dylib")
+    5. Restart FCP to remove the patch
     """
     params = {"action": action}
     if path:

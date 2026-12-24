@@ -5,15 +5,20 @@
 
 #import "SpliceKitCaptionPanelInternal.h"
 
-@implementation SpliceKitCaptionPanel (Timeline)
+@interface SpliceKitCaptionXML (RuntimeEntries)
+- (NSArray<NSDictionary *> *)runtimeEntries;
+@end
 
-- (NSArray<NSDictionary *> *)runtimeEntriesForStyle:(SpliceKitCaptionStyle *)style {
-    SpliceKitCaptionStyle *s = style ?: self.style;
+@implementation SpliceKitCaptionXML (RuntimeEntries)
+
+- (NSArray<NSDictionary *> *)runtimeEntries {
+    SpliceKitCaptionStyle *s = self.style;
     BOOL useWordHighlightRuntime = (s.wordByWordHighlight && s.highlightColor != nil);
     NSMutableArray<NSDictionary *> *runtimeEntries = [NSMutableArray array];
+    double frameDuration = (double)self.fdNum / self.fdDen;
 
-    for (NSUInteger segIndex = 0; segIndex < self.mutableSegments.count; segIndex++) {
-        SpliceKitCaptionSegment *seg = self.mutableSegments[segIndex];
+    for (SpliceKitCaptionSegment *seg in self.segments) {
+        NSUInteger segIndex = seg.segmentIndex;
         NSString *segmentText = s.allCaps ? [seg.text uppercaseString] : seg.text;
         NSString *trimmed = [segmentText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if (trimmed.length == 0) continue;
@@ -30,7 +35,6 @@
                 SpliceKitTranscriptWord *word = seg.words[wordIndex];
                 double titleStart = word.startTime;
                 double titleEnd = (wordIndex + 1 < seg.words.count) ? seg.words[wordIndex + 1].startTime : seg.endTime;
-                double frameDuration = [self captionFrameDurationSeconds];
                 if (!isfinite(titleEnd) || titleEnd <= titleStart) {
                     titleEnd = titleStart + frameDuration;
                 }
@@ -61,6 +65,10 @@
     return runtimeEntries;
 }
 
+@end
+
+@implementation SpliceKitCaptionPanel (Timeline)
+
 - (CGFloat)yOffsetForStyle:(SpliceKitCaptionStyle *)style {
     SpliceKitCaptionStyle *resolvedStyle = style ?: self.style;
     switch (resolvedStyle.position) {
@@ -72,197 +80,169 @@
     return 0;
 }
 
-- (CGFloat)yOffsetForPosition {
-    return [self yOffsetForStyle:self.style];
-}
-
 #pragma mark - Caption Generation
-- (NSDictionary *)generateCaptions {
-    [self ensurePersistedStateLoaded];
-
-    SpliceKit_log(@"[Captions] generateCaptions called. Words: %lu, Segments: %lu",
-                  (unsigned long)self.mutableWords.count, (unsigned long)self.mutableSegments.count);
-
-    // Auto-transcribe if no words yet
-    if (self.mutableWords.count == 0) {
-        SpliceKit_log(@"[Captions] Auto-transcribing timeline...");
-        if (self.panel) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                self.statusLabel.stringValue = @"Transcribing timeline...";
-            });
-        }
-
-        // Run Parakeet transcription synchronously (we're already off main thread)
-        [self performCaptionTranscription];
-
-        // Check if transcription produced results
-        if (self.status == SpliceKitCaptionStatusError) {
-            return @{@"error": self.errorMessage ?: @"Transcription failed"};
-        }
-    }
-
-    if (self.mutableWords.count == 0) {
-        self.status = SpliceKitCaptionStatusError;
-        self.errorMessage = @"No words — transcription produced no results";
-        self.lastGenerateResult = @{@"status": @"error", @"error": self.errorMessage};
-        return @{@"error": @"No words — transcription produced no results"};
-    }
-
-    self.status = SpliceKitCaptionStatusGenerating;
-    self.errorMessage = nil;
-    self.lastGenerateResult = nil;
-    if (self.panel) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self.statusLabel.stringValue = @"Generating captions...";
-            self.generateButton.enabled = NO;
-        });
-    }
-
-    [self regroupSegments];
-    if (self.mutableSegments.count == 0) {
-        self.status = SpliceKitCaptionStatusError;
-        self.errorMessage = @"No segments after grouping — check word timings";
-        self.lastGenerateResult = @{@"status": @"error", @"error": self.errorMessage};
-        return @{@"error": @"No segments after grouping — check word timings"};
-    }
-    [self detectTimelineProperties];
-
-    SpliceKitCaptionStyle *s = self.style;
-    double totalDuration = 0;
-    for (SpliceKitCaptionSegment *seg in self.mutableSegments) {
-        if (seg.endTime > totalDuration) totalDuration = seg.endTime;
-    }
-    totalDuration += 1.0;
-
-    // Export one title per segment, independently of timeline insertion.
-    int titleCount = 0, tsCounter = 1;
-    NSMutableString *xml = [self buildFCPXMLHeader:@"SpliceKit Captions"
-                                     totalDuration:totalDuration
-                                        titleCount:&titleCount
-                                         tsCounter:&tsCounter];
-
-    // Flat spine with absolute title offsets.
-    // No gap containers, no spacer clips, no lanes — just titles directly in the spine.
-    for (SpliceKitCaptionSegment *seg in self.mutableSegments) {
-        [xml appendString:[self segmentTitleXMLForSegment:seg
-                                                tsCounter:&tsCounter
-                                                   indent:@"        "
-                                                     lane:nil]];
-        titleCount++;
-    }
-
-    [self appendFCPXMLFooter:xml];
-
-    // Save segment-level FCPXML
-    NSString *xmlPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"splicekit_captions.fcpxml"];
-    [xml writeToFile:xmlPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    SpliceKit_log(@"[Captions] Generated segment-level FCPXML: %d titles → %@", titleCount, xmlPath);
-
-    // Also save word-level FCPXML to disk if highlight mode is on (for future use / manual import)
-    NSString *wordLevelPath = nil;
-    if (s.wordByWordHighlight && s.highlightColor) {
-        wordLevelPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"splicekit_captions_wordlevel.fcpxml"];
-        NSString *wordXml = [self buildWordLevelFCPXML];
-        if (wordXml) {
-            [wordXml writeToFile:wordLevelPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            SpliceKit_log(@"[Captions] Word-level FCPXML saved to %@", wordLevelPath);
-        }
-    }
-
-    // Store segment-level FCPXML for export/debug
-    self.generatedFCPXML = xml;
-
-    NSDictionary *directResult = [self addCaptionTitlesDirectlyToTimeline];
-    BOOL directOK = (directResult[@"error"] == nil);
-    NSUInteger insertedCount = directResult[@"insertedCount"]
-        ? [directResult[@"insertedCount"] unsignedIntegerValue]
-        : 0;
-    NSUInteger removedExistingCaptionCollections = directResult[@"removedExistingCaptionCollections"]
-        ? [directResult[@"removedExistingCaptionCollections"] unsignedIntegerValue]
-        : 0;
-    BOOL generatedWordLevelTitles = (insertedCount > (NSUInteger)titleCount &&
-                                     insertedCount == self.mutableWords.count &&
-                                     self.mutableWords.count > self.mutableSegments.count);
-    NSString *successMsg = nil;
-    if (generatedWordLevelTitles) {
-        successMsg = [NSString stringWithFormat:@"Added %lu word-level captions from %d grouped segments",
-                      (unsigned long)insertedCount, titleCount];
-    } else {
-        successMsg = insertedCount == (NSUInteger)titleCount
-            ? [NSString stringWithFormat:@"Added %lu captions to timeline", (unsigned long)insertedCount]
-            : [NSString stringWithFormat:@"Added %lu of %d captions to timeline",
-                (unsigned long)insertedCount, titleCount];
-    }
-    if (removedExistingCaptionCollections > 0) {
-        if (generatedWordLevelTitles) {
-            successMsg = [NSString stringWithFormat:
-                @"Replaced previous captions and added %lu word-level captions from %d grouped segments",
-                (unsigned long)insertedCount, titleCount];
-        } else {
-            successMsg = insertedCount == (NSUInteger)titleCount
-                ? [NSString stringWithFormat:@"Replaced previous captions and added %lu captions to timeline",
-                    (unsigned long)insertedCount]
-                : [NSString stringWithFormat:@"Replaced previous captions and added %lu of %d captions to timeline",
-                    (unsigned long)insertedCount, titleCount];
-        }
-    }
-    NSString *statusMsg = directOK
-        ? successMsg
-        : [NSString stringWithFormat:@"Caption insert failed — %@",
-            directResult[@"error"] ?: [NSString stringWithFormat:@"FCPXML exported to %@", xmlPath]];
-    self.status = directOK ? SpliceKitCaptionStatusReady : SpliceKitCaptionStatusError;
-    self.errorMessage = directOK ? nil : (directResult[@"error"] ?: @"Caption insert failed");
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self updateUIAfterGenerate:directOK message:statusMsg];
-    });
-
-    [[NSNotificationCenter defaultCenter] postNotificationName:SpliceKitCaptionDidGenerateNotification object:self];
-
-    NSMutableDictionary *result = [@{
-        @"status": directOK ? @"ok" : @"error",
-        @"titleCount": @(titleCount),
-        @"segmentCount": @(self.mutableSegments.count),
-        @"wordCount": @(self.mutableWords.count),
-        @"fcpxmlPath": xmlPath,
-        @"message": statusMsg,
-        @"importMethod": directOK ? @"directRuntime" : @"fcpxmlFallback",
-    } mutableCopy];
-    if (wordLevelPath) result[@"wordLevelFcpxmlPath"] = wordLevelPath;
-    if (directResult[@"insertedCount"]) result[@"insertedCount"] = directResult[@"insertedCount"];
-    if (directResult[@"warnings"]) result[@"warnings"] = directResult[@"warnings"];
-    if (directResult[@"warning"]) result[@"warning"] = directResult[@"warning"];
-    if (directResult[@"verification"]) result[@"verification"] = directResult[@"verification"];
-    if (directResult[@"verificationWarning"]) result[@"verificationWarning"] = directResult[@"verificationWarning"];
-    if (directResult[@"removedExistingCaptionCollections"]) {
-        result[@"removedExistingCaptionCollections"] = directResult[@"removedExistingCaptionCollections"];
-    }
-    if (directResult[@"textAppliedCount"]) result[@"textAppliedCount"] = directResult[@"textAppliedCount"];
-    if (directResult[@"positionApplied"]) result[@"positionApplied"] = directResult[@"positionApplied"];
-    if (directResult[@"positionY"]) result[@"positionY"] = directResult[@"positionY"];
-    if (!directOK && directResult[@"error"]) result[@"error"] = directResult[@"error"];
-    self.lastGenerateResult = [result copy];
-    if (directOK && insertedCount > 0) {
-        [self persistGeneratedCaptionState];
-    }
-    return result;
+- (void)failCaptionGeneration:(NSString *)error {
+    self.status = SpliceKitCaptionStatusError;
+    self.errorMessage = error;
+    self.lastGenerateResult = @{@"status": @"error", @"error": error};
+    self.generateButton.enabled = YES;
+    self.transcribeButton.enabled = YES;
+    self.statusLabel.stringValue = [NSString stringWithFormat:@"Error: %@", error];
+    SpliceKit_log(@"[Captions] Generation failed: %@", error);
 }
 
-- (void)updateUIAfterGenerate:(BOOL)success message:(NSString *)message {
-    if (!self.panel) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        self.generateButton.enabled = YES;
-        self.statusLabel.stringValue = message ?: @"Done";
-    });
+- (void)finishCaptionGenerationWithResult:(NSDictionary *)directResult
+                                      xml:(NSString *)xml path:(NSString *)xmlPath wordPath:(NSString *)wordPath
+                             segmentCount:(NSUInteger)segmentCount wordCount:(NSUInteger)wordCount {
+    BOOL success = directResult[@"error"] == nil;
+    NSUInteger insertedCount = [directResult[@"insertedCount"] unsignedIntegerValue];
+    BOOL replaced = [directResult[@"removedExistingCaptionCollections"] unsignedIntegerValue] > 0;
+    NSString *prefix = replaced ? @"Replaced previous captions and added" : @"Added";
+    NSString *message;
+    if (!success) {
+        message = [NSString stringWithFormat:@"Caption insert failed — %@", directResult[@"error"]];
+    } else if (insertedCount == wordCount && wordCount > segmentCount) {
+        message = [NSString stringWithFormat:@"%@ %lu word-level captions from %lu grouped segments",
+            prefix, (unsigned long)insertedCount, (unsigned long)segmentCount];
+    } else if (insertedCount == segmentCount) {
+        message = [NSString stringWithFormat:@"%@ %lu captions to timeline", prefix, (unsigned long)insertedCount];
+    } else {
+        message = [NSString stringWithFormat:@"%@ %lu of %lu captions to timeline",
+            prefix, (unsigned long)insertedCount, (unsigned long)segmentCount];
+    }
+
+    NSMutableDictionary *result = [directResult mutableCopy];
+    result[@"status"] = success ? @"ok" : @"error";
+    result[@"titleCount"] = @(segmentCount);
+    result[@"segmentCount"] = @(segmentCount);
+    result[@"wordCount"] = @(wordCount);
+    result[@"fcpxmlPath"] = xmlPath;
+    result[@"wordLevelFcpxmlPath"] = wordPath;
+    result[@"message"] = message;
+    result[@"importMethod"] = success ? @"directRuntime" : @"fcpxmlFallback";
+
+    self.generatedFCPXML = xml;
+    self.status = success ? SpliceKitCaptionStatusReady : SpliceKitCaptionStatusError;
+    self.errorMessage = directResult[@"error"];
+    self.lastGenerateResult = result;
+    self.generateButton.enabled = YES;
+    self.transcribeButton.enabled = YES;
+    self.statusLabel.stringValue = message;
+    if (success && insertedCount > 0) [self persistGeneratedCaptionState];
+    [[NSNotificationCenter defaultCenter] postNotificationName:SpliceKitCaptionDidGenerateNotification object:self];
+    SpliceKit_log(@"[Captions] Generate result: %@", result);
+}
+
+- (void)generateCaptionsForSequence:(id)sequence {
+    @try {
+        if (SpliceKitCaption_currentSequence() != sequence) {
+            [self failCaptionGeneration:@"The active project changed during caption generation"];
+            return;
+        }
+        if (self.captionWords.count == 0) {
+            [self failCaptionGeneration:@"No words — transcription produced no results"];
+            return;
+        }
+        self.status = SpliceKitCaptionStatusGenerating;
+        self.statusLabel.stringValue = @"Generating captions...";
+        [self detectTimelineProperties];
+        [self regroupSegments];
+        if (self.captionSegments.count == 0) {
+            [self failCaptionGeneration:@"No segments after grouping — check word timings"];
+            return;
+        }
+
+        SpliceKitCaptionXML *snapshot = [[SpliceKitCaptionXML alloc] init];
+        snapshot.style = [self.style copy];
+        snapshot.segments = self.captionSegments;
+        snapshot.fdNum = self.fdNum;
+        snapshot.fdDen = self.fdDen;
+        snapshot.frameRate = self.frameRate;
+        snapshot.videoWidth = self.videoWidth;
+        snapshot.videoHeight = self.videoHeight;
+        CMTime frame = CMTimeMake(snapshot.fdNum, snapshot.fdDen);
+        CGFloat yOffset = [self yOffsetForStyle:snapshot.style];
+        NSUInteger wordCount = self.captionWords.count;
+
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @try {
+                NSArray *entries = [snapshot runtimeEntries];
+                NSString *dir = NSTemporaryDirectory();
+                NSString *xml = [snapshot buildSegmentFCPXML];
+                NSString *xmlPath = [dir stringByAppendingPathComponent:@"splicekit_captions.fcpxml"];
+                NSError *writeError = nil;
+                BOOL written = [xml writeToFile:xmlPath atomically:YES encoding:NSUTF8StringEncoding error:&writeError];
+                NSString *wordPath = nil;
+                if (written && snapshot.style.wordByWordHighlight && snapshot.style.highlightColor) {
+                    wordPath = [dir stringByAppendingPathComponent:@"splicekit_captions_wordlevel.fcpxml"];
+                    written = [[snapshot buildWordLevelFCPXML] writeToFile:wordPath
+                                          atomically:YES encoding:NSUTF8StringEncoding error:&writeError];
+                }
+                if (!written) {
+                    NSString *message = writeError.localizedDescription ?: @"Could not write caption FCPXML";
+                    SpliceKit_executeOnMainThreadAsync(^{ [self failCaptionGeneration:message]; });
+                    return;
+                }
+
+                SpliceKit_executeOnMainThreadAsync(^{
+                    @try {
+                        if (SpliceKitCaption_currentSequence() != sequence) {
+                            [self failCaptionGeneration:@"The active project changed during caption generation"];
+                            return;
+                        }
+                        NSDictionary *result = [self addCaptionTitlesWithEntries:entries
+                                                    style:snapshot.style frame:frame yOffset:yOffset];
+                        [self finishCaptionGenerationWithResult:result xml:xml path:xmlPath wordPath:wordPath
+                                                    segmentCount:snapshot.segments.count wordCount:wordCount];
+                    } @catch (NSException *e) {
+                        [self failCaptionGeneration:e.reason ?: @"Caption generation failed"];
+                    }
+                });
+            } @catch (NSException *e) {
+                NSString *error = e.reason ?: @"Caption export failed";
+                SpliceKit_executeOnMainThreadAsync(^{ [self failCaptionGeneration:error]; });
+            }
+        });
+    } @catch (NSException *e) {
+        [self failCaptionGeneration:e.reason ?: @"Caption generation failed"];
+    }
+}
+
+- (NSString *)startCaptionGenerationWithMaxWords:(NSNumber *)maxWords {
+    if (self.status == SpliceKitCaptionStatusTranscribing || self.status == SpliceKitCaptionStatusGenerating)
+        return @"Caption work is already in progress";
+    @try {
+        [self ensurePersistedStateLoaded];
+        if (maxWords) self.maxWordsPerSegment = maxWords.unsignedIntegerValue;
+        id sequence = SpliceKitCaption_currentSequence();
+        self.errorMessage = nil;
+        self.lastGenerateResult = nil;
+        self.generateButton.enabled = NO;
+        self.transcribeButton.enabled = NO;
+        if (!sequence) {
+            [self failCaptionGeneration:@"No active timeline. Open a project first."];
+        } else if (self.captionWords.count == 0) {
+            [self runCaptionTranscriptionForSequence:sequence completion:^(NSString *error) {
+                if (error) [self failCaptionGeneration:error];
+                else [self generateCaptionsForSequence:sequence];
+            }];
+        } else {
+            [self generateCaptionsForSequence:sequence];
+        }
+    } @catch (NSException *e) {
+        [self failCaptionGeneration:e.reason ?: @"Caption generation failed"];
+    }
+    return nil;
 }
 
 #pragma mark - Native Caption Generation (FFAnchoredCaption)
 - (NSDictionary *)generateNativeCaptions:(NSString *)language format:(NSString *)format {
-    if (self.mutableWords.count == 0) {
+    if (self.captionWords.count == 0) {
         return @{@"error": @"No words — transcribe the timeline first"};
     }
 
     [self regroupSegments];
-    if (self.mutableSegments.count == 0) {
+    if (self.captionSegments.count == 0) {
         return @{@"error": @"No segments after grouping — check word timings"};
     }
     [self detectTimelineProperties];
@@ -275,7 +255,7 @@
                             requestedFormat]};
     }
 
-    NSArray<SpliceKitCaptionSegment *> *segments = self.mutableSegments;
+    NSArray<SpliceKitCaptionSegment *> *segments = self.captionSegments;
     NSUInteger firstCaption = [segments indexOfObjectPassingTest:^BOOL(SpliceKitCaptionSegment *seg,
                                                                        __unused NSUInteger index, __unused BOOL *stop) {
         return seg.text.length > 0;
@@ -306,7 +286,7 @@
         @"status": @"ok",
         @"captionCount": @(captionCount),
         @"segmentCount": @(segments.count),
-        @"wordCount": @(self.mutableWords.count),
+        @"wordCount": @(self.captionWords.count),
         @"language": lang,
         @"format": nativeFormat,
         @"grouping": @[@"words", @"sentence", @"time", @"chars", @"social"][(NSUInteger)MIN(self.groupingMode, 4)],

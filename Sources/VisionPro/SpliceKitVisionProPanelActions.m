@@ -17,17 +17,21 @@ static UTType *AimeUTType(void) {
 
 #pragma mark - Actions
 - (void)startStopClicked:(id)sender {
-    SpliceKitVisionPro *vp = [SpliceKitVisionPro shared];
-    if (vp.isRunning) {
-        [vp stop];
-        [self setMessage:@"Stopped."];
-    } else {
-        NSError *err = nil;
-        BOOL ok = [vp startWithDisplayName:self.displayNameField.stringValue error:&err];
-        if (ok) [self setMessage:@"Discovery started — Vision Pro devices will appear shortly."];
-        else    [self setMessage:[NSString stringWithFormat:@"Failed to start: %@", err.localizedDescription]];
+    @try {
+        SpliceKitVisionPro *vp = [SpliceKitVisionPro shared];
+        if (vp.isRunning) {
+            [vp stop];
+            [self setMessage:@"Stopped."];
+        } else {
+            NSError *err = nil;
+            BOOL ok = [vp startWithDisplayName:self.displayNameField.stringValue error:&err];
+            if (ok) [self setMessage:@"Discovery started — Vision Pro devices will appear shortly."];
+            else    [self setMessage:[NSString stringWithFormat:@"Failed to start: %@", err.localizedDescription]];
+        }
+        [self refreshFromModel];
+    } @catch (NSException *exception) {
+        [self setMessage:exception.reason ?: @"Vision Pro preview failed"];
     }
-    [self refreshFromModel];
 }
 
 - (void)connectSelectedClicked:(id)sender {
@@ -165,6 +169,9 @@ static UTType *AimeUTType(void) {
     NSColor *statusColor;
     if (!ivtAvailable) {
         statusText = @"⚠️ ImmersiveVideoToolbox not installed — install Apple Immersive Video Utility.";
+        statusColor = [NSColor systemOrangeColor];
+    } else if (state[@"lastError"]) {
+        statusText = state[@"lastError"];
         statusColor = [NSColor systemOrangeColor];
     } else if (!running) {
         statusText = @"Ready. Press Start Discovery to look for Vision Pro devices.";

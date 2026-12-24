@@ -135,20 +135,18 @@ NSString *SpliceKitURLImportSharedDownloadsDirectory(void) {
         stringByAppendingPathComponent:@"downloads"]);
 }
 
-NSString *SpliceKitURLImportSharedNormalizedDirectory(void) {
-    return SpliceKitURLImportEnsureDirectory([SpliceKitURLImportSharedBaseDirectory()
-        stringByAppendingPathComponent:@"normalized"]);
+NSString *SpliceKitURLImportNormalizedDirectoryPath(void) {
+    static NSString *path;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        path = [NSHomeDirectory() stringByAppendingPathComponent:
+            @"Library/Application Support/SpliceKit/URLImports/normalized"];
+    });
+    return path;
 }
 
-BOOL SpliceKitURLImportPathIsWithinDirectory(NSString *path, NSString *directory) {
-    NSString *standardPath = [SpliceKitURLImportTrimmedString(path) stringByStandardizingPath];
-    NSString *standardDirectory = [SpliceKitURLImportTrimmedString(directory) stringByStandardizingPath];
-    if (standardPath.length == 0 || standardDirectory.length == 0) return NO;
-    if ([standardPath isEqualToString:standardDirectory]) return YES;
-    NSString *prefix = [standardDirectory hasSuffix:@"/"]
-        ? standardDirectory
-        : [standardDirectory stringByAppendingString:@"/"];
-    return [standardPath hasPrefix:prefix];
+NSString *SpliceKitURLImportSharedNormalizedDirectory(void) {
+    return SpliceKitURLImportEnsureDirectory(SpliceKitURLImportNormalizedDirectoryPath());
 }
 
 NSString *SpliceKitURLImportUniquePathForFilename(NSString *filename, NSString *directory) {
@@ -284,6 +282,7 @@ NSString *SpliceKitURLImportStringFromData(NSData *data) {
           message:(NSString *)message
          progress:(double)progress {
     dispatch_async(self.stateQueue, ^{
+        if ([job isFinished]) return;
         NSString *safeState = SpliceKitURLImportDiagnosticString(state);
         NSString *safeMessage = SpliceKitURLImportDiagnosticString(message);
         if (safeState.length > 0) job.state = safeState;
@@ -299,6 +298,7 @@ NSString *SpliceKitURLImportStringFromData(NSData *data) {
           message:(NSString *)message
             error:(NSString *)errorMessage {
     dispatch_async(self.stateQueue, ^{
+        if ([job isFinished]) return;
         job.success = success;
         NSString *safeState = SpliceKitURLImportDiagnosticString(state);
         NSString *safeMessage = SpliceKitURLImportDiagnosticString(message);
@@ -316,92 +316,94 @@ NSString *SpliceKitURLImportStringFromData(NSData *data) {
     });
 }
 
+- (void)failJob:(SpliceKitURLImportJob *)job exception:(NSException *)exception {
+    SpliceKit_log(@"[URLImport] %@: %@", exception.name, exception.reason);
+    if (job) {
+        [self finishJob:job success:NO state:SpliceKitURLImportStateFailed
+                message:@"URL import failed." error:exception.reason];
+    }
+}
+
 #pragma mark - NSURLSessionDownloadDelegate
+
+- (SpliceKitURLImportJob *)jobForTask:(NSURLSessionTask *)task remove:(BOOL)remove {
+    NSNumber *identifier = @(task.taskIdentifier);
+    __block SpliceKitURLImportJob *job;
+    dispatch_sync(self.stateQueue, ^{
+        NSString *jobID = self.taskToJob[identifier];
+        job = jobID ? self.jobs[jobID] : nil;
+        if (remove) {
+            [self.taskToJob removeObjectForKey:identifier];
+            job.downloadTask = nil;
+        }
+    });
+    return job;
+}
+
 - (void)URLSession:(NSURLSession *)session
       downloadTask:(NSURLSessionDownloadTask *)downloadTask
- didWriteData:(int64_t)bytesWritten
-totalBytesWritten:(int64_t)totalBytesWritten
+      didWriteData:(int64_t)bytesWritten
+ totalBytesWritten:(int64_t)totalBytesWritten
 totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
-    (void)session;
-    __block SpliceKitURLImportJob *job = nil;
-    dispatch_sync(self.stateQueue, ^{
-        NSString *jobID = self.taskToJob[@(downloadTask.taskIdentifier)];
-        job = jobID ? self.jobs[jobID] : nil;
-    });
-    if (!job || totalBytesExpectedToWrite <= 0) return;
-
-    double fraction = (double)totalBytesWritten / (double)totalBytesExpectedToWrite;
-    double progress = 0.05 + MIN(MAX(fraction, 0.0), 1.0) * 0.65;
-    NSString *message = [NSString stringWithFormat:@"Downloading media... %.0f%%", fraction * 100.0];
-    [self updateJob:job state:SpliceKitURLImportStateDownloading message:message progress:progress];
+    SpliceKitURLImportJob *job = nil;
+    @try {
+        job = [self jobForTask:downloadTask remove:NO];
+        if (!job || totalBytesExpectedToWrite <= 0) return;
+        double fraction = (double)totalBytesWritten / (double)totalBytesExpectedToWrite;
+        double progress = 0.05 + MIN(MAX(fraction, 0.0), 1.0) * 0.65;
+        NSString *message = [NSString stringWithFormat:@"Downloading media... %.0f%%", fraction * 100.0];
+        [self updateJob:job state:SpliceKitURLImportStateDownloading message:message progress:progress];
+    } @catch (NSException *exception) {
+        [self failJob:job exception:exception];
+    }
 }
 
 - (void)URLSession:(NSURLSession *)session
       downloadTask:(NSURLSessionDownloadTask *)downloadTask
 didFinishDownloadingToURL:(NSURL *)location {
-    (void)session;
-    __block SpliceKitURLImportJob *job = nil;
-    dispatch_sync(self.stateQueue, ^{
-        NSString *jobID = self.taskToJob[@(downloadTask.taskIdentifier)];
-        job = jobID ? self.jobs[jobID] : nil;
-        [self.taskToJob removeObjectForKey:@(downloadTask.taskIdentifier)];
-        if (job) job.downloadTask = nil;
-    });
-    if (!job || job.cancelled) return;
-
-    NSString *filename = [self filenameForJob:job response:downloadTask.response];
-    NSString *destinationPath = [self pathForFilename:filename directory:[self downloadsDirectory]];
-    NSError *moveError = nil;
-    [[NSFileManager defaultManager] removeItemAtPath:destinationPath error:nil];
-    [[NSFileManager defaultManager] moveItemAtURL:location
-                                            toURL:[NSURL fileURLWithPath:destinationPath]
-                                            error:&moveError];
-    if (moveError) {
-        [self finishJob:job
-                success:NO
-                  state:SpliceKitURLImportStateFailed
-                message:@"Downloaded file could not be moved into the SpliceKit cache."
-                  error:moveError.localizedDescription];
-        return;
-    }
-
-    job.downloadPath = destinationPath;
-    if (job.titleOverride.length == 0) {
-        NSString *downloadName = [[destinationPath lastPathComponent] stringByDeletingPathExtension];
-        if (downloadName.length > 0) {
-            job.clipName = SpliceKitURLImportSanitizeFilename(downloadName);
+    SpliceKitURLImportJob *job = nil;
+    @try {
+        job = [self jobForTask:downloadTask remove:YES];
+        if (!job || job.cancelled) return;
+        NSString *filename = [self filenameForJob:job response:downloadTask.response];
+        NSString *destinationPath = [self pathForFilename:filename directory:[self downloadsDirectory]];
+        NSError *moveError = nil;
+        if (![[NSFileManager defaultManager] moveItemAtURL:location
+                toURL:[NSURL fileURLWithPath:destinationPath] error:&moveError]) {
+            [self finishJob:job success:NO state:SpliceKitURLImportStateFailed
+                    message:@"Downloaded file could not be moved into the SpliceKit cache."
+                      error:moveError.localizedDescription];
+            return;
         }
+        SpliceKitURLImportJob *downloadedJob = job;
+        dispatch_sync(self.stateQueue, ^{
+            downloadedJob.downloadPath = destinationPath;
+            if (downloadedJob.titleOverride.length == 0) {
+                downloadedJob.clipName = destinationPath.lastPathComponent.stringByDeletingPathExtension;
+            }
+        });
+        [self normalizeJob:job];
+    } @catch (NSException *exception) {
+        [self failJob:job exception:exception];
     }
-
-    [self normalizeJob:job];
 }
 
 - (void)URLSession:(NSURLSession *)session
               task:(NSURLSessionTask *)task
 didCompleteWithError:(NSError *)error {
-    (void)session;
     if (!error) return;
-
-    __block SpliceKitURLImportJob *job = nil;
-    dispatch_sync(self.stateQueue, ^{
-        NSString *jobID = self.taskToJob[@(task.taskIdentifier)];
-        job = jobID ? self.jobs[jobID] : nil;
-        [self.taskToJob removeObjectForKey:@(task.taskIdentifier)];
-        if (job) job.downloadTask = nil;
-    });
-    if (!job || [job isFinished]) return;
-
-    NSString *state = (error.code == NSURLErrorCancelled || job.cancelled)
-        ? SpliceKitURLImportStateCancelled
-        : SpliceKitURLImportStateFailed;
-    NSString *message = [state isEqualToString:SpliceKitURLImportStateCancelled]
-        ? @"URL import was cancelled."
-        : @"Download failed.";
-    [self finishJob:job
-            success:NO
-              state:state
-            message:message
-              error:[state isEqualToString:SpliceKitURLImportStateCancelled] ? nil : error.localizedDescription];
+    SpliceKitURLImportJob *job = nil;
+    @try {
+        job = [self jobForTask:task remove:YES];
+        if (!job) return;
+        BOOL cancelled = error.code == NSURLErrorCancelled || job.cancelled;
+        [self finishJob:job success:NO
+                  state:cancelled ? SpliceKitURLImportStateCancelled : SpliceKitURLImportStateFailed
+                message:cancelled ? @"URL import was cancelled." : @"Download failed."
+                  error:cancelled ? nil : error.localizedDescription];
+    } @catch (NSException *exception) {
+        [self failJob:job exception:exception];
+    }
 }
 
 @end

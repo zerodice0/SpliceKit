@@ -4,415 +4,342 @@
 //
 
 #import "SpliceKitDirectActionsInternal.h"
+#include <limits.h>
+
+static NSArray *SpliceKit_directRetimeEdits(id timeline) {
+    return SpliceKit_mixerArrayFromContainer(SpliceKit_directObject(timeline, @selector(_objectsAndRangesToRetime)));
+}
+
+static BOOL SpliceKit_directRetimeInterpolation(const SpliceKitDirectActionContext *context,
+                                                 NSDictionary *__strong *result) {
+    id value = context->params[@"interpolation"];
+    NSString *name = SpliceKit_jsonString(value);
+    NSString *samplingSelector = nil;
+    NSNumber *mode = nil;
+    if (name) {
+        static NSDictionary<NSString *, NSNumber *> *curves;
+        static NSDictionary<NSString *, NSString *> *sampling;
+        if (!curves) {
+            curves = @{@"linear": @0, @"smoothBezier": @1, @"smoothTransition": @2};
+            sampling = @{
+                @"floorFrameSampling": @"actionRetimeTurnOnFloorFrameSampling:",
+                @"nearestNeighbor": @"actionRetimeTurnOnNearestNeighbor:",
+                @"frameBlending": @"actionRetimeTurnOnFrameBlending:",
+                @"opticalFlow": @"actionRetimeTurnOnOpticalFlow:",
+                @"optical": @"actionRetimeTurnOnOpticalFlow:",
+                @"opticalFlowMedium": @"actionRetimeTurnOnOpticalFlowMedium:",
+                @"opticalFlowHigh": @"actionRetimeTurnOnOpticalFlowHigh:",
+                @"opticalFlowFRC": @"actionRetimeTurnOnOpticalFlowFRC:",
+            };
+        }
+        mode = curves[name];
+        samplingSelector = sampling[name];
+    } else {
+        mode = SpliceKit_jsonNumber(value);
+    }
+    if (!samplingSelector && (!mode || mode.doubleValue < 0 || mode.doubleValue > 2 ||
+                              mode.doubleValue != mode.longLongValue)) {
+        return SpliceKit_directFailure(result, @"interpolation must be a speed-transition mode (linear, smoothBezier, smoothTransition, or 0–2) or a named frame sampling mode");
+    }
+
+    SEL sel = samplingSelector ? NSSelectorFromString(samplingSelector) : @selector(actionRetimeSetInterpolation:edits:);
+    id sequence = context->sequence;
+    if (![sequence respondsToSelector:sel]) return SpliceKit_directUnavailable(result, context->action, sel);
+    NSArray *clips = SpliceKit_directSelection(context);
+    if (!clips.count) return SpliceKit_directFailure(result, @"Select a clip to retime");
+
+    if (samplingSelector) {
+        typedef void (*SamplingFn)(id, SEL, id);
+        ((SamplingFn)objc_msgSend)(sequence, sel, clips);
+    } else {
+        typedef void (*InterpolationFn)(id, SEL, long long, id);
+        ((InterpolationFn)objc_msgSend)(sequence, sel, mode.longLongValue, clips);
+    }
+    *result = @{@"action": context->action, @"status": @"ok"};
+    return YES;
+}
 
 BOOL SpliceKit_tryDirectRetimeAction(const SpliceKitDirectActionContext *context,
                                    NSDictionary *__strong *result) {
-    __unsafe_unretained NSString *action = context->action;
-    __unsafe_unretained NSDictionary *params = context->params;
-    __unsafe_unretained id timeline = context->timeline;
-    id (^__unsafe_unretained getSelectedItems)(void) = context->getSelectedItems;
+    NSString *action = context->action;
+    if (![action hasPrefix:@"retime"]) return NO;
+    if ([action isEqualToString:@"retimeSetInterpolation"]) return SpliceKit_directRetimeInterpolation(context, result);
+    NSDictionary *params = context->params;
+    id sequence = context->sequence;
+    static NSDictionary *selectors;
+    if (!selectors) selectors = @{
+        @"retimeSetRate": @"actionRetimeSetRatePreset:rate:ripple:allowVariableSpeedRetiming:objectsAndNewRanges:error:",
+        @"retimeHoldPreset": @"actionRetimeHoldPreset:holdComponentTime:duration:newHoldComponentTime:error:",
+        @"retimeReverse": @"actionRetimeReverseClipPreset:error:",
+        @"retimeBladeSpeedPreset": @"actionRetimeBladeSpeedPreset:componentTime:newComponentTime:error:",
+        @"retimeSpeedRamp": @"actionRetimeSpeedRampPreset:startComponentTime:endComponentTime:toZero:fromZero:error:",
+        @"retimeInstantReplay": @"actionRetimeInstantReplayPreset:range:rate:allowVariableSpeedRetiming:addTitle:objectsAndNewRanges:error:",
+        @"retimeJumpCut": @"actionRetimeJumpCutPreset:framesToJump:allowVariableSpeedRetiming:error:",
+        @"retimeRewind": @"actionRetimeRewindPreset:rewindSpeed:allowVariableSpeedRetiming:objectsAndNewRanges:error:",
+    };
+    NSString *selectorName = selectors[action];
+    if (!selectorName) return NO;
+    SEL sel = NSSelectorFromString(selectorName);
+    if (![sequence respondsToSelector:sel]) return SpliceKit_directUnavailable(result, action, sel);
 
-    // === Retiming / Speed (Direct API) ===
-    // These call Flexo's parameterized retime methods directly, bypassing the
-    // simple IBAction wrappers. They give precise control over rate, ripple
-    // behavior, and variable speed settings. Each one operates on selected items.
-
-    if ([action isEqualToString:@"retimeSetRate"]) {
-        // Set exact retime rate with ripple control
-        double rate = [params[@"rate"] doubleValue];
-        BOOL ripple = [params[@"ripple"] boolValue];
-        BOOL allowVariable = params[@"allowVariableSpeed"] ? [params[@"allowVariableSpeed"] boolValue] : YES;
-        if (rate <= 0) { *result = @{@"error": @"rate must be > 0 (e.g. 0.5 for half speed, 2.0 for double)"}; return YES; }
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionRetimeSetRatePreset:rate:ripple:allowVariableSpeedRetiming:objectsAndNewRanges:error:");
-        ((void (*)(id, SEL, id, double, BOOL, BOOL, id, NSError **))objc_msgSend)(
-            timeline, sel, selectedItems, rate, ripple, allowVariable, nil, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"rate": @(rate), @"ripple": @(ripple), @"status": @"ok"};
-        return YES;
+    NSError *error = nil;
+    BOOL ok = NO;
+    BOOL allowVariable;
+    if (!SpliceKit_directFlag(params, @"allowVariableSpeed", YES, &allowVariable)) {
+        return SpliceKit_directFailure(result, @"allowVariableSpeed must be a boolean");
     }
+    NSDictionary *success = @{@"action": action, @"status": @"ok"};
 
-    if ([action isEqualToString:@"retimeHoldPreset"]) {
-        // Insert a hold/freeze frame at a specific time
-        // This is the direct API for freeze-extend
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionRetimeHoldPreset:holdComponentTime:duration:newHoldComponentTime:error:");
-        // holdComponentTime and duration come from the selected clip context
-        ((void (*)(id, SEL, id, id, id, id, NSError **))objc_msgSend)(
-            timeline, sel, selectedItems, nil, nil, nil, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"status": @"ok"};
-        return YES;
+    if ([action isEqualToString:@"retimeHoldPreset"] || [action isEqualToString:@"retimeBladeSpeedPreset"] ||
+        [action isEqualToString:@"retimeSpeedRamp"] || [action isEqualToString:@"retimeInstantReplay"]) {
+        SEL objectSel = @selector(_objectToRetimeWithRange:);
+        if (![context->timeline respondsToSelector:objectSel]) return SpliceKit_directUnavailable(result, action, objectSel);
+        CMTimeRange range = kCMTimeRangeInvalid;
+        typedef id (*RetimeObjectFn)(id, SEL, CMTimeRange *);
+        id clip = ((RetimeObjectFn)objc_msgSend)(context->timeline, objectSel, &range);
+        if (clip && !CMTIMERANGE_IS_VALID(range) && [clip respondsToSelector:@selector(clippedRange)]) {
+            range = ((CMTimeRange (*)(id, SEL))STRET_MSG)(clip, @selector(clippedRange));
+        }
+        if (!clip || !CMTIME_IS_NUMERIC(range.start) || !CMTIME_IS_NUMERIC(range.duration) || range.duration.value <= 0) {
+            return SpliceKit_directFailure(result, @"Select a clip or a range to retime");
+        }
+        NSArray *items = @[clip];
+        if ([action isEqualToString:@"retimeSpeedRamp"]) {
+            BOOL toZero, fromZero;
+            if (!SpliceKit_directFlag(params, @"toZero", NO, &toZero) ||
+                !SpliceKit_directFlag(params, @"fromZero", NO, &fromZero)) {
+                return SpliceKit_directFailure(result, @"toZero and fromZero must be booleans");
+            }
+            typedef BOOL (*RampFn)(id, SEL, id, CMTime, CMTime, BOOL, BOOL, NSError **);
+            ok = ((RampFn)objc_msgSend)(sequence, sel, items, range.start, CMTimeRangeGetEnd(range), toZero, fromZero, &error);
+            success = @{@"action": action, @"toZero": @(toZero), @"fromZero": @(fromZero), @"status": @"ok"};
+        } else if ([action isEqualToString:@"retimeInstantReplay"]) {
+            NSNumber *rate = SpliceKit_jsonNumber(params[@"rate"] ?: @0.5);
+            BOOL addTitle;
+            if (!rate || rate.doubleValue <= 0 || !SpliceKit_directFlag(params, @"addTitle", YES, &addTitle)) {
+                return SpliceKit_directFailure(result, @"rate must be positive and addTitle must be a boolean");
+            }
+            id newRanges = nil;
+            typedef BOOL (*ReplayFn)(id, SEL, id, CMTimeRange, double, BOOL, BOOL, id *, NSError **);
+            ok = ((ReplayFn)objc_msgSend)(sequence, sel, items, range, rate.doubleValue, allowVariable, addTitle, &newRanges, &error);
+            success = @{@"action": action, @"rate": rate, @"status": @"ok"};
+        } else {
+            CMTime component = kCMTimeInvalid;
+            if (params[@"componentTime"]) {
+                component = SpliceKit_directSeconds(params[@"componentTime"]);
+            } else {
+                CMTime time = SpliceKit_directPlayhead(context);
+                SEL local = @selector(containerToLocalTime:container:);
+                if (CMTIME_IS_NUMERIC(time) && [clip respondsToSelector:local]) {
+                    component = ((CMTime (*)(id, SEL, CMTime, id))STRET_MSG)(clip, local, time, context->rootItem);
+                }
+            }
+            if (!CMTIME_IS_NUMERIC(component) || !CMTimeRangeContainsTime(range, component)) {
+                return SpliceKit_directFailure(result, @"The component time or playhead must fall inside the retime range");
+            }
+            CMTime editedTime = kCMTimeInvalid;
+            if ([action isEqualToString:@"retimeHoldPreset"]) {
+                CMTime duration = SpliceKit_directSeconds(params[@"duration"] ?: @2);
+                if (!CMTIME_IS_NUMERIC(duration) || duration.value <= 0) return SpliceKit_directFailure(result, @"duration must be positive");
+                typedef BOOL (*HoldFn)(id, SEL, id, CMTime, CMTime, CMTime *, NSError **);
+                ok = ((HoldFn)objc_msgSend)(sequence, sel, items, component, duration, &editedTime, &error);
+            } else {
+                typedef BOOL (*BladeFn)(id, SEL, id, CMTime, CMTime *, NSError **);
+                ok = ((BladeFn)objc_msgSend)(sequence, sel, items, component, &editedTime, &error);
+            }
+        }
+    } else if ([action isEqualToString:@"retimeReverse"]) {
+        NSArray *clips = SpliceKit_directSelection(context);
+        if (!clips.count) return SpliceKit_directFailure(result, @"Select a clip to retime");
+        ok = ((SpliceKitDirectItemAction)objc_msgSend)(sequence, sel, clips, &error);
+    } else {
+        NSArray *edits = SpliceKit_directRetimeEdits(context->timeline);
+        if (!edits.count) return SpliceKit_directFailure(result, @"Select a clip or a range to retime");
+        id newRanges = nil;
+        if ([action isEqualToString:@"retimeSetRate"]) {
+            NSNumber *rate = SpliceKit_jsonNumber(params[@"rate"]);
+            BOOL ripple;
+            if (!rate || rate.doubleValue <= 0 || !SpliceKit_directFlag(params, @"ripple", NO, &ripple)) {
+                return SpliceKit_directFailure(result, @"rate must be positive and ripple must be a boolean");
+            }
+            typedef BOOL (*RateFn)(id, SEL, id, double, BOOL, BOOL, id *, NSError **);
+            ok = ((RateFn)objc_msgSend)(sequence, sel, edits, rate.doubleValue, ripple, allowVariable, &newRanges, &error);
+            success = @{@"action": action, @"rate": rate, @"ripple": @(ripple), @"status": @"ok"};
+        } else if ([action isEqualToString:@"retimeRewind"]) {
+            NSNumber *speed = SpliceKit_jsonNumber(params[@"speed"] ?: @2.0);
+            if (!speed || speed.doubleValue <= 0) return SpliceKit_directFailure(result, @"speed must be positive");
+            typedef BOOL (*RewindFn)(id, SEL, id, double, BOOL, id *, NSError **);
+            ok = ((RewindFn)objc_msgSend)(sequence, sel, edits, speed.doubleValue, allowVariable, &newRanges, &error);
+            success = @{@"action": action, @"speed": speed, @"status": @"ok"};
+        } else if ([action isEqualToString:@"retimeJumpCut"]) {
+            NSNumber *frames = SpliceKit_jsonNumber(params[@"framesToJump"] ?: @5);
+            if (!frames || frames.doubleValue < 1 || frames.doubleValue > INT_MAX || frames.doubleValue != frames.intValue) {
+                return SpliceKit_directFailure(result, @"framesToJump must be a positive integer");
+            }
+            typedef BOOL (*JumpFn)(id, SEL, id, int, BOOL, NSError **);
+            ok = ((JumpFn)objc_msgSend)(sequence, sel, edits, frames.intValue, allowVariable, &error);
+            success = @{@"action": action, @"framesToJump": frames, @"status": @"ok"};
+        }
     }
-
-    if ([action isEqualToString:@"retimeReverse"]) {
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionRetimeReverseClipPreset:error:");
-        ((void (*)(id, SEL, id, NSError **))objc_msgSend)(timeline, sel, selectedItems, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"status": @"ok"};
-        return YES;
-    }
-
-    if ([action isEqualToString:@"retimeBladeSpeedPreset"]) {
-        // Blade at a speed segment boundary
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionRetimeBladeSpeedPreset:componentTime:newComponentTime:error:");
-        ((void (*)(id, SEL, id, id, id, NSError **))objc_msgSend)(
-            timeline, sel, selectedItems, nil, nil, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"status": @"ok"};
-        return YES;
-    }
-
-    if ([action isEqualToString:@"retimeSpeedRamp"]) {
-        BOOL toZero = [params[@"toZero"] boolValue];
-        BOOL fromZero = [params[@"fromZero"] boolValue];
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionRetimeSpeedRampPreset:startComponentTime:endComponentTime:toZero:fromZero:error:");
-        ((void (*)(id, SEL, id, id, id, BOOL, BOOL, NSError **))objc_msgSend)(
-            timeline, sel, selectedItems, nil, nil, toZero, fromZero, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"toZero": @(toZero), @"fromZero": @(fromZero), @"status": @"ok"};
-        return YES;
-    }
-
-    if ([action isEqualToString:@"retimeInstantReplay"]) {
-        double rate = params[@"rate"] ? [params[@"rate"] doubleValue] : 0.5;
-        BOOL allowVariable = params[@"allowVariableSpeed"] ? [params[@"allowVariableSpeed"] boolValue] : YES;
-        BOOL addTitle = params[@"addTitle"] ? [params[@"addTitle"] boolValue] : YES;
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionRetimeInstantReplayPreset:range:rate:allowVariableSpeedRetiming:addTitle:objectsAndNewRanges:error:");
-        ((void (*)(id, SEL, id, id, double, BOOL, BOOL, id, NSError **))objc_msgSend)(
-            timeline, sel, selectedItems, nil, rate, allowVariable, addTitle, nil, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"rate": @(rate), @"status": @"ok"};
-        return YES;
-    }
-
-    if ([action isEqualToString:@"retimeJumpCut"]) {
-        int framesToJump = params[@"framesToJump"] ? [params[@"framesToJump"] intValue] : 5;
-        BOOL allowVariable = params[@"allowVariableSpeed"] ? [params[@"allowVariableSpeed"] boolValue] : YES;
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionRetimeJumpCutPreset:framesToJump:allowVariableSpeedRetiming:error:");
-        ((void (*)(id, SEL, id, int, BOOL, NSError **))objc_msgSend)(
-            timeline, sel, selectedItems, framesToJump, allowVariable, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"framesToJump": @(framesToJump), @"status": @"ok"};
-        return YES;
-    }
-
-    if ([action isEqualToString:@"retimeRewind"]) {
-        double rewindSpeed = params[@"speed"] ? [params[@"speed"] doubleValue] : 2.0;
-        BOOL allowVariable = params[@"allowVariableSpeed"] ? [params[@"allowVariableSpeed"] boolValue] : YES;
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionRetimeRewindPreset:rewindSpeed:allowVariableSpeedRetiming:objectsAndNewRanges:error:");
-        ((void (*)(id, SEL, id, double, BOOL, id, NSError **))objc_msgSend)(
-            timeline, sel, selectedItems, rewindSpeed, allowVariable, nil, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"speed": @(rewindSpeed), @"status": @"ok"};
-        return YES;
-    }
-
-    if ([action isEqualToString:@"retimeSetInterpolation"]) {
-        // Set interpolation type on retime segments
-        id selectedItems = getSelectedItems();
-        NSString *interpolation = params[@"interpolation"];
-        SEL sel = NSSelectorFromString(@"actionRetimeSetInterpolation:edits:");
-        ((void (*)(id, SEL, id, id))objc_msgSend)(timeline, sel, interpolation, selectedItems);
-        *result = @{@"action": action, @"status": @"ok"};
-        return YES;
-    }
-
-    return NO;
+    *result = SpliceKit_directResult(ok, error, success);
+    return YES;
 }
 
 BOOL SpliceKit_tryDirectTrimAndNudgeAction(const SpliceKitDirectActionContext *context,
-                                   NSDictionary *__strong *result) {
-    __unsafe_unretained NSString *action = context->action;
-    __unsafe_unretained NSDictionary *params = context->params;
-    __unsafe_unretained id timeline = context->timeline;
-    __unsafe_unretained id rootItem = context->rootItem;
-    id (^__unsafe_unretained getSelectedItems)(void) = context->getSelectedItems;
+                                         NSDictionary *__strong *result) {
+    NSString *action = context->action;
+    if (!action) return NO;
+    NSDictionary *params = context->params;
+    id sequence = context->sequence;
+    id root = context->rootItem;
+    static NSDictionary *selectors;
+    if (!selectors) selectors = @{
+        @"splitAtTime": @"actionSplitItems:atTime:forContainer:error:",
+        @"trimDuration": @"actionTrimDuration:forEdits:isDelta:error:",
+        @"extendOverNextClip": @"actionExtendOverNextClip:error:",
+        @"joinThroughEdits": @"actionJoinThroughEdits:onEdges:onLeft:error:",
+        @"removeEdits": @"actionRemoveEdits:replaceWithGap:removeOperation:rootItem:error:",
+        @"insertGapDirect": @"actionInsertGap:rootItem:error:",
+        @"insertFreezeFrame": @"actionInsertFreezeFrameAtTime:rootItem:toItems:endTime:error:",
+        @"nudgeAnchoredItems": @"actionNudgeAnchoredItems:rootItem:nudgeAmount:error:",
+        @"nudgeSpineItems": @"actionNudgeSpineItems:rootItem:nudgeAmount:error:",
+    };
+    NSString *selectorName = selectors[action];
+    if (!selectorName) return NO;
+    SEL sel = NSSelectorFromString(selectorName);
+    if (![sequence respondsToSelector:sel]) return SpliceKit_directUnavailable(result, action, sel);
+    if (!root) return SpliceKit_directFailure(result, @"No active timeline root");
 
-    // === Trim / Edit (Direct API) ===
-    // More precise than the IBAction trim commands, which are mode-dependent
-    // and coarse. These take explicit parameters and return errors properly.
-
-    if ([action isEqualToString:@"splitAtTime"]) {
-        // Blade/split at exact time on a specific clip or all clips
-        // This is more precise than the responder-chain blade
-        double time = [params[@"time"] doubleValue];
-        int64_t timeValue = (int64_t)(time * 600);
-        SEL makeSel = NSSelectorFromString(@"CMTimeMake::");
-        id cmtime = nil; // We'll use the Flexo time APIs
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionSplitItems:atTime:forContainer:error:");
-        ((void (*)(id, SEL, id, id, id, NSError **))objc_msgSend)(
-            timeline, sel, selectedItems, nil, rootItem, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"status": @"ok"};
-        return YES;
+    BOOL split = [action isEqualToString:@"splitAtTime"];
+    NSArray *items = [action isEqualToString:@"insertGapDirect"] ? nil : SpliceKit_directSelection(context);
+    if (!items.count && !split && ![action isEqualToString:@"insertGapDirect"] && ![action isEqualToString:@"insertFreezeFrame"]) {
+        return SpliceKit_directFailure(result, @"Select clips to edit");
     }
-
-    if ([action isEqualToString:@"trimDuration"]) {
-        // Trim selected edits to a specific duration
-        BOOL isDelta = params[@"isDelta"] ? [params[@"isDelta"] boolValue] : NO;
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionTrimDuration:forEdits:isDelta:error:");
-        ((void (*)(id, SEL, id, id, BOOL, NSError **))objc_msgSend)(
-            timeline, sel, nil, selectedItems, isDelta, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"status": @"ok"};
-        return YES;
+    NSError *error = nil;
+    BOOL ok = NO;
+    NSDictionary *success = @{@"action": action, @"status": @"ok"};
+    if (split) {
+        CMTime time = SpliceKit_directSeconds(params[@"time"]);
+        if (!CMTIME_IS_NUMERIC(time) || time.value < 0) return SpliceKit_directFailure(result, @"time must be a non-negative number of seconds");
+        if (!items.count) items = SpliceKit_itemsAtTime(root, time, 0).allObjects;
+        if (!items.count) return SpliceKit_directFailure(result, @"No clips to split at that time");
+        typedef BOOL (*SplitFn)(id, SEL, id, CMTime, id, NSError **);
+        ok = ((SplitFn)objc_msgSend)(sequence, sel, items, time, root, &error);
+    } else if ([action isEqualToString:@"trimDuration"]) {
+        CMTime duration = SpliceKit_directSeconds(params[@"duration"]);
+        BOOL delta;
+        if (!SpliceKit_directFlag(params, @"isDelta", NO, &delta) || !CMTIME_IS_NUMERIC(duration) ||
+            (!delta && duration.value <= 0)) return SpliceKit_directFailure(result, @"Provide a valid duration and a boolean isDelta");
+        typedef BOOL (*TrimFn)(id, SEL, CMTime, id, BOOL, NSError **);
+        ok = ((TrimFn)objc_msgSend)(sequence, sel, duration, items, delta, &error);
+    } else if ([action isEqualToString:@"joinThroughEdits"]) {
+        BOOL edges, left;
+        if (!SpliceKit_directFlag(params, @"onEdges", YES, &edges) || !SpliceKit_directFlag(params, @"onLeft", YES, &left)) {
+            return SpliceKit_directFailure(result, @"onEdges and onLeft must be booleans");
+        }
+        typedef BOOL (*JoinFn)(id, SEL, id, BOOL, BOOL, NSError **);
+        ok = ((JoinFn)objc_msgSend)(sequence, sel, items, edges, left, &error);
+    } else if ([action isEqualToString:@"removeEdits"]) {
+        BOOL gap;
+        if (!SpliceKit_directFlag(params, @"replaceWithGap", NO, &gap)) return SpliceKit_directFailure(result, @"replaceWithGap must be a boolean");
+        typedef BOOL (*RemoveFn)(id, SEL, id, BOOL, int, id, NSError **);
+        ok = ((RemoveFn)objc_msgSend)(sequence, sel, items, gap, 0, root, &error);
+        success = @{@"action": action, @"replaceWithGap": @(gap), @"status": @"ok"};
+    } else if ([action isEqualToString:@"insertGapDirect"] || [action isEqualToString:@"insertFreezeFrame"]) {
+        CMTime time = params[@"time"] ? SpliceKit_directSeconds(params[@"time"]) : SpliceKit_directPlayhead(context);
+        if (!CMTIME_IS_NUMERIC(time) || time.value < 0) return SpliceKit_directFailure(result, @"Provide a valid time or move the playhead to the insertion point");
+        if ([action isEqualToString:@"insertGapDirect"]) {
+            typedef BOOL (*GapFn)(id, SEL, CMTime, id, NSError **);
+            ok = ((GapFn)objc_msgSend)(sequence, sel, time, root, &error);
+        } else {
+            CMTime end = kCMTimeInvalid;
+            typedef BOOL (*FreezeFn)(id, SEL, CMTime, id, id, CMTime *, NSError **);
+            ok = ((FreezeFn)objc_msgSend)(sequence, sel, time, root, items, &end, &error);
+            ok = ok && CMTIME_IS_NUMERIC(end);
+        }
+    } else if ([action hasPrefix:@"nudge"]) {
+        CMTime amount = SpliceKit_directSeconds(params[@"amount"] ?: params[@"nudgeAmount"]);
+        if (!CMTIME_IS_NUMERIC(amount) || amount.value == 0) return SpliceKit_directFailure(result, @"amount must be a nonzero number of seconds");
+        typedef BOOL (*NudgeFn)(id, SEL, id, id, CMTime, NSError **);
+        ok = ((NudgeFn)objc_msgSend)(sequence, sel, items, root, amount, &error);
+    } else {
+        if (items.count != 1 || !SpliceKit_directObject(items.firstObject, @selector(container))) {
+            return SpliceKit_directFailure(result, @"Select one clip to extend over the next clip");
+        }
+        ok = ((SpliceKitDirectItemAction)objc_msgSend)(sequence, sel, items.firstObject, &error);
     }
-
-    if ([action isEqualToString:@"extendOverNextClip"]) {
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionExtendOverNextClip:error:");
-        ((void (*)(id, SEL, id, NSError **))objc_msgSend)(timeline, sel, selectedItems, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"status": @"ok"};
-        return YES;
-    }
-
-    if ([action isEqualToString:@"joinThroughEdits"]) {
-        BOOL onEdges = params[@"onEdges"] ? [params[@"onEdges"] boolValue] : YES;
-        BOOL onLeft = params[@"onLeft"] ? [params[@"onLeft"] boolValue] : YES;
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionJoinThroughEdits:onEdges:onLeft:error:");
-        ((void (*)(id, SEL, id, BOOL, BOOL, NSError **))objc_msgSend)(
-            timeline, sel, selectedItems, onEdges, onLeft, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"status": @"ok"};
-        return YES;
-    }
-
-    if ([action isEqualToString:@"removeEdits"]) {
-        BOOL replaceWithGap = params[@"replaceWithGap"] ? [params[@"replaceWithGap"] boolValue] : NO;
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionRemoveEdits:replaceWithGap:removeOperation:rootItem:error:");
-        ((void (*)(id, SEL, id, BOOL, int, id, NSError **))objc_msgSend)(
-            timeline, sel, selectedItems, replaceWithGap, 0, rootItem, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"replaceWithGap": @(replaceWithGap), @"status": @"ok"};
-        return YES;
-    }
-
-    if ([action isEqualToString:@"insertGapDirect"]) {
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionInsertGap:rootItem:error:");
-        ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(timeline, sel, nil, rootItem, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"status": @"ok"};
-        return YES;
-    }
-
-    if ([action isEqualToString:@"insertFreezeFrame"]) {
-        // Programmatic freeze frame insertion at playhead
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionInsertFreezeFrameAtTime:rootItem:toItems:endTime:error:");
-        ((void (*)(id, SEL, id, id, id, id, NSError **))objc_msgSend)(
-            timeline, sel, nil, rootItem, selectedItems, nil, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"status": @"ok"};
-        return YES;
-    }
-
-    // === Nudge (Direct API with amounts) ===
-
-    if ([action isEqualToString:@"nudgeAnchoredItems"]) {
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionNudgeAnchoredItems:rootItem:nudgeAmount:error:");
-        ((void (*)(id, SEL, id, id, id, NSError **))objc_msgSend)(
-            timeline, sel, selectedItems, rootItem, nil, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"status": @"ok"};
-        return YES;
-    }
-
-    if ([action isEqualToString:@"nudgeSpineItems"]) {
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionNudgeSpineItems:rootItem:nudgeAmount:error:");
-        ((void (*)(id, SEL, id, id, id, NSError **))objc_msgSend)(
-            timeline, sel, selectedItems, rootItem, nil, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"status": @"ok"};
-        return YES;
-    }
-
-    return NO;
+    *result = SpliceKit_directResult(ok, error, success);
+    return YES;
 }
 
 BOOL SpliceKit_tryDirectClipAction(const SpliceKitDirectActionContext *context,
-                                   NSDictionary *__strong *result) {
-    __unsafe_unretained NSString *action = context->action;
-    __unsafe_unretained NSDictionary *params = context->params;
-    __unsafe_unretained id timeline = context->timeline;
-    __unsafe_unretained id rootItem = context->rootItem;
-    id (^__unsafe_unretained getSelectedItems)(void) = context->getSelectedItems;
+                                  NSDictionary *__strong *result) {
+    NSString *action = context->action;
+    id sequence = context->sequence;
+    SEL sel;
+    if ([action isEqualToString:@"breakApartClipItems"]) sel = @selector(actionBreakApartClipItems:error:);
+    else if ([action isEqualToString:@"createCompoundClipDirect"]) sel = @selector(actionCreateCompoundClip:multiClip:spine:error:);
+    else if ([action isEqualToString:@"liftAnchoredEdits"]) sel = @selector(actionLiftAnchoredEdits:rootItem:error:);
+    else if ([action isEqualToString:@"renameDirect"]) return SpliceKit_directUnavailable(result, action, @selector(actionRename:actionName:error:));
+    else if ([action isEqualToString:@"deleteItemsInArray"]) return SpliceKit_directUnavailable(result, action, @selector(actionDeleteItemsInArray:error:));
+    else if ([action isEqualToString:@"moveClipsToTrash"]) return SpliceKit_directUnavailable(result, action, @selector(actionMoveClipsToTrash:mediaRefsToDelete:error:));
+    else return NO;
+    if (![sequence respondsToSelector:sel]) return SpliceKit_directUnavailable(result, action, sel);
+    NSArray *items = SpliceKit_directSelection(context);
+    if (!items.count) return SpliceKit_directFailure(result, @"Select clips to edit");
 
-    // === Clip Operations ===
-    // Structural operations on clips: break apart compound clips, create new
-    // compound clips, lift from storyline, rename, delete, move to trash.
-
-    if ([action isEqualToString:@"breakApartClipItems"]) {
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionBreakApartClipItems:error:");
-        ((void (*)(id, SEL, id, NSError **))objc_msgSend)(timeline, sel, selectedItems, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"status": @"ok"};
-        return YES;
-    }
-
-    if ([action isEqualToString:@"createCompoundClipDirect"]) {
-        BOOL multiClip = [params[@"multicam"] boolValue];
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionCreateCompoundClip:multiClip:spine:error:");
-        ((void (*)(id, SEL, id, BOOL, id, NSError **))objc_msgSend)(
-            timeline, sel, selectedItems, multiClip, nil, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"multicam": @(multiClip), @"status": @"ok"};
-        return YES;
-    }
-
+    NSError *error = nil;
+    BOOL ok;
+    NSDictionary *success = @{@"action": action, @"status": @"ok"};
     if ([action isEqualToString:@"liftAnchoredEdits"]) {
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionLiftAnchoredEdits:rootItem:error:");
-        ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(
-            timeline, sel, selectedItems, rootItem, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"status": @"ok"};
-        return YES;
+        if (!context->rootItem) return SpliceKit_directFailure(result, @"No active timeline root");
+        ok = ((SpliceKitDirectTwoItemAction)objc_msgSend)(sequence, sel, items, context->rootItem, &error);
+    } else {
+        id editedItems = items;
+        if ([action isEqualToString:@"createCompoundClipDirect"]) {
+            BOOL multicam;
+            if (!SpliceKit_directFlag(context->params, @"multicam", NO, &multicam)) return SpliceKit_directFailure(result, @"multicam must be a boolean");
+            typedef BOOL (*CompoundFn)(id, SEL, id *, BOOL, BOOL, NSError **);
+            ok = ((CompoundFn)objc_msgSend)(sequence, sel, &editedItems, multicam, NO, &error);
+            success = @{@"action": action, @"multicam": @(multicam), @"status": @"ok"};
+        } else {
+            typedef BOOL (*BreakFn)(id, SEL, id *, NSError **);
+            ok = ((BreakFn)objc_msgSend)(sequence, sel, &editedItems, &error);
+        }
     }
-
-    if ([action isEqualToString:@"renameDirect"]) {
-        NSString *newName = params[@"name"];
-        if (!newName) { *result = @{@"error": @"name parameter required"}; return YES; }
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionRename:actionName:error:");
-        ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(
-            timeline, sel, selectedItems, newName, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"name": newName, @"status": @"ok"};
-        return YES;
-    }
-
-    if ([action isEqualToString:@"deleteItemsInArray"]) {
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionDeleteItemsInArray:error:");
-        ((void (*)(id, SEL, id, NSError **))objc_msgSend)(timeline, sel, selectedItems, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"status": @"ok"};
-        return YES;
-    }
-
-    if ([action isEqualToString:@"moveClipsToTrash"]) {
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionMoveClipsToTrash:mediaRefsToDelete:error:");
-        ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(
-            timeline, sel, selectedItems, nil, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"status": @"ok"};
-        return YES;
-    }
-
-    return NO;
+    *result = SpliceKit_directResult(ok, error, success);
+    return YES;
 }
 
 BOOL SpliceKit_tryDirectAuditionAction(const SpliceKitDirectActionContext *context,
-                                   NSDictionary *__strong *result) {
-    __unsafe_unretained NSString *action = context->action;
-    __unsafe_unretained id timeline = context->timeline;
-    __unsafe_unretained id rootItem = context->rootItem;
-    id (^__unsafe_unretained getSelectedItems)(void) = context->getSelectedItems;
-
-    // === Audition / Variants ===
-    // Auditions let you stack multiple takes in one timeline slot and cycle
-    // through them. "Variants" are the individual takes within an audition.
-
-    if ([action isEqualToString:@"addVariants"]) {
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionAddVariants:error:");
-        ((void (*)(id, SEL, id, NSError **))objc_msgSend)(timeline, sel, selectedItems, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"status": @"ok"};
-        return YES;
-    }
-
-    if ([action isEqualToString:@"removeVariants"]) {
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionRemoveVariants:error:");
-        ((void (*)(id, SEL, id, NSError **))objc_msgSend)(timeline, sel, selectedItems, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"status": @"ok"};
-        return YES;
-    }
-
-    if ([action isEqualToString:@"finalizeVariant"]) {
-        id selectedItems = getSelectedItems();
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionFinalizePickFromVariant:rootItem:error:");
-        ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(
-            timeline, sel, selectedItems, rootItem, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"status": @"ok"};
-        return YES;
-    }
-
-    return NO;
+                                      NSDictionary *__strong *result) {
+    NSString *action = context->action;
+    if ([action isEqualToString:@"addVariants"]) return SpliceKit_directUnavailable(result, action, @selector(actionAddVariants:error:));
+    if ([action isEqualToString:@"removeVariants"]) return SpliceKit_directUnavailable(result, action, @selector(actionRemoveVariants:error:));
+    if (![action isEqualToString:@"finalizeVariant"]) return NO;
+    SEL sel = @selector(actionFinalizePickFromVariant:rootItem:error:);
+    if (![context->sequence respondsToSelector:sel]) return SpliceKit_directUnavailable(result, action, sel);
+    id audition = SpliceKit_directSelection(context).firstObject;
+    if (!context->rootItem || !SpliceKit_directObject(audition, @selector(activeVariant))) return SpliceKit_directFailure(result, @"Select an audition with an active take");
+    NSError *error = nil;
+    typedef id (*FinalizeFn)(id, SEL, id, id, NSError **);
+    id finalized = ((FinalizeFn)objc_msgSend)(context->sequence, sel, audition, context->rootItem, &error);
+    *result = SpliceKit_directResult(finalized != nil, error, @{@"action": action, @"status": @"ok"});
+    return YES;
 }
 
 BOOL SpliceKit_tryDirectLaneAction(const SpliceKitDirectActionContext *context,
-                                   NSDictionary *__strong *result) {
-    __unsafe_unretained NSString *action = context->action;
-    __unsafe_unretained id timeline = context->timeline;
-    __unsafe_unretained id rootItem = context->rootItem;
-
-    // === Lane conflict resolution ===
-
-    if ([action isEqualToString:@"resolveLaneConflicts"]) {
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionResolveLaneConflictsInContainer:excludedItems:error:");
-        ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(
-            timeline, sel, rootItem, nil, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"status": @"ok"};
-        return YES;
-    }
-
-    if ([action isEqualToString:@"resolveLaneGaps"]) {
-        NSError *error = nil;
-        SEL sel = NSSelectorFromString(@"actionResolveLaneGapsInContainer:error:");
-        ((void (*)(id, SEL, id, NSError **))objc_msgSend)(timeline, sel, rootItem, &error);
-        *result = error ? @{@"error": error.localizedDescription}
-                       : @{@"action": action, @"status": @"ok"};
-        return YES;
-    }
-
-    return NO;
+                                  NSDictionary *__strong *result) {
+    NSString *action = context->action;
+    BOOL conflicts = [action isEqualToString:@"resolveLaneConflicts"];
+    if (!conflicts && ![action isEqualToString:@"resolveLaneGaps"]) return NO;
+    SEL sel = conflicts ? @selector(actionResolveLaneConflictsInContainer:excludedItems:error:)
+                        : @selector(actionResolveLaneGapsInContainer:error:);
+    if (![context->sequence respondsToSelector:sel]) return SpliceKit_directUnavailable(result, action, sel);
+    if (!context->rootItem) return SpliceKit_directFailure(result, @"No active timeline root");
+    NSError *error = nil;
+    BOOL ok = conflicts ? ((SpliceKitDirectTwoItemAction)objc_msgSend)(context->sequence, sel, context->rootItem, nil, &error)
+                        : ((SpliceKitDirectItemAction)objc_msgSend)(context->sequence, sel, context->rootItem, &error);
+    *result = SpliceKit_directResult(ok, error, @{@"action": action, @"status": @"ok"});
+    return YES;
 }

@@ -47,16 +47,11 @@
         }
     }
 
-    // Resolution — NSSize is 16 bytes (2 x double), fits in registers on ARM64
+    // NSSize is returned in registers on both architectures.
     SEL resSel = NSSelectorFromString(@"renderSize");
     if ([sequence respondsToSelector:resSel]) {
         @try {
-#if defined(__arm64__)
             NSSize size = ((NSSize (*)(id, SEL))objc_msgSend)(sequence, resSel);
-#else
-            NSSize size;
-            ((void (*)(NSSize *, id, SEL))objc_msgSend_stret)(&size, sequence, resSel);
-#endif
             SpliceKit_log(@"[Captions] Render size: %.0f x %.0f", size.width, size.height);
             if (size.width > 0 && size.height > 0) {
                 self.videoWidth = (int)size.width;
@@ -82,11 +77,6 @@ NSString *SpliceKitCaption_durRational(double seconds, int fdNum, int fdDen) {
     return [NSString stringWithFormat:@"%lld/%ds", frames * fdNum, fdDen];
 }
 
-NSString *SpliceKitCaption_frameRational(long long frames, int fdNum, int fdDen) {
-    if (frames <= 0) return @"0s";
-    return [NSString stringWithFormat:@"%lld/%ds", frames * MAX(fdNum, 1), MAX(fdDen, 1)];
-}
-
 long long SpliceKitCaption_frameCountForSeconds(double seconds, int fdNum, int fdDen, BOOL allowZero) {
     int safeFdNum = MAX(fdNum, 1);
     int safeFdDen = MAX(fdDen, 1);
@@ -96,113 +86,49 @@ long long SpliceKitCaption_frameCountForSeconds(double seconds, int fdNum, int f
     return frames;
 }
 
-- (NSString *)textStyleXMLWithID:(NSString *)tsID color:(NSColor *)color isHighlight:(BOOL)highlight {
-    SpliceKitCaptionStyle *s = self.style;
-    NSMutableString *xml = [NSMutableString string];
-    [xml appendFormat:@"<text-style-def id=\"%@\"><text-style", tsID];
-
-    // FCPXML requires font FAMILY names (e.g. "Futura"), not PostScript names ("Futura-Bold").
-    // Using PostScript names causes FCP to fall back to Helvetica 6.0 defaults.
-    // Resolve the family name from NSFont.
-    NSString *fontName = s.font ?: @"Helvetica";
-    NSFont *resolvedFont = [NSFont fontWithName:fontName size:s.fontSize];
-    NSString *familyName = resolvedFont ? resolvedFont.familyName : fontName;
-    // Strip any face suffix that might remain (e.g. "Futura-Bold" → "Futura")
-    if ([familyName containsString:@"-"]) {
-        familyName = [familyName componentsSeparatedByString:@"-"].firstObject;
-    }
-
-    [xml appendFormat:@" font=\"%@\"", SpliceKitCaption_escapeXML(familyName)];
-    [xml appendFormat:@" fontSize=\"%.0f\"", s.fontSize];
-    [xml appendFormat:@" fontColor=\"%@\"", SpliceKitCaption_colorToFCPXML(color)];
-    [xml appendString:@" alignment=\"center\""];
-    [xml appendString:@"/></text-style-def>"];
-    return xml;
-}
-
-// Content Position Y for the FCPXML <param> element (Motion template coordinate space).
-// This is different from yOffsetForPosition which uses FFCutawayEffects transform space.
-// The legacy template uses height * 0.7 for bottom position in this coordinate space.
-- (CGFloat)contentPositionYForFCPXML {
-    switch (self.style.position) {
-        case SpliceKitCaptionPositionBottom: return -(self.videoHeight * 0.7);
-        case SpliceKitCaptionPositionCenter: return 0;
-        case SpliceKitCaptionPositionTop: return (self.videoHeight * 0.7);
-        case SpliceKitCaptionPositionCustom: return self.style.customYOffset * 2.0;
-    }
-    return -(self.videoHeight * 0.7);
-}
-
-// Returns FCPXML <param> string for Content Position, or empty string for center.
-- (NSString *)contentPositionParamXML {
-    CGFloat y = [self contentPositionYForFCPXML];
-    if (fabs(y) < 1.0) return @""; // center — no param needed
-    return [NSString stringWithFormat:
-        @"<param name=\"Content Position\" key=\"9999/10003/1/100/101\" value=\"0 %.0f\"/>\n", y];
-}
-
-- (NSString *)animationXMLForSegmentDuration:(double)segDur isFirstWord:(BOOL)isFirst isLastWord:(BOOL)isLast {
-    return @"";
-}
-
 #pragma mark - SRT / TXT Export
-- (NSDictionary *)exportSRT:(NSString *)outputPath {
-    [self ensurePersistedStateLoaded];
-
-    if (self.mutableSegments.count == 0) {
-        return @{@"error": @"No segments to export — transcribe first"};
-    }
-
-    NSMutableString *srt = [NSMutableString string];
-    NSUInteger srtIndex = 1;
-    for (NSUInteger i = 0; i < self.mutableSegments.count; i++) {
-        SpliceKitCaptionSegment *seg = self.mutableSegments[i];
-        NSString *text = self.style.allCaps ? [seg.text uppercaseString] : seg.text;
-        // Skip empty segments
-        NSString *trimmed = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (trimmed.length == 0) continue;
-        [srt appendFormat:@"%lu\n", (unsigned long)srtIndex++];
-        [srt appendFormat:@"%@ --> %@\n", [self srtTimestamp:seg.startTime], [self srtTimestamp:seg.endTime]];
-        [srt appendFormat:@"%@\n\n", trimmed];
-    }
-
-    NSError *err = nil;
-    [srt writeToFile:outputPath atomically:YES encoding:NSUTF8StringEncoding error:&err];
-    if (err) {
-        return @{@"error": [NSString stringWithFormat:@"Write failed: %@", err.localizedDescription]};
-    }
-
-    return @{@"status": @"ok", @"path": outputPath, @"segmentCount": @(self.mutableSegments.count)};
-}
-
-- (NSDictionary *)exportTXT:(NSString *)outputPath {
-    [self ensurePersistedStateLoaded];
-
-    if (self.mutableSegments.count == 0) {
-        return @{@"error": @"No segments to export — transcribe first"};
-    }
-
-    NSMutableString *txt = [NSMutableString string];
-    for (SpliceKitCaptionSegment *seg in self.mutableSegments) {
-        NSString *text = self.style.allCaps ? [seg.text uppercaseString] : seg.text;
-        [txt appendFormat:@"%@\n", text];
-    }
-
-    NSError *err = nil;
-    [txt writeToFile:outputPath atomically:YES encoding:NSUTF8StringEncoding error:&err];
-    if (err) {
-        return @{@"error": [NSString stringWithFormat:@"Write failed: %@", err.localizedDescription]};
-    }
-
-    return @{@"status": @"ok", @"path": outputPath, @"segmentCount": @(self.mutableSegments.count)};
-}
-
-- (NSString *)srtTimestamp:(double)seconds {
+static NSString *SpliceKitCaption_srtTimestamp(double seconds) {
     int h = (int)(seconds / 3600);
     int m = (int)(fmod(seconds, 3600) / 60);
     int s = (int)fmod(seconds, 60);
     int ms = (int)((seconds - floor(seconds)) * 1000);
     return [NSString stringWithFormat:@"%02d:%02d:%02d,%03d", h, m, s, ms];
 }
+
+- (NSDictionary *)exportToPath:(NSString *)outputPath isSRT:(BOOL)isSRT {
+    __block NSArray<SpliceKitCaptionSegment *> *segments = nil;
+    __block BOOL allCaps = NO;
+    SpliceKit_executeOnMainThread(^{
+        [self ensurePersistedStateLoaded];
+        segments = self.captionSegments;
+        allCaps = self.style.allCaps;
+    });
+    if (!segments) return @{@"error": @"Final Cut Pro did not read the captions"};
+    if (segments.count == 0) return @{@"error": @"No segments to export — transcribe first"};
+
+    NSMutableString *output = [NSMutableString string];
+    NSCharacterSet *whitespace = isSRT ? [NSCharacterSet whitespaceAndNewlineCharacterSet] : nil;
+    NSUInteger index = 1;
+    for (SpliceKitCaptionSegment *segment in segments) {
+        NSString *text = allCaps ? segment.text.uppercaseString : segment.text;
+        if (isSRT) {
+            text = [text stringByTrimmingCharactersInSet:whitespace];
+            if (text.length == 0) continue;
+            [output appendFormat:@"%lu\n%@ --> %@\n%@\n\n", (unsigned long)index++,
+                SpliceKitCaption_srtTimestamp(segment.startTime), SpliceKitCaption_srtTimestamp(segment.endTime), text];
+        } else {
+            [output appendFormat:@"%@\n", text];
+        }
+    }
+
+    NSError *error = nil;
+    if (![output writeToFile:outputPath atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
+        return @{@"error": [NSString stringWithFormat:@"Write failed: %@", error.localizedDescription ?: @"unknown error"]};
+    }
+    return @{@"status": @"ok", @"path": outputPath, @"segmentCount": @(segments.count)};
+}
+
+- (NSDictionary *)exportSRT:(NSString *)outputPath { return [self exportToPath:outputPath isSRT:YES]; }
+- (NSDictionary *)exportTXT:(NSString *)outputPath { return [self exportToPath:outputPath isSRT:NO]; }
 
 @end

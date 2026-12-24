@@ -8,7 +8,7 @@
 @implementation SpliceKitTranscriptPanel (SpeechEngineFCPNative)
 
 #pragma mark - FCP Native Transcription (AASpeechAnalyzer via FFTranscriptionCoordinator)
-- (void)performFCPNativeTranscription {
+- (void)performFCPNativeTranscriptionForJob:(NSObject *)job {
     SpliceKit_log(@"[Transcript] Using FCP Native engine (FFTranscriptionCoordinator)");
     NSDate *diagStartTime = [NSDate date];
 
@@ -19,12 +19,14 @@
     __block NSArray *assetArray = nil;
     __block NSMapTable *clipInfosByAsset = nil;
     __block NSDictionary<NSString *, NSArray<NSDictionary *> *> *clipInfosByPath = nil;
+    __block NSString *timelineError = @"No assets found on timeline. Try Apple Speech engine instead.";
 
     SpliceKit_executeOnMainThread(^{
+        if (self.transcriptionJob != job) return;
         @try {
             id timeline = [self getActiveTimelineModule];
             if (!timeline) {
-                [self setErrorState:@"No active timeline. Open a project first."];
+                timelineError = @"No active timeline. Open a project first.";
                 return;
             }
 
@@ -38,6 +40,10 @@
             }
 
             id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
+            if (sequence != self.transcriptionSequence) {
+                timelineError = @"Project changed during transcription.";
+                return;
+            }
             id primaryObj = [sequence respondsToSelector:@selector(primaryObject)]
                 ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject))
                 : nil;
@@ -47,7 +53,7 @@
                                                       primaryObject:primaryObj
                                                        errorMessage:&collectError];
             if (!clipInfos) {
-                [self setErrorState:collectError ?: @"No items on timeline."];
+                timelineError = collectError ?: @"No items on timeline.";
                 return;
             }
             SpliceKitTranscriptDiag_logClipInfos(clipInfos, @"FCP Native");
@@ -137,36 +143,28 @@
                           (unsigned long)assetArray.count);
 
         } @catch (NSException *e) {
-            [self setErrorState:[NSString stringWithFormat:@"Error reading timeline: %@", e.reason]];
+            timelineError = [NSString stringWithFormat:@"Error reading timeline: %@", e.reason];
         }
     });
 
-    if (!assetArray || assetArray.count == 0) {
-        if (self.status != SpliceKitTranscriptStatusError) {
-            [self setErrorState:@"No assets found on timeline. Try Apple Speech engine instead."];
-        }
+    if (assetArray.count == 0) {
+        [self failTranscriptionForJob:job error:timelineError];
         return;
     }
 
     SpliceKit_log(@"[Transcript] Found %lu assets for FCP native transcription", (unsigned long)assetArray.count);
 
-    dispatch_async(dispatch_get_main_queue(), ^{
+    [self enqueueTranscriptionUpdateForJob:job update:^{
         [self updateStatusUI:[NSString stringWithFormat:@"Transcribing %lu asset(s) via FCP engine...",
             (unsigned long)assetArray.count]];
-        self.progressBar.hidden = NO;
-        self.progressBar.indeterminate = YES;
-        [self.progressBar startAnimation:nil];
-    });
-
-    [self.mutableWords removeAllObjects];
-    [self.mutableSilences removeAllObjects];
+    }];
 
     // Call FFTranscriptionCoordinator.modalTranscriptsForClips:locale:
     // This must run off the main thread (the decompiled code asserts this)
     @try {
         Class coordClass = objc_getClass("FFTranscriptionCoordinator");
         if (!coordClass) {
-            [self setErrorState:@"FFTranscriptionCoordinator not found. FCP Native engine unavailable."];
+            [self failTranscriptionForJob:job error:@"FFTranscriptionCoordinator not found. FCP Native engine unavailable."];
             return;
         }
 
@@ -174,19 +172,18 @@
         BOOL supported = ((BOOL (*)(id, SEL))objc_msgSend)(coordClass,
             NSSelectorFromString(@"platformSupportsTranscription"));
         if (!supported) {
-            [self setErrorState:@"Transcription not supported on this platform. Try Apple Speech engine."];
+            [self failTranscriptionForJob:job error:@"Transcription not supported on this platform. Try Apple Speech engine."];
             return;
         }
 
         id coordinator = ((id (*)(id, SEL))objc_msgSend)(coordClass,
             NSSelectorFromString(@"sharedCoordinator"));
         if (!coordinator) {
-            [self setErrorState:@"Could not get FFTranscriptionCoordinator. Try Apple Speech engine."];
+            [self failTranscriptionForJob:job error:@"Could not get FFTranscriptionCoordinator. Try Apple Speech engine."];
             return;
         }
 
         // Get the system language or default to en-US
-        NSString *locale = [[NSLocale currentLocale] languageCode] ?: @"en";
         NSString *localeID = [[NSLocale currentLocale] localeIdentifier] ?: @"en-US";
 
         SpliceKit_log(@"[Transcript] Calling modalTranscriptsForClips with %lu assets, locale=%@",
@@ -198,21 +195,20 @@
         id resultMap = ((id (*)(id, SEL, id, id))objc_msgSend)(coordinator, modalSel, assetArray, localeID);
 
         if (!resultMap) {
-            [self setErrorState:@"FCP transcription returned no results. Try Apple Speech engine."];
+            [self failTranscriptionForJob:job error:@"FCP transcription returned no results. Try Apple Speech engine."];
             return;
         }
 
         SpliceKit_log(@"[Transcript] FCP transcription complete, processing results...");
 
-        dispatch_async(dispatch_get_main_queue(), ^{
+        [self enqueueTranscriptionUpdateForJob:job update:^{
             [self updateStatusUI:@"Processing transcript..."];
             self.progressBar.indeterminate = NO;
             self.progressBar.doubleValue = 0.5;
-        });
+        }];
 
-        // Extract words from the FFTranscript objects in the result map
         // resultMap is an NSMapTable: FFAsset -> FFTranscript
-        NSUInteger totalWords = 0;
+        NSMutableArray<SpliceKitTranscriptWord *> *words = [NSMutableArray array];
 
         @try {
             // NSMapTable enumeration
@@ -267,9 +263,9 @@
                     if (!phraseWords || ![phraseWords isKindOfClass:[NSArray class]]) continue;
 
                     for (id fcpWord in (NSArray *)phraseWords) {
-                        NSString *text = ((id (*)(id, SEL))objc_msgSend)(fcpWord,
-                            NSSelectorFromString(@"text"));
-                        if (!text || text.length == 0) continue;
+                        NSString *text = SpliceKit_jsonString(((id (*)(id, SEL))objc_msgSend)(fcpWord,
+                            NSSelectorFromString(@"text")));
+                        if (!text.length) continue;
 
                         // Get timeRange (CMTimeRange struct)
                         SEL trSel = NSSelectorFromString(@"timeRange");
@@ -325,61 +321,19 @@
                         word.sourceMediaPath = sourcePath;
                         word.speaker = @"Unknown";
 
-                        @synchronized (self.mutableWords) {
-                            [self.mutableWords addObject:word];
-                        }
-                        totalWords++;
+                        [words addObject:word];
                     }
                 }
             }
         } @catch (NSException *e) {
-            SpliceKit_log(@"[Transcript] Exception extracting results: %@", e.reason);
+            [self failTranscriptionForJob:job error:[NSString stringWithFormat:@"Error extracting FCP Native results: %@", e.reason]];
+            return;
         }
 
-        SpliceKit_log(@"[Transcript] Extracted %lu words from FCP native transcription", (unsigned long)totalWords);
-
-        // Finalize on main thread
-        dispatch_async(dispatch_get_main_queue(), ^{
-            @synchronized (self.mutableWords) {
-                [self.mutableWords sortUsingComparator:^NSComparisonResult(SpliceKitTranscriptWord *a, SpliceKitTranscriptWord *b) {
-                    if (a.startTime < b.startTime) return NSOrderedAscending;
-                    if (a.startTime > b.startTime) return NSOrderedDescending;
-                    return NSOrderedSame;
-                }];
-
-                for (NSUInteger i = 0; i < self.mutableWords.count; i++) {
-                    self.mutableWords[i].wordIndex = i;
-                }
-            }
-
-            [self detectSilences];
-            [self assignSpeakers];
-
-            self.status = SpliceKitTranscriptStatusReady;
-            [self rebuildTextView];
-            [self startPlayheadTimer];
-
-            self.spinner.hidden = YES;
-            [self.spinner stopAnimation:nil];
-            self.progressBar.hidden = YES;
-            self.refreshButton.enabled = YES;
-            self.deleteSilencesButton.enabled = (self.mutableSilences.count > 0);
-
-            NSUInteger silenceCount = self.mutableSilences.count;
-            [self updateStatusUI:[NSString stringWithFormat:@"%lu words, %lu pauses (FCP Native)",
-                (unsigned long)self.mutableWords.count, (unsigned long)silenceCount]];
-
-            SpliceKit_log(@"[Transcript] FCP Native complete: %lu words, %lu silences",
-                          (unsigned long)self.mutableWords.count, (unsigned long)silenceCount);
-            SpliceKitTranscriptDiag_logSummary(@"FCP Native",
-                -[diagStartTime timeIntervalSinceNow],
-                self.mutableWords.count, silenceCount, 0,
-                self.errorMessage);
-            [[NSNotificationCenter defaultCenter] postNotificationName:@"SpliceKitTranscriptDidComplete" object:self];
-        });
-
+        [self finishTranscriptionForJob:job words:words engineName:@"FCP Native"
+                               startTime:diagStartTime clipCount:assetArray.count];
     } @catch (NSException *e) {
-        [self setErrorState:[NSString stringWithFormat:@"FCP Native error: %@. Try Apple Speech engine.", e.reason]];
+        [self failTranscriptionForJob:job error:[NSString stringWithFormat:@"FCP Native error: %@. Try Apple Speech engine.", e.reason]];
     }
 }
 

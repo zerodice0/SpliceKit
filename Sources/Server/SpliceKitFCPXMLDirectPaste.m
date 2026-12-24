@@ -4,6 +4,7 @@
 //
 
 #import "SpliceKitServerInternal.h"
+#import "SpliceKitFCPXMLInternal.h"
 
 #pragma mark - FCPXML Direct Paste (swizzle pasteAnchored: and paste:)
 //
@@ -96,23 +97,9 @@ static BOOL SpliceKit_convertFCPXMLToNativeClipboard(NSPasteboard *pb, id ffPast
         ((void (*)(id, SEL, int))objc_msgSend)(options, @selector(setConflictResolutionType:), 3);
         ((void (*)(id, SEL, id))objc_msgSend)(options, @selector(setLibrary:), library);
 
+        BOOL imported = NO;
         @try {
-            // A nil delegate skips the animated progress sheet.
-            BOOL imported = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(
-                task, @selector(importClipsWithOptions:taskDelegate:), options, nil);
-            if (!imported) {
-                // The dialog-capable importer only targets the first active library.
-                if (library != [SpliceKit_activeLibraries() firstObject]) {
-                    SpliceKit_log(@"[FCPXMLPaste] Fallback would import into another library");
-                    return NO;
-                }
-                changedPasteboard = YES;
-                NSDictionary *result = SpliceKit_handlePasteboardImportXML(@{@"xml": xml});
-                if (result[@"error"]) {
-                    SpliceKit_log(@"[FCPXMLPaste] Import failed: %@", result[@"error"]);
-                    return NO;
-                }
-            }
+            imported = SpliceKit_importFCPXMLTask(task, options);
         } @finally {
             // An unsuccessful import may still have created the project.
             id sequences = ((id (*)(id, SEL))objc_msgSend)(library, @selector(_deepLoadedSequences));
@@ -123,6 +110,11 @@ static BOOL SpliceKit_convertFCPXMLToNativeClipboard(NSPasteboard *pb, id ffPast
                     break;
                 }
             }
+        }
+        if (!imported) {
+            NSError *error = ((id (*)(id, SEL))objc_msgSend)(task, @selector(error));
+            SpliceKit_log(@"[FCPXMLPaste] Import failed: %@", error.localizedDescription ?: @"No project imported");
+            return NO;
         }
         if (!project) {
             SpliceKit_log(@"[FCPXMLPaste] Temporary project '%@' not found", projectName);

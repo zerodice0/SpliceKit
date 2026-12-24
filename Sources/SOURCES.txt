@@ -26,7 +26,6 @@ DualTimeline/SpliceKitDualTimelineDragRouting.m
 SpliceKitRuntime.m
 SpliceKitSwizzle.m
 AudioBusDiagnostics/SpliceKitAudioBusDiagnostics.m
-AudioBusDiagnostics/SpliceKitAudioBusDiagnosticsGraph.m
 SpliceKitBRAWToolboxCheck.m
 BRAW/SpliceKitBRAW.mm
 BRAW/SpliceKitBRAWSDKFallbacks.mm
@@ -148,6 +147,7 @@ Server/SpliceKitSpine.m
 Server/SpliceKitStabilization.m
 Server/SpliceKitStabilizationClip.m
 Server/SpliceKitStabilizationTracking.m
+Server/SpliceKitActionSignature.m
 Server/SpliceKitTimelineActions.m
 Server/SpliceKitTimelineActionsSelectors.m
 Server/SpliceKitTimelineActionsSpecial.m
@@ -259,7 +259,6 @@ MixerPanel/SpliceKitMixerPanelState.m
 MixerPanel/SpliceKitMixerPanelEffects.m
 MixerPanel/SpliceKitMixerPanelFaders.m
 MixerPanel/SpliceKitMixerPanelFadersAppearance.m
-MixerPanel/SpliceKitMixerPanelFadersMeterObserver.m
 MixerPanel/SpliceKitMixerPanelVolume.m
 SpliceKitSidebarCoalesce.m
 SpliceKitTimelineInteractionSuspend.m

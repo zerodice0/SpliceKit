@@ -78,10 +78,8 @@ static BOOL SpliceKit_dispatchTimeline(NSString *method, NSDictionary *params, N
         *result = SpliceKit_handleBatchActions(params);
     } else if ([method isEqualToString:@"timeline.batchExport"]) {
         *result = SpliceKit_handleBatchExport(params);
-    } else if ([method isEqualToString:@"timeline.beginEdit"]) {
-        *result = SpliceKit_handleTimelineBeginEdit(params);
-    } else if ([method isEqualToString:@"timeline.endEdit"]) {
-        *result = SpliceKit_handleTimelineEndEdit(params);
+    } else if ([method isEqualToString:@"timeline.beginEdit"] || [method isEqualToString:@"timeline.endEdit"]) {
+        *result = SpliceKit_handleTimelineOpenEdit(params);
     } else {
         return NO;
     }

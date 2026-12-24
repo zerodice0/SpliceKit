@@ -803,7 +803,7 @@ Walks ObjC property chains. Stores results as handles for further inspection.
 ### Hot Plugin Loading (replaces dlopen from lldb)
 ```
 debug.loadPlugin(action="load", path="/tmp/patch.dylib")   # inject code
-debug.loadPlugin(action="unload", path="/tmp/patch.dylib")  # remove it
+debug.loadPlugin(action="unload", path="/tmp/patch.dylib")  # stop its RPC methods; code stays loaded
 ```
 Compile a `.dylib` with fixes/features, load into running FCP without restart.
 

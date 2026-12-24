@@ -44,8 +44,9 @@ typedef struct {
 @interface SpliceKitCaptionPanel () <NSWindowDelegate>
 @property (nonatomic, strong) NSPanel *panel;
 @property (nonatomic, strong) SpliceKitCaptionStyle *style;
-@property (nonatomic, strong) NSMutableArray<SpliceKitTranscriptWord *> *mutableWords;
-@property (nonatomic, strong) NSMutableArray<SpliceKitCaptionSegment *> *mutableSegments;
+// Live caption state belongs to the main thread.
+@property (nonatomic, strong) NSArray<SpliceKitTranscriptWord *> *captionWords;
+@property (nonatomic, strong) NSArray<SpliceKitCaptionSegment *> *captionSegments;
 @property (nonatomic) SpliceKitCaptionStatus status;
 @property (nonatomic, copy) NSString *errorMessage;
 @property (nonatomic, strong) NSDictionary *lastGenerateResult;
@@ -85,8 +86,8 @@ typedef struct {
 @property (nonatomic) int videoHeight;
 @property (nonatomic) BOOL suppressPersistenceWrites;
 @property (nonatomic, copy) NSString *lastRestoredSequenceKey;
-@property (nonatomic, copy) NSString *lastHeadlessRestoredSequenceKey;
-@property (nonatomic, copy) NSString *lastHealedSequenceKey;
+@property (nonatomic, strong) NSMutableSet<NSString *> *legacyCaptionRepairsWithUnsavedState;
+@property (nonatomic) NSUInteger captionTranscriptionGeneration;
 @property (nonatomic, strong) id automaticRestoreObserver;
 @property (nonatomic, strong) id automaticSequenceRestoreObserver;
 @property (nonatomic) NSUInteger automaticRestoreGeneration;
@@ -107,34 +108,39 @@ typedef struct {
 @end
 
 @interface SpliceKitCaptionPanel (PersistencePrivate)
-- (void)ensurePersistedStateLoaded;
 - (void)persistCaptionDraftStateForCurrentSequence;
 - (void)persistGeneratedCaptionState;
 @end
 
 @interface SpliceKitCaptionPanel (TimelinePrivate)
-- (NSArray<NSDictionary *> *)runtimeEntriesForStyle:(SpliceKitCaptionStyle *)style;
 - (CGFloat)yOffsetForStyle:(SpliceKitCaptionStyle *)style;
 @end
 
 @interface SpliceKitCaptionPanel (TranscriptionPrivate)
-- (void)performCaptionTranscription;
+- (void)runCaptionTranscriptionForSequence:(id)sequence completion:(void (^)(NSString *error))completion;
+- (void)transcriptionFailedWithError:(NSString *)error;
+- (void)supersedeCaptionTranscription;
 @end
 
 @interface SpliceKitCaptionPanel (ExportPrivate)
 - (void)detectTimelineProperties;
-- (NSString *)textStyleXMLWithID:(NSString *)tsID color:(NSColor *)color isHighlight:(BOOL)highlight;
-- (NSString *)contentPositionParamXML;
 @end
 
-@interface SpliceKitCaptionPanel (WordProgress)
-- (NSMutableString *)buildFCPXMLHeader:(NSString *)projectName totalDuration:(double)totalDuration titleCount:(int *)outTitleCount tsCounter:(int *)outTsCounter;
-- (void)appendFCPXMLFooter:(NSMutableString *)xml;
+// A generation owns its style and immutable segment snapshot until the worker returns.
+@interface SpliceKitCaptionXML : NSObject
+@property (nonatomic, strong) SpliceKitCaptionStyle *style;
+@property (nonatomic, strong) NSArray<SpliceKitCaptionSegment *> *segments;
+@property (nonatomic) int fdNum;
+@property (nonatomic) int fdDen;
+@property (nonatomic) int videoWidth;
+@property (nonatomic) int videoHeight;
+@property (nonatomic) double frameRate;
+- (NSString *)buildSegmentFCPXML;
 - (NSString *)buildWordLevelFCPXML;
 @end
 
-@interface SpliceKitCaptionPanel (WordProgressBasicTitles)
-- (NSString *)segmentTitleXMLForSegment:(SpliceKitCaptionSegment *)seg tsCounter:(int *)tsCounter indent:(NSString *)indent lane:(NSString *)lane;
+@interface SpliceKitCaptionXML (BasicTitles)
+- (NSString *)segmentTitleXMLForSegment:(SpliceKitCaptionSegment *)segment styleIndex:(NSUInteger)index;
 @end
 
 extern NSNotificationName const SpliceKitCaptionDidGenerateNotification;
@@ -143,6 +149,7 @@ extern NSNotificationName const SpliceKitCaptionDidGenerateNotification;
 
 // SpliceKitCaptionPanelModels.m
 NSString *SpliceKitCaption_colorToFCPXML(NSColor *color);
+NSNumber *SpliceKitCaption_number(id value);
 NSString *SpliceKitCaption_escapeXML(NSString *str);
 NSDictionary *SpliceKitCaption_transcriptWordToDictionary(SpliceKitTranscriptWord *word);
 SpliceKitTranscriptWord *SpliceKitCaption_transcriptWordFromDictionary(NSDictionary *dict);
@@ -150,7 +157,6 @@ SpliceKitTranscriptWord *SpliceKitCaption_transcriptWordFromDictionary(NSDiction
 // SpliceKitCaptionPanelExport.m
 long long SpliceKitCaption_durationFrames(double seconds, int fdNum, int fdDen);
 NSString *SpliceKitCaption_durRational(double seconds, int fdNum, int fdDen);
-NSString *SpliceKitCaption_frameRational(long long frames, int fdNum, int fdDen);
 long long SpliceKitCaption_frameCountForSeconds(double seconds, int fdNum, int fdDen, BOOL allowZero);
 
 // SpliceKitCaptionPanelTimelineRuntimeTitles.m
@@ -170,6 +176,7 @@ BOOL SpliceKitCaption_applyGeneratorPositionYOffset(id titleObject, CGFloat yOff
 
 // SpliceKitCaptionPanelPersistence.m
 id SpliceKitCaption_currentSequence(void);
+void SpliceKitCaption_removeLegacyGeneratedState(NSMutableDictionary *captions);
 
 #pragma GCC visibility pop
 
@@ -177,10 +184,13 @@ id SpliceKitCaption_currentSequence(void);
 - (double)captionFrameDurationSeconds;
 - (NSArray<SpliceKitTranscriptWord *> *)normalizedCaptionWordsFromWords:(NSArray<SpliceKitTranscriptWord *> *)words
                                                                  context:(NSString *)context;
+- (NSArray<SpliceKitTranscriptWord *> *)normalizedCaptionWordsFromWords:(NSArray<SpliceKitTranscriptWord *> *)words
+                                                           frameDuration:(double)frameDuration context:(NSString *)context;
 @end
 
 @interface SpliceKitCaptionPanel (TranscriptionMedia)
-- (NSArray *)collectClipInfosForSequence:(id)sequence primaryObject:(id)primaryObject errorMessage:(NSString **)errorMessageOut;
+- (NSArray<NSMutableDictionary *> *)collectClipInfosForSequence:(id)sequence
+    primaryObject:(id)primaryObject errorMessage:(NSString **)errorMessageOut;
 @end
 
 @interface SpliceKitCaptionPanel (Layout)
@@ -209,7 +219,8 @@ id SpliceKitCaption_currentSequence(void);
 @end
 
 @interface SpliceKitCaptionPanel (TimelineRuntimeTitles)
-- (NSDictionary *)addCaptionTitlesDirectlyToTimeline;
+- (NSDictionary *)addCaptionTitlesWithEntries:(NSArray<NSDictionary *> *)entries
+                                       style:(SpliceKitCaptionStyle *)style frame:(CMTime)frame yOffset:(CGFloat)yOffset;
 @end
 
 #endif

@@ -269,6 +269,8 @@ static NSString *SpliceKitURLImportEscapeXML(NSString *input) {
            progress:0.97];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @try {
+        if (job.cancelled) return;
         id clip = nil;
         for (NSInteger attempt = 0; attempt < 12 && !clip; attempt++) {
             clip = [self findClipNamed:job.clipName inEventNamed:job.targetEvent];
@@ -340,10 +342,14 @@ static NSString *SpliceKitURLImportEscapeXML(NSString *input) {
             message = @"Downloaded, imported, and inserted at the playhead.";
         }
         [self finishJob:job success:YES state:SpliceKitURLImportStateCompleted message:message error:nil];
+        } @catch (NSException *exception) {
+            [self failJob:job exception:exception];
+        }
     });
 }
 
 - (void)importJobIntoFinalCut:(SpliceKitURLImportJob *)job mediaInfo:(NSDictionary *)mediaInfo {
+    if (job.cancelled) return;
     [self updateJob:job state:SpliceKitURLImportStateImporting
             message:@"Importing media into Final Cut Pro..."
            progress:0.92];

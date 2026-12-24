@@ -15,43 +15,33 @@
 // only loads once.
 //
 - (void)transcribeTimeline {
-    SpliceKit_log(@"[Transcript] Starting timeline transcription");
+    if (![NSThread isMainThread]) {
+        SpliceKit_executeOnMainThread(^{ [self transcribeTimeline]; });
+        return;
+    }
 
-    dispatch_async(dispatch_get_main_queue(), ^{
-        self.status = SpliceKitTranscriptStatusTranscribing;
-        self.errorMessage = nil;
-        [self updateStatusUI:@"Analyzing timeline..."];
-        self.spinner.hidden = NO;
-        [self.spinner startAnimation:nil];
-        self.progressBar.hidden = NO;
-        self.progressBar.indeterminate = YES;
-        [self.progressBar startAnimation:nil];
-        self.refreshButton.enabled = NO;
-        self.deleteSilencesButton.enabled = NO;
-    });
+    NSObject *job = [self beginTranscriptionWithMessage:@"Analyzing timeline..."];
+    if (!job) return;
 
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        if (self.engine == SpliceKitTranscriptEngineFCPNative || self.engine == SpliceKitTranscriptEngineParakeet) {
-            // FCP Native and Parakeet don't need Apple speech authorization
-            [self performTimelineTranscription];
+    SpliceKitTranscriptEngine engine = self.engine;
+    NSString *model = self.parakeetModelVersion ?: @"v3";
+    BOOL speakers = self.speakerDetectionEnabled;
+    [self runTranscriptionWorkForJob:job work:^{
+        if (engine == SpliceKitTranscriptEngineFCPNative) {
+            [self performFCPNativeTranscriptionForJob:job];
+        } else if (engine == SpliceKitTranscriptEngineParakeet) {
+            [self performParakeetTranscriptionForJob:job model:model speakers:speakers];
         } else {
-            [self requestSpeechAuthorizationWithCompletion:^(BOOL authorized) {
+            [self requestSpeechAuthorizationForJob:job completion:^(BOOL authorized) {
                 if (!authorized) {
-                    // Framework not loaded vs. permission denied are different problems
-                    Class srClass = objc_getClass("SFSpeechRecognizer");
-                    if (!srClass) {
-                        [self setErrorState:@"Apple Speech framework not available. "
-                                            "Use Parakeet or FCP Native engine instead."];
-                    } else {
-                        [self setErrorState:@"Apple Speech not authorized. "
-                                            "Use Parakeet or FCP Native engine instead."];
-                    }
+                    [self failTranscriptionForJob:job error:@"Apple Speech unavailable or not authorized. "
+                                                             "Use Parakeet or FCP Native instead."];
                     return;
                 }
-                [self performTimelineTranscription];
+                [self performAppleSpeechTranscriptionForJob:job speakers:speakers];
             }];
         }
-    });
+    }];
 }
 
 // Walks the spine (primary storyline) and also pulls in anchoredItems from each
@@ -355,16 +345,6 @@
     return [clipInfos copy];
 }
 
-- (void)performTimelineTranscription {
-    if (self.engine == SpliceKitTranscriptEngineFCPNative) {
-        [self performFCPNativeTranscription];
-    } else if (self.engine == SpliceKitTranscriptEngineParakeet) {
-        [self performParakeetTranscription];
-    } else {
-        [self performAppleSpeechTranscription];
-    }
-}
-
 - (id)transcriptAssetCandidateForClipInfo:(NSDictionary *)clipInfo assetsSelector:(SEL)assetsSel {
     id candidate = clipInfo[@"timelineObject"] ?: clipInfo[@"mediaObject"];
     if (![candidate respondsToSelector:assetsSel]) {
@@ -396,6 +376,115 @@
     }
 
     return nil;
+}
+
+@end
+
+@implementation SpliceKitTranscriptPanel (TranscriptionJobs)
+
+- (NSObject *)beginTranscriptionWithMessage:(NSString *)message {
+    if (self.transcriptionJob) return nil;
+    NSObject *job = [NSObject new];
+    self.transcriptionJob = job;
+    @try {
+        id sequence = [self currentSequence];
+        self.transcriptionSequence = sequence;
+        self.transcriptionHadSequence = sequence != nil;
+        self.status = SpliceKitTranscriptStatusTranscribing;
+        self.errorMessage = nil;
+        self.completedTranscriptions = 0;
+        self.totalTranscriptions = 0;
+        BOOL hadWords = self.mutableWords.count > 0;
+        @synchronized (self.mutableWords) {
+            [self.mutableWords removeAllObjects];
+        }
+        [self.mutableSilences removeAllObjects];
+        if (hadWords && self.textView) [self rebuildTextView];
+        self.fullText = nil;
+        [self updateStatusUI:message];
+        self.spinner.hidden = NO;
+        [self.spinner startAnimation:nil];
+        self.progressBar.hidden = NO;
+        self.progressBar.indeterminate = YES;
+        [self.progressBar startAnimation:nil];
+        self.refreshButton.enabled = NO;
+        self.deleteSilencesButton.enabled = NO;
+        return job;
+    } @catch (NSException *e) {
+        [self failTranscriptionForJob:job error:e.reason];
+        return nil;
+    }
+}
+
+- (void)runTranscriptionWorkForJob:(NSObject *)job work:(dispatch_block_t)work {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @try {
+            work();
+        } @catch (NSException *e) {
+            [self failTranscriptionForJob:job error:e.reason];
+        }
+    });
+}
+
+- (void)enqueueTranscriptionUpdateForJob:(NSObject *)job update:(dispatch_block_t)update {
+    SpliceKit_executeOnMainThreadAsync(^{
+        if (self.transcriptionJob != job) return;
+        @try {
+            update();
+        } @catch (NSException *e) {
+            [self setErrorState:e.reason ?: e.name];
+        }
+    });
+}
+
+- (void)failTranscriptionForJob:(NSObject *)job error:(NSString *)error {
+    [self enqueueTranscriptionUpdateForJob:job update:^{
+        [self setErrorState:error ?: @"Transcription failed"];
+    }];
+}
+
+- (void)finishTranscriptionForJob:(NSObject *)job
+                           words:(NSArray<SpliceKitTranscriptWord *> *)words
+                      engineName:(NSString *)engineName
+                       startTime:(NSDate *)startTime
+                       clipCount:(NSUInteger)clipCount {
+    [self enqueueTranscriptionUpdateForJob:job update:^{
+        id sequence = [self currentSequence];
+        if (self.transcriptionSequence != sequence || (self.transcriptionHadSequence && !sequence)) {
+            [self setErrorState:@"Project changed during transcription. Open the project and transcribe again."];
+            return;
+        }
+        @synchronized (self.mutableWords) {
+            if (words) [self.mutableWords setArray:words];
+            [self.mutableWords sortUsingComparator:^NSComparisonResult(SpliceKitTranscriptWord *a, SpliceKitTranscriptWord *b) {
+                if (a.startTime < b.startTime) return NSOrderedAscending;
+                if (a.startTime > b.startTime) return NSOrderedDescending;
+                return NSOrderedSame;
+            }];
+            for (NSUInteger i = 0; i < self.mutableWords.count; i++) {
+                self.mutableWords[i].wordIndex = i;
+            }
+        }
+
+        [self detectSilences];
+        [self assignSpeakers];
+        self.status = SpliceKitTranscriptStatusReady;
+        [self rebuildTextView];
+        [self startPlayheadTimer];
+        [self stopTranscriptionProgress];
+
+        NSUInteger wordCount = self.mutableWords.count, silenceCount = self.mutableSilences.count;
+        self.deleteSilencesButton.enabled = silenceCount > 0;
+        NSString *label = engineName ? [NSString stringWithFormat:@" (%@)", engineName] : @"";
+        [self updateStatusUI:[NSString stringWithFormat:@"%lu words, %lu pauses%@",
+            (unsigned long)wordCount, (unsigned long)silenceCount, label]];
+        if (startTime) {
+            SpliceKitTranscriptDiag_logSummary(engineName, -startTime.timeIntervalSinceNow,
+                                               wordCount, silenceCount, clipCount, nil);
+        }
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"SpliceKitTranscriptDidComplete" object:self];
+        self.transcriptionJob = nil;
+    }];
 }
 
 @end

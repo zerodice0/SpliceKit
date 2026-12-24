@@ -207,36 +207,22 @@
 
 - (void)executeNaturalLanguage:(NSString *)query
                     completion:(void(^)(NSArray<NSDictionary *> *actions, NSString *error))completion {
+    void (^fail)(NSString *) = ^(NSString *error) { completion(nil, error); };
+    FCPPaletteRunAIWorker(^{
+        NSDate *totalStart = [NSDate date];
+        SpliceKit_log(@"[AppleAI] Starting query: \"%@\"", query);
+        NSDictionary *timelineCtx = [self getTimelineContext];
+        NSString *swiftScript = [self buildSwiftScript:query timelineContext:timelineCtx];
 
-    NSDate *totalStart = [NSDate date];
-    SpliceKit_log(@"[AppleAI] ═══ Starting query: \"%@\" ═══", query);
+        NSString *scriptPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"splicekit_ai.swift"];
+        NSError *writeError = nil;
+        if (![swiftScript writeToFile:scriptPath atomically:YES encoding:NSUTF8StringEncoding error:&writeError]) {
+            SpliceKit_executeOnMainThreadAsync(^{
+                fail(writeError.localizedDescription ?: @"Failed to write the AI script");
+            });
+            return;
+        }
 
-    // Fetch timeline context (duration, fps, clip count) for the LLM
-    NSDate *phaseStart = [NSDate date];
-    NSDictionary *timelineCtx = [self getTimelineContext];
-    SpliceKit_log(@"[AppleAI] Timeline context: %.1fs | clips=%@ duration=%@s",
-                  -[phaseStart timeIntervalSinceNow],
-                  timelineCtx[@"clipCount"] ?: @"?",
-                  timelineCtx[@"durationSeconds"] ?: @"?");
-
-    // Build a Swift script that uses FoundationModels (Apple Intelligence)
-    phaseStart = [NSDate date];
-    NSString *swiftScript = [self buildSwiftScript:query timelineContext:timelineCtx];
-    SpliceKit_log(@"[AppleAI] Script built: %.3fs (%lu bytes)", -[phaseStart timeIntervalSinceNow], (unsigned long)swiftScript.length);
-
-    // Write script to temp file
-    NSString *scriptPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"splicekit_ai.swift"];
-    NSError *writeError = nil;
-    [swiftScript writeToFile:scriptPath atomically:YES encoding:NSUTF8StringEncoding error:&writeError];
-    if (writeError) {
-        SpliceKit_log(@"[AppleAI] Failed to write script: %@", writeError.localizedDescription);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            completion(nil, [NSString stringWithFormat:@"Failed to write script: %@", writeError.localizedDescription]);
-        });
-        return;
-    }
-
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDate *swiftStart = [NSDate date];
         NSTask *task = [[NSTask alloc] init];
         task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/swift"];
@@ -248,87 +234,73 @@
         task.standardError = errorPipe;
 
         NSError *launchError = nil;
-        [task launchAndReturnError:&launchError];
-        if (launchError) {
-            SpliceKit_log(@"[AppleAI] Failed to launch swift: %@", launchError.localizedDescription);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(nil, [NSString stringWithFormat:@"Failed to launch AI: %@", launchError.localizedDescription]);
+        if (![task launchAndReturnError:&launchError]) {
+            SpliceKit_executeOnMainThreadAsync(^{
+                fail(launchError.localizedDescription ?: @"Failed to launch AI");
             });
             return;
         }
 
-        SpliceKit_log(@"[AppleAI] Swift process launched, waiting for response...");
-        [task waitUntilExit];
-        NSTimeInterval swiftElapsed = -[swiftStart timeIntervalSinceNow];
+        NSData *outputData = nil, *errorData = nil;
+        NSString *readError = FCPPaletteReadTaskOutput(task, outputPipe, errorPipe, &outputData, &errorData);
+        if (readError) {
+            SpliceKit_executeOnMainThreadAsync(^{ fail(readError); });
+            return;
+        }
 
-        NSData *outputData = [outputPipe.fileHandleForReading readDataToEndOfFile];
-        NSData *errorData = [errorPipe.fileHandleForReading readDataToEndOfFile];
-        NSString *output = [[NSString alloc] initWithData:outputData encoding:NSUTF8StringEncoding];
-        NSString *errorOutput = [[NSString alloc] initWithData:errorData encoding:NSUTF8StringEncoding];
-
-        SpliceKit_log(@"[AppleAI] Swift process exited: status=%d, elapsed=%.1fs, output=%lu bytes, stderr=%lu bytes",
-                      task.terminationStatus, swiftElapsed,
+        BOOL scriptFailed = task.terminationStatus != 0;
+        SpliceKit_log(@"[AppleAI] Swift exited: status=%d, elapsed=%.1fs, output=%lu bytes, stderr=%lu bytes",
+                      task.terminationStatus, -[swiftStart timeIntervalSinceNow],
                       (unsigned long)outputData.length, (unsigned long)errorData.length);
 
-        if (task.terminationStatus != 0) {
-            // If FoundationModels isn't available, fall back to keyword matching
-            SpliceKit_log(@"[AppleAI] Script failed (status %d): %@", task.terminationStatus, errorOutput);
-            NSArray *fallback = [self keywordFallback:query];
-            NSTimeInterval totalElapsed = -[totalStart timeIntervalSinceNow];
-            SpliceKit_log(@"[AppleAI] ═══ Done: %.1fs total | fallback=%lu actions | FAILED ═══",
-                          totalElapsed, (unsigned long)fallback.count);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (fallback.count > 0) {
-                    completion(fallback, nil);
-                } else {
-                    completion(nil, @"Apple Intelligence not available. Try a more specific command name.");
+        NSString *output = nil;
+        id parsed = nil;
+        if (scriptFailed) {
+            NSString *diagnostic = errorData.length ? [[NSString alloc] initWithData:errorData encoding:NSUTF8StringEncoding] : nil;
+            SpliceKit_log(@"[AppleAI] Script failed: %@", diagnostic);
+        } else if (outputData.length) {
+            output = [[NSString alloc] initWithData:outputData encoding:NSUTF8StringEncoding];
+            output = [output stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (output.length) {
+                NSRange start = [output rangeOfString:@"["];
+                NSRange end = [output rangeOfString:@"]" options:NSBackwardsSearch];
+                if (![output hasPrefix:@"{"] && start.location != NSNotFound &&
+                    end.location != NSNotFound && end.location >= start.location) {
+                    output = [output substringWithRange:NSMakeRange(start.location, end.location - start.location + 1)];
                 }
-            });
-            return;
-        }
-
-        // Parse JSON output
-        NSDate *parseStart = [NSDate date];
-        output = [output stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-
-        // Extract JSON from output (may have extra text around it)
-        NSRange jsonStart = [output rangeOfString:@"["];
-        NSRange jsonEnd = [output rangeOfString:@"]" options:NSBackwardsSearch];
-        if (jsonStart.location != NSNotFound && jsonEnd.location != NSNotFound) {
-            NSRange jsonRange = NSMakeRange(jsonStart.location,
-                                            jsonEnd.location - jsonStart.location + 1);
-            output = [output substringWithRange:jsonRange];
-        }
-
-        NSError *jsonError = nil;
-        id parsed = [NSJSONSerialization JSONObjectWithData:[output dataUsingEncoding:NSUTF8StringEncoding]
-                                                    options:0 error:&jsonError];
-        NSTimeInterval parseElapsed = -[parseStart timeIntervalSinceNow];
-
-        dispatch_async(dispatch_get_main_queue(), ^{
-            NSTimeInterval totalElapsed = -[totalStart timeIntervalSinceNow];
-            if (jsonError || ![parsed isKindOfClass:[NSArray class]]) {
-                // Try keyword fallback
-                SpliceKit_log(@"[AppleAI] JSON parse failed (%.3fs): %@", parseElapsed, jsonError ?: @"not an array");
-                NSArray *fallback = [self keywordFallback:query];
-                SpliceKit_log(@"[AppleAI] ═══ Done: %.1fs total (swift=%.1fs parse=%.3fs) | fallback=%lu actions ═══",
-                              totalElapsed, swiftElapsed, parseElapsed, (unsigned long)fallback.count);
-                if (fallback.count > 0) {
-                    completion(fallback, nil);
-                } else if ([parsed isKindOfClass:[NSDictionary class]] && parsed[@"error"]) {
-                    completion(nil, parsed[@"error"]);
-                } else {
-                    completion(nil, [NSString stringWithFormat:@"Could not parse AI response: %@",
-                                    output.length > 100 ? [output substringToIndex:100] : output]);
-                }
-                return;
+                NSData *jsonData = [output dataUsingEncoding:NSUTF8StringEncoding];
+                if (jsonData.length) parsed = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil];
             }
-            NSArray *corrected = [self postProcessActions:parsed query:query];
-            SpliceKit_log(@"[AppleAI] ═══ Done: %.1fs total (swift=%.1fs parse=%.3fs) | %lu action(s) ═══",
-                          totalElapsed, swiftElapsed, parseElapsed, (unsigned long)corrected.count);
-            completion(corrected, nil);
+        }
+
+        SpliceKit_executeOnMainThreadAsync(^{
+            NSArray *actions = nil;
+            NSString *error = nil;
+            @try {
+                if ([parsed isKindOfClass:[NSArray class]]) {
+                    actions = [self postProcessActions:parsed query:query];
+                } else {
+                    actions = [self keywordFallback:query];
+                    if (!actions.count) {
+                        if (scriptFailed) {
+                            error = @"Apple Intelligence not available. Try a more specific command name.";
+                        } else if ([parsed isKindOfClass:[NSDictionary class]]) {
+                            error = SpliceKit_jsonString(parsed[@"error"]);
+                        }
+                        if (!error) {
+                            error = [NSString stringWithFormat:@"Could not parse AI response: %@",
+                                output.length ? [output substringToIndex:MIN(output.length, 100)] : @"no UTF-8 response"];
+                        }
+                    }
+                }
+            } @catch (NSException *e) {
+                error = e.reason ?: e.name;
+            }
+            SpliceKit_log(@"[AppleAI] Done: %.1fs | %lu action(s) | %@",
+                          -[totalStart timeIntervalSinceNow], (unsigned long)actions.count, error ?: @"ok");
+            completion(error ? nil : actions, error);
         });
-    });
+    }, fail);
 }
 
 - (NSString *)buildSwiftScript:(NSString *)query timelineContext:(NSDictionary *)ctx {

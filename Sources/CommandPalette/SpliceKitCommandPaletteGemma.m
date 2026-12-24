@@ -8,8 +8,8 @@
 @implementation SpliceKitCommandPalette (Gemma)
 
 - (void)updateGemmaStatus:(NSString *)status {
-    self.gemmaCurrentTask = status;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    SpliceKit_executeOnMainThreadAsync(^{
+        self.gemmaCurrentTask = status;
         if (self.aiLoading && self.aiEngine == SpliceKitAIEngineGemma4) {
             self.statusLabel.stringValue = status;
             // Also refresh the AI loading row in the table view
@@ -64,7 +64,8 @@ static NSString * const kGemmaSystemPrompt =
     // Check for repeat pattern first (faster than multi-turn LLM loop)
     if ([self handleRepeatPatternIfNeeded:query completion:completion]) return;
 
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    FCPPaletteRunAIWorker(^{
+        self.gemmaCancelled = NO;
         NSDate *totalStart = [NSDate date];
         SpliceKit_log(@"[Gemma] ═══ Starting query: \"%@\" ═══", query);
 
@@ -76,9 +77,7 @@ static NSString * const kGemmaSystemPrompt =
             NSString *startErr = [self autoStartMLXServer];
             if (startErr) {
                 SpliceKit_log(@"[Gemma] Auto-start failed (%.1fs): %@", -[phaseStart timeIntervalSinceNow], startErr);
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    completion(nil, startErr);
-                });
+                SpliceKit_executeOnMainThreadAsync(^{ completion(nil, startErr); });
                 return;
             }
         }
@@ -106,12 +105,11 @@ static NSString * const kGemmaSystemPrompt =
         }
 
         // 4. Init conversation
-        self.gemmaMessages = [NSMutableArray arrayWithArray:@[
+        NSMutableArray *messages = [NSMutableArray arrayWithArray:@[
             @{@"role": @"system", @"content": systemMsg},
             @{@"role": @"user", @"content": query}
         ]];
-        self.gemmaIterationCount = 0;
-        self.gemmaCancelled = NO;
+        NSInteger iterationCount = 0;
 
         // 5. Build tool schema
         NSArray *tools = [self buildGemmaToolSchema];
@@ -124,80 +122,93 @@ static NSString * const kGemmaSystemPrompt =
         NSTimeInterval totalLLMTime = 0;
         NSTimeInterval totalToolTime = 0;
 
-        while (self.gemmaIterationCount < self.gemmaMaxIterations && !self.gemmaCancelled) {
-            self.gemmaIterationCount++;
-            [self updateGemmaStatus:[NSString stringWithFormat:@"Thinking... (step %ld) — Esc to stop", (long)self.gemmaIterationCount]];
+        while (iterationCount < self.gemmaMaxIterations && !self.gemmaCancelled) {
+            iterationCount++;
+            [self updateGemmaStatus:[NSString stringWithFormat:@"Thinking... (step %ld) — Esc to stop", (long)iterationCount]];
 
             SpliceKit_log(@"[Gemma] ─── Step %ld: calling LLM (%lu messages) ───",
-                          (long)self.gemmaIterationCount, (unsigned long)self.gemmaMessages.count);
+                          (long)iterationCount, (unsigned long)messages.count);
             NSDate *llmStart = [NSDate date];
-            NSDictionary *response = [self gemmaCallMLX:self.gemmaMessages tools:tools];
+            NSDictionary *response = [self gemmaCallMLX:messages tools:tools];
             NSTimeInterval llmElapsed = -[llmStart timeIntervalSinceNow];
             totalLLMTime += llmElapsed;
 
-            if (response[@"error"]) {
+            id error = response[@"error"];
+            if (error && error != NSNull.null) {
+                finalError = SpliceKit_jsonString(error) ?:
+                    ([error isKindOfClass:[NSDictionary class]] ? SpliceKit_jsonString(error[@"message"]) : nil) ?:
+                    @"The model returned an error";
                 SpliceKit_log(@"[Gemma] Step %ld: LLM error after %.1fs: %@",
-                              (long)self.gemmaIterationCount, llmElapsed, response[@"error"]);
-                finalError = response[@"error"];
+                              (long)iterationCount, llmElapsed, finalError);
                 break;
             }
 
-            // Extract choices[0].message
             NSArray *choices = response[@"choices"];
-            if (!choices || choices.count == 0) {
-                finalError = @"Empty response from model";
-                SpliceKit_log(@"[Gemma] Step %ld: empty choices array", (long)self.gemmaIterationCount);
+            if (![choices isKindOfClass:[NSArray class]] || choices.count == 0) {
+                finalError = @"Missing or invalid choices in model response";
                 break;
             }
-            NSDictionary *message = choices[0][@"message"];
-            if (!message) {
-                finalError = @"No message in response";
+            NSDictionary *choice = choices.firstObject;
+            NSDictionary *message = [choice isKindOfClass:[NSDictionary class]] ? choice[@"message"] : nil;
+            if (![message isKindOfClass:[NSDictionary class]]) {
+                finalError = @"Missing or invalid message in model response";
                 break;
             }
 
-            NSString *finishReason = choices[0][@"finish_reason"] ?: @"?";
-            NSArray *toolCalls = message[@"tool_calls"];
+            NSString *finishReason = SpliceKit_jsonString(choice[@"finish_reason"]) ?: @"?";
+            id rawCalls = message[@"tool_calls"];
+            NSArray *toolCalls = nil;
+            if (rawCalls && rawCalls != NSNull.null) {
+                if (![rawCalls isKindOfClass:[NSArray class]]) {
+                    finalError = @"Invalid tool_calls in model response";
+                    break;
+                }
+                toolCalls = rawCalls;
+            }
 
-            // If no tool calls, the model is done — extract text response
-            if (!toolCalls || toolCalls.count == 0) {
-                finalSummary = message[@"content"] ?: @"Done.";
+            if (!toolCalls.count) {
+                id content = message[@"content"];
+                finalSummary = SpliceKit_jsonString(content);
+                if (!content || content == NSNull.null) finalSummary = @"Done.";
+                if (!finalSummary) finalError = @"Invalid content in model response";
                 SpliceKit_log(@"[Gemma] Step %ld: text response (finish=%@): %@",
-                              (long)self.gemmaIterationCount, finishReason,
+                              (long)iterationCount, finishReason,
                               finalSummary.length > 200 ? [finalSummary substringToIndex:200] : finalSummary);
                 break;
             }
 
             SpliceKit_log(@"[Gemma] Step %ld: %lu tool call(s) (finish=%@, LLM=%.1fs)",
-                          (long)self.gemmaIterationCount, (unsigned long)toolCalls.count, finishReason, llmElapsed);
+                          (long)iterationCount, (unsigned long)toolCalls.count, finishReason, llmElapsed);
 
-            // Append assistant message (with tool_calls) to conversation
-            [self.gemmaMessages addObject:message];
+            [messages addObject:message];
 
             // Execute each tool call
             for (NSDictionary *toolCall in toolCalls) {
                 if (self.gemmaCancelled) break;
 
-                NSDictionary *function = toolCall[@"function"];
-                NSString *toolName = function[@"name"];
-                NSString *toolCallId = toolCall[@"id"] ?: [[NSUUID UUID] UUIDString];
+                NSDictionary *function = [toolCall isKindOfClass:[NSDictionary class]] ? toolCall[@"function"] : nil;
+                NSString *toolName = [function isKindOfClass:[NSDictionary class]] ? SpliceKit_jsonString(function[@"name"]) : nil;
+                if (!toolName.length) {
+                    finalError = @"Invalid tool call in model response";
+                    break;
+                }
+                NSString *toolCallId = SpliceKit_jsonString(toolCall[@"id"]);
+                if (!toolCallId.length) toolCallId = NSUUID.UUID.UUIDString;
 
-                // Parse arguments (may be string or dict)
-                NSDictionary *args = nil;
-                id argsRaw = function[@"arguments"];
-                if ([argsRaw isKindOfClass:[NSString class]]) {
-                    NSData *argsData = [(NSString *)argsRaw dataUsingEncoding:NSUTF8StringEncoding];
-                    if (argsData) {
-                        args = [NSJSONSerialization JSONObjectWithData:argsData options:0 error:nil];
-                    }
-                } else if ([argsRaw isKindOfClass:[NSDictionary class]]) {
-                    args = argsRaw;
+                id args = function[@"arguments"] ?: @{};
+                if (args == NSNull.null || [args isEqual:@""]) args = @{};
+                if ([args isKindOfClass:[NSString class]]) {
+                    NSData *data = [args dataUsingEncoding:NSUTF8StringEncoding];
+                    args = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
                 }
 
                 [self updateGemmaStatus:[NSString stringWithFormat:@"Calling %@...", toolName]];
                 totalToolCalls++;
 
                 NSDate *toolStart = [NSDate date];
-                NSDictionary *toolResult = [self gemmaExecuteTool:toolName arguments:args];
+                NSDictionary *toolResult = [args isKindOfClass:[NSDictionary class]]
+                    ? [self gemmaExecuteTool:toolName arguments:args]
+                    : @{@"error": @"Tool arguments must be a JSON object"};
                 NSTimeInterval toolElapsed = -[toolStart timeIntervalSinceNow];
                 totalToolTime += toolElapsed;
 
@@ -206,14 +217,10 @@ static NSString * const kGemmaSystemPrompt =
                               (long)totalToolCalls, toolName, args ?: @{}, toolElapsed,
                               toolHadError ? [NSString stringWithFormat:@"ERROR: %@", toolResult[@"error"]] : @"ok");
 
-                // Serialize result for the model
-                NSString *resultStr = nil;
-                NSData *resultData = [NSJSONSerialization dataWithJSONObject:toolResult options:0 error:nil];
-                if (resultData) {
-                    resultStr = [[NSString alloc] initWithData:resultData encoding:NSUTF8StringEncoding];
-                } else {
-                    resultStr = [toolResult description];
-                }
+                NSData *resultData = [NSJSONSerialization isValidJSONObject:toolResult]
+                    ? [NSJSONSerialization dataWithJSONObject:toolResult options:0 error:nil] : nil;
+                NSString *resultStr = resultData ? [[NSString alloc] initWithData:resultData encoding:NSUTF8StringEncoding] : nil;
+                if (!resultStr) resultStr = @"{\"error\":\"Tool result could not be serialized as JSON\"}";
 
                 // Truncate very large results to stay within context
                 if (resultStr.length > 8000) {
@@ -222,31 +229,29 @@ static NSString * const kGemmaSystemPrompt =
                 }
 
                 // Append tool result message
-                [self.gemmaMessages addObject:@{
+                [messages addObject:@{
                     @"role": @"tool",
                     @"tool_call_id": toolCallId,
                     @"content": resultStr
                 }];
             }
+            if (finalError) break;
         }
 
         if (self.gemmaCancelled) {
             finalError = @"Cancelled";
         } else if (!finalSummary && !finalError) {
-            finalSummary = [NSString stringWithFormat:@"Completed %ld steps (max iterations reached)",
-                           (long)self.gemmaIterationCount];
+            finalSummary = [NSString stringWithFormat:@"Completed %ld steps (max iterations reached)", (long)iterationCount];
         }
 
         NSTimeInterval totalElapsed = -[totalStart timeIntervalSinceNow];
         SpliceKit_log(@"[Gemma] ═══ Done: %.1fs total | %ld steps | %ld tool calls | LLM=%.1fs Tool=%.1fs | %@ ═══",
-                      totalElapsed, (long)self.gemmaIterationCount, (long)totalToolCalls,
+                      totalElapsed, (long)iterationCount, (long)totalToolCalls,
                       totalLLMTime, totalToolTime,
                       finalError ? [NSString stringWithFormat:@"ERROR: %@", finalError] : @"OK");
 
-        dispatch_async(dispatch_get_main_queue(), ^{
-            completion(finalSummary, finalError);
-        });
-    });
+        SpliceKit_executeOnMainThreadAsync(^{ completion(finalSummary, finalError); });
+    }, ^(NSString *error) { completion(nil, error); });
 }
 
 @end

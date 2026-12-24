@@ -63,96 +63,45 @@ SpliceKit_CMTimeRange SpliceKit_clipRangeForItem(id item) {
     return clipRange;
 }
 
-NSString *SpliceKit_assemblyMediaURLForClip(SpliceKit_BrowserClipLookup *lookup, id clip, BOOL *timedOut) {
-    if (timedOut) *timedOut = NO;
+NSString *SpliceKit_assemblyMediaURLForClip(SpliceKit_BrowserClipLookup *lookup, id clip) {
+    NSProcessInfo *clock = NSProcessInfo.processInfo;
+    if (clock.systemUptime >= lookup->deadline) lookup->stopped = YES;
+    if (lookup->stopped) return nil;
     if (!clip) return @"";
-    if (!lookup->urlsByClip) {
-        lookup->urlsByClip = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsObjectPointerPersonality
-                                                  valueOptions:NSPointerFunctionsStrongMemory];
-    }
 
-    NSString *mediaURL = [lookup->urlsByClip objectForKey:clip];
-    if (!mediaURL) {
-        BOOL lookupTimedOut = NO;
-        mediaURL = SpliceKit_getMediaURLForClipWithTimeoutStatus(clip, &lookupTimedOut) ?: @"";
-        if (lookupTimedOut) {
-            if (timedOut) *timedOut = YES;
-        } else {
-            [lookup->urlsByClip setObject:mediaURL forKey:clip];
-        }
-    }
-    return mediaURL;
+    id cached = [lookup->urlsByClip objectForKey:clip];
+    if (cached) return cached == NSNull.null ? nil : cached;
+
+    BOOL timedOut = NO;
+    NSString *mediaURL = SpliceKit_getMediaURLForClipWithTimeoutStatus(clip, &timedOut) ?: @"";
+    if (clock.systemUptime >= lookup->deadline) lookup->stopped = YES;
+    [lookup->urlsByClip setObject:timedOut ? NSNull.null : (id)mediaURL forKey:clip];
+    return timedOut || lookup->stopped ? nil : mediaURL;
 }
 
 id SpliceKit_findBrowserClipMatchingMediaURL(SpliceKit_BrowserClipLookup *lookup,
-                                                       NSString *mediaURL, NSString *fallbackName) {
-    BOOL requireURLMatch = mediaURL.length > 0;
-    if (!requireURLMatch && fallbackName.length == 0) return nil;
-
-    if (!lookup->clips) {
-        NSMutableArray *clips = [NSMutableArray array];
-        id libs = SpliceKit_activeLibraries();
-        if ([libs isKindOfClass:[NSArray class]]) {
-            SEL eventsSel = NSSelectorFromString(@"events");
-            for (id library in (NSArray *)libs) {
-                if (![library respondsToSelector:eventsSel]) continue;
-                id events = ((id (*)(id, SEL))objc_msgSend)(library, eventsSel);
-                if (![events isKindOfClass:[NSArray class]]) continue;
-                for (id event in (NSArray *)events) {
-                    [clips addObjectsFromArray:SpliceKit_copyBrowserClipsForEvent(event)];
-                }
-            }
+                                             NSString *mediaURL, NSString *fallbackName) {
+    if (mediaURL.length > 0) {
+        id match = lookup->firstClipByURL[mediaURL];
+        if (match) return match;
+        while (!lookup->stopped && lookup->nextURLIndex < lookup->clips.count) {
+            id clip = lookup->clips[lookup->nextURLIndex++][@"clip"];
+            NSString *url = SpliceKit_assemblyMediaURLForClip(lookup, clip);
+            if (url.length && !lookup->firstClipByURL[url]) lookup->firstClipByURL[url] = clip;
+            if ([url isEqualToString:mediaURL]) return clip;
         }
-        lookup->clips = clips;
+        return nil;
     }
-
-    if (requireURLMatch) {
-        if (!lookup->firstIndexByURL) lookup->firstIndexByURL = [NSMutableDictionary dictionary];
-        NSNumber *match = lookup->firstIndexByURL[mediaURL];
-        NSUInteger matchIndex = match ? match.unsignedIntegerValue : NSNotFound;
-        NSUInteger retryIndex = lookup->pendingURLIndexes ? lookup->pendingURLIndexes.firstIndex : NSNotFound;
-
-        // Retry earlier timeouts before returning a known match or extending the index.
-        while (retryIndex < matchIndex ||
-               (matchIndex == NSNotFound && lookup->nextURLIndex < lookup->clips.count)) {
-            BOOL retry = retryIndex < matchIndex;
-            NSUInteger index;
-            if (retry) {
-                index = retryIndex;
-                retryIndex = [lookup->pendingURLIndexes indexGreaterThanIndex:index];
-            } else {
-                index = lookup->nextURLIndex++;
-            }
-
-            id clip = lookup->clips[index];
-            BOOL timedOut = NO;
-            NSString *clipURL = SpliceKit_assemblyMediaURLForClip(lookup, clip, &timedOut);
-            if (timedOut) {
-                if (!retry) {
-                    if (!lookup->pendingURLIndexes) lookup->pendingURLIndexes = [NSMutableIndexSet indexSet];
-                    [lookup->pendingURLIndexes addIndex:index];
-                }
-                continue;
-            }
-
-            if (retry) [lookup->pendingURLIndexes removeIndex:index];
-            if (clipURL.length == 0) continue;
-            NSNumber *firstIndex = lookup->firstIndexByURL[clipURL];
-            if (!firstIndex || index < firstIndex.unsignedIntegerValue) lookup->firstIndexByURL[clipURL] = @(index);
-            if ([clipURL isEqualToString:mediaURL]) return clip;
-        }
-        return match ? lookup->clips[matchIndex] : nil;
-    }
-
-    NSString *lowerFallback = [fallbackName lowercaseString];
-    for (id clip in lookup->clips) {
-        NSString *clipName = SpliceKit_displayNameForItem(clip);
-        if (clipName.length > 0 && [[clipName lowercaseString] containsString:lowerFallback]) return clip;
+    if (fallbackName.length == 0) return nil;
+    for (NSDictionary *entry in lookup->clips) {
+        id clip = entry[@"clip"];
+        if ([lookup->urlsByClip objectForKey:clip] != NSNull.null &&
+            [entry[@"name"] localizedCaseInsensitiveContainsString:fallbackName]) return clip;
     }
     return nil;
 }
 
-id SpliceKit_normalizeSourceObjectForInsertion(id sourceObject, SpliceKit_BrowserClipLookup *lookup) {
+id SpliceKit_assemblyOrganizerItem(id sourceObject) {
     if (!sourceObject) return nil;
 
     SEL mediaRangeSel = NSSelectorFromString(@"mediaRange");
@@ -187,15 +136,5 @@ id SpliceKit_normalizeSourceObjectForInsertion(id sourceObject, SpliceKit_Browse
         } @catch (NSException *e) {}
     }
 
-    // Last resort: find the matching browser clip by media URL or display name.
-    NSString *normMediaURL = SpliceKit_assemblyMediaURLForClip(lookup, sourceObject, NULL);
-    NSString *normDisplayName = SpliceKit_displayNameForItem(sourceObject);
-    id browserClip = SpliceKit_findBrowserClipMatchingMediaURL(lookup, normMediaURL, normDisplayName);
-    if (!browserClip && normMediaURL.length > 0 && normDisplayName.length > 0) {
-        // URL didn't match (media may be wrapped in a browser sequence). Try name only.
-        browserClip = SpliceKit_findBrowserClipMatchingMediaURL(lookup, nil, normDisplayName);
-    }
-    if (browserClip) return browserClip;
-
-    return sourceObject;
+    return nil;
 }

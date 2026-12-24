@@ -34,6 +34,7 @@ SPLICEKIT_BRAW_EXTERN_C void SpliceKitBRAW_SetRAWSettingsForPath(CFStringRef pat
     NSDictionary *settings = (__bridge NSDictionary *)settingsRef;
     NSDictionary *sanitized = [settings isKindOfClass:[NSDictionary class]] ? [settings copy] : nil;
 
+    // Each decode reads fresh settings; a slider change does not need to reopen the SDK clip.
     [SpliceKitBRAWRAWSettingsLock() lock];
     if (sanitized.count > 0) {
         SpliceKitBRAWRAWSettingsMap()[path] = sanitized;
@@ -45,17 +46,6 @@ SPLICEKIT_BRAW_EXTERN_C void SpliceKitBRAW_SetRAWSettingsForPath(CFStringRef pat
     SpliceKitBRAWTrace([NSString stringWithFormat:@"[raw-settings-cache] %@ %@",
                         sanitized.count > 0 ? @"store" : @"clear",
                         path]);
-
-    // DELIBERATELY do NOT invalidate the cached host BRAW SDK clip entry on
-    // settings changes. The decode path reads fresh settings per frame via
-    // SpliceKitBRAW_CopyRAWSettingsForPath and applies them through
-    // -[…ProcessingAttributes] passed to CreateJobDecodeAndProcessFrame. The
-    // SDK clip handle's state doesn't depend on the settings, so tearing it
-    // down forces an expensive reopen (file open + Metal pipeline rebuild)
-    // for every slider tick. Was causing visibly slow updates and the
-    // [host-decode] released/opened/invalidated log spam during HUD drags.
-    //
-    // (void)SpliceKitBRAWHostInvalidateEntry(path);  // intentionally disabled
 }
 
 SPLICEKIT_BRAW_EXTERN_C CFDictionaryRef SpliceKitBRAW_CopyRAWSettingsForPath(CFStringRef pathRef) {

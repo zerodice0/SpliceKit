@@ -21,7 +21,6 @@ typedef struct {
 } SpliceKit_BeatTrimOptions;
 
 typedef struct {
-    id timeline;
     id sequence;
     NSDictionary *sourceEntry;
     id sourceItem;

@@ -18,30 +18,18 @@ static id SKIPIntrinsicEffectIfSupported(id effectStack, NSString *effectID, BOO
     if (!effectStack || effectID.length == 0) return nil;
     SEL selector = NSSelectorFromString(@"intrinsicEffectWithID:createIfAbsent:");
     if (![effectStack respondsToSelector:selector]) return nil;
-    @try {
-        return ((id (*)(id, SEL, id, BOOL))objc_msgSend)(effectStack, selector, effectID, createIfAbsent);
-    } @catch (__unused NSException *exception) {
-        return nil;
-    }
+    return ((id (*)(id, SEL, id, BOOL))objc_msgSend)(effectStack, selector, effectID, createIfAbsent);
 }
 
 static BOOL SKIPShowAndEnable360EffectIfSupported(id target, NSString *effectID, BOOL show, BOOL enable) {
     if (!target || effectID.length == 0) return NO;
     SEL selector = NSSelectorFromString(@"showAndEnable360Effect:show:enable:");
     if (![target respondsToSelector:selector]) return NO;
-    @try {
-        ((void (*)(id, SEL, id, BOOL, BOOL))objc_msgSend)(target, selector, effectID, show, enable);
-        return YES;
-    } @catch (NSException *exception) {
-        SpliceKit_log(@"[ImmersivePreview] showAndEnable360Effect %@ failed on %@: %@",
-                      effectID,
-                      NSStringFromClass([target class]),
-                      exception.reason ?: exception.name);
-        return NO;
-    }
+    ((void (*)(id, SEL, id, BOOL, BOOL))objc_msgSend)(target, selector, effectID, show, enable);
+    return YES;
 }
 
-static NSDictionary *SKIPNativeFCP360EffectSnapshot(id target) {
+NSDictionary *SKIPNativeFCP360EffectSnapshot(id target, BOOL forRestore) {
     id effectStack = SKIPObjectIfSupported(target, @"videoEffects");
     if (!effectStack) return @{};
 
@@ -52,13 +40,46 @@ static NSDictionary *SKIPNativeFCP360EffectSnapshot(id target) {
             snapshot[effectID] = @{@"present": @NO};
             continue;
         }
-        snapshot[effectID] = @{
-            @"present": @YES,
-            @"enabled": @(SKIPBoolFromSelector(effect, NSSelectorFromString(@"enabled"), NO)),
-            @"class": NSStringFromClass([effect class]) ?: @"",
-        };
+        BOOL enabled = SKIPBoolFromSelector(effect, @selector(enabled), NO);
+        if (forRestore) {
+            // Flexo reads this mask on the enabled channel when toggling 360 effects in the inspector.
+            const uint64_t hiddenMask = 0x410020;
+            id channel = SKIPObjectIfSupported(effect, @"enabledChannel");
+            SEL testFlag = @selector(testFlag:);
+            BOOL hidden = [channel respondsToSelector:testFlag] &&
+                ((BOOL (*)(id, SEL, uint64_t))objc_msgSend)(channel, testFlag, hiddenMask);
+            snapshot[effectID] = @{@"present": @YES, @"enabled": @(enabled), @"hidden": @(hidden)};
+        } else {
+            snapshot[effectID] = @{
+                @"present": @YES,
+                @"enabled": @(enabled),
+                @"class": NSStringFromClass([effect class]) ?: @"",
+            };
+        }
     }
     return [snapshot copy];
+}
+
+void SKIPRestoreNativeFCP360Effects(id target, NSDictionary *snapshot) {
+    id stack = SKIPObjectIfSupported(target, @"videoEffects");
+    if (!stack) return;
+    for (NSString *effectID in @[@"HE360Transform", @"HEOrientation", @"HEReorient"]) {
+        NSDictionary *entry = snapshot[effectID];
+        if (!entry) continue;
+        if ([entry[@"present"] boolValue]) {
+            BOOL enabled = [entry[@"enabled"] boolValue];
+            SKIPShowAndEnable360EffectIfSupported(target, effectID, ![entry[@"hidden"] boolValue], enabled);
+            // Flexo skips setEnabled: when the effect is already shown.
+            id effect = SKIPIntrinsicEffectIfSupported(stack, effectID, NO);
+            if ([effect respondsToSelector:@selector(setEnabled:)] &&
+                SKIPBoolFromSelector(effect, @selector(enabled), !enabled) != enabled) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(effect, @selector(setEnabled:), enabled);
+            }
+        } else {
+            id effect = SKIPIntrinsicEffectIfSupported(stack, effectID, NO);
+            if (effect) SKIPShowAndEnable360EffectIfSupported(target, effectID, NO, NO);
+        }
+    }
 }
 
 NSDictionary *SKIPForceNativeFCP360FisheyeConformEffect(id target, NSInteger sphericalMode) {
@@ -77,13 +98,13 @@ NSDictionary *SKIPForceNativeFCP360FisheyeConformEffect(id target, NSInteger sph
         result[@"hideHEOrientation"] = @(SKIPShowAndEnable360EffectIfSupported(target, @"HEOrientation", NO, NO));
         result[@"hideHEReorient"] = @(SKIPShowAndEnable360EffectIfSupported(target, @"HEReorient", NO, NO));
         result[@"inputAlreadyEquirect"] = @YES;
-        result[@"effects"] = SKIPNativeFCP360EffectSnapshot(target);
+        result[@"effects"] = SKIPNativeFCP360EffectSnapshot(target, NO);
         return [result copy];
     }
 
     if (sphericalMode != 2 && sphericalMode != 3) {
         result[@"status"] = @"skipped";
-        result[@"effects"] = SKIPNativeFCP360EffectSnapshot(target);
+        result[@"effects"] = SKIPNativeFCP360EffectSnapshot(target, NO);
         return [result copy];
     }
 
@@ -95,16 +116,11 @@ NSDictionary *SKIPForceNativeFCP360FisheyeConformEffect(id target, NSInteger sph
     id effectStack = SKIPObjectIfSupported(target, @"videoEffects");
     id transform = SKIPIntrinsicEffectIfSupported(effectStack, @"HE360Transform", YES);
     if (transform && [transform respondsToSelector:NSSelectorFromString(@"updateConvergenceAndInteraxial")]) {
-        @try {
-            ((void (*)(id, SEL))objc_msgSend)(transform, NSSelectorFromString(@"updateConvergenceAndInteraxial"));
-            result[@"updatedConvergenceAndInteraxial"] = @YES;
-        } @catch (NSException *exception) {
-            result[@"updatedConvergenceAndInteraxial"] = @NO;
-            result[@"updateError"] = exception.reason ?: exception.name ?: @"unknown error";
-        }
+        ((void (*)(id, SEL))objc_msgSend)(transform, NSSelectorFromString(@"updateConvergenceAndInteraxial"));
+        result[@"updatedConvergenceAndInteraxial"] = @YES;
     }
 
-    result[@"effects"] = SKIPNativeFCP360EffectSnapshot(target);
+    result[@"effects"] = SKIPNativeFCP360EffectSnapshot(target, NO);
     return [result copy];
 }
 
@@ -195,7 +211,6 @@ BOOL SKIPApplySequenceCameraProjectionMode(id sequence,
 
     @try {
         ((void (*)(id, SEL, id))objc_msgSend)(sequence, NSSelectorFromString(@"setVideoProps:"), newVideoProps);
-        SKIPForceSequenceFormatRefresh(sequence);
         if (outChanged) *outChanged = YES;
         return YES;
     } @catch (NSException *exception) {

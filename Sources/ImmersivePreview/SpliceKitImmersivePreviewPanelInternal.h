@@ -121,6 +121,14 @@ static inline double SKIPSecondsFromCMTime(SKIP_CMTime time) {
 @property (nonatomic, strong) NSDictionary *lastTimelineSyncSnapshot;
 @property (nonatomic, strong) NSDictionary *lastNativeViewerStatus;
 @property (nonatomic, strong) NSDictionary *nativeViewerRestoreState;
+@property (nonatomic, weak) id nativeViewerSequence;
+@property (nonatomic, weak) id nativeViewerLibrary;
+@property (nonatomic, weak) id observedNativeViewer;
+@property (nonatomic) BOOL nativeViewerCloseQueued;
+@property (nonatomic) NSUInteger nativeViewerGeneration;
+@property (nonatomic, weak) id timelinePathItem;
+@property (nonatomic, copy) NSString *timelinePathSource;
+@property (nonatomic, copy) NSString *resolvedTimelinePath;
 @property (nonatomic) uint64_t previewRequestCount;
 @property (nonatomic) uint64_t interactivePreviewRequestCount;
 @property (nonatomic) CFTimeInterval lastPreviewRequestTimestamp;
@@ -165,6 +173,11 @@ static inline double SKIPSecondsFromCMTime(SKIP_CMTime time) {
 - (NSString *)currentViewMode;
 - (uint32_t)currentScaleHint;
 - (NSInteger)currentHeroEyeIndex;
+- (NSDictionary *)restoreNativeViewerWithReason:(NSString *)reason;
+- (void)observeNativeViewer:(id)viewer;
+- (void)restoreIfNativeViewerClosed;
+- (void)describeClipAtPath:(NSString *)path
+               completion:(void (^)(NSString *resolved, NSDictionary *clip, NSError *error))completion;
 - (BOOL)applyLoadedClipSummary:(NSDictionary *)clipSummary
                        forPath:(NSString *)path
                          error:(NSError **)error;
@@ -204,7 +217,7 @@ static inline double SKIPSecondsFromCMTime(SKIP_CMTime time) {
 // SpliceKitImmersivePreviewPanelMedia.mm
 NSDictionary *SKIPDescribeImmersiveClipAtPath(NSString *path, NSError **error);
 NSURL *SKIPDirectMediaURLForClipObject(id clip);
-NSString *SKIPResolveFirstPathFromSelection(void);
+NSString *SKIPNormalizeImmersiveMediaPath(NSString *path);
 
 // SpliceKitImmersivePreviewPanelMediaTimeline.mm
 id SKIPActiveEditorContainerForPreview(void);
@@ -247,6 +260,7 @@ NSImage *SKIPImageFromBGRAData(NSData *data, size_t width, size_t height);
 
 // SpliceKitImmersivePreviewPanelNativeViewer.mm
 BOOL SKIPNativeFCP360ViewerIsVisible(void);
+id SKIPActivePlayerContainerModuleForPreview(void);
 BOOL SKIPOpenNativeFCP360Viewer(BOOL forceRebuild, NSError **error);
 void SKIPCloseNativeFCP360Viewer(void);
 NSDictionary *SKIPNormalizeNativeFCP360PlayerModules(NSDictionary *clipSummary);
@@ -256,14 +270,16 @@ BOOL SKIPNativeFCP360ProjectionPatchIsInstalled(void);
 void SKIPSetNativeFCP360ProjectionPatchEnabled(BOOL enabled);
 NSDictionary *SKIPNativeFCP360ProjectionPatchStats(void);
 void SKIPInstallNativeFCP360ProjectionPatch(void);
-NSDictionary *SKIPPrepareNativeFCP360ForImmersiveBRAW(NSString *resolvedPath,
-    NSDictionary *clipSummary,
-    NSError **error);
+NSDictionary *SKIPPrepareNativeFCP360ForImmersiveBRAW(id expectedSequence, id expectedItem,
+    NSString *timelinePath, NSString *resolvedPath, NSDictionary *clipSummary,
+    NSDictionary **outRestoreState, NSError **error);
 BOOL SKIPBoolFromSelector(id target, SEL selector, BOOL fallback);
 
 // SpliceKitImmersivePreviewPanelNativeViewerConform.mm
 NSInteger SKIPCameraModeForVideoProps(id videoProps);
 NSDictionary *SKIPForceNativeFCP360FisheyeConformEffect(id target, NSInteger sphericalMode);
+NSDictionary *SKIPNativeFCP360EffectSnapshot(id target, BOOL forRestore);
+void SKIPRestoreNativeFCP360Effects(id target, NSDictionary *snapshot);
 NSInteger SKIPNativeFCP360SphericalModeForImmersiveBRAW(NSDictionary *clipSummary);
 NSInteger SKIPNativeFCP360HeroEyeForImmersiveBRAW(NSDictionary *clipSummary);
 void SKIPForceSequenceFormatRefresh(id sequence);
@@ -273,7 +289,7 @@ BOOL SKIPApplySequenceCameraProjectionMode(id sequence,
     NSError **error);
 
 // SpliceKitImmersivePreviewPanelNativeViewerRestore.mm
-NSDictionary *SKIPCaptureNativeFCP360RestoreState(NSString *resolvedPath, NSError **error);
+NSDictionary *SKIPCaptureNativeFCP360RestoreState(id sequence, id timelineItem);
 NSDictionary *SKIPRestoreNativeFCP360State(NSDictionary *state, NSString *reason);
 id SKIPObjectIfSupported(id target, NSString *selectorName);
 NSNumber *SKIPIntegerIfSupported(id target, NSString *selectorName);

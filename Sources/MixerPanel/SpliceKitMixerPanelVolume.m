@@ -11,27 +11,10 @@
     BOOL playing = self.transportPlaying;
     @try {
         id timeline = SpliceKit_getActiveTimelineModule();
-        SEL isPlayingSel = NSSelectorFromString(@"isPlaying");
-        if (timeline && [timeline respondsToSelector:isPlayingSel]) {
-            playing = ((BOOL (*)(id, SEL))objc_msgSend)(timeline, isPlayingSel);
-        }
+        if (timeline) playing = SpliceKit_mixerTransportIsPlaying(timeline);
     } @catch (NSException *e) {}
     self.transportPlaying = playing;
     return playing;
-}
-
-- (BOOL)anyFaderRecordingAutomation {
-    for (SpliceKitFaderView *fv in self.faderViews) {
-        if (fv.state.isRecordingAutomation) return YES;
-    }
-    return NO;
-}
-
-- (BOOL)anyFaderArmedForAutomation {
-    for (SpliceKitFaderView *fv in self.faderViews) {
-        if (fv.state.isAutomationArmed) return YES;
-    }
-    return NO;
 }
 
 - (void)toggleAutomationArmForFaderIndex:(NSInteger)faderIndex {
@@ -84,106 +67,112 @@
     [self updateMixerState];
 }
 
-- (NSString *)currentUndoEffectStackHandleForFader:(SpliceKitFaderView *)fv {
-    return fv.state.effectStackHandle ?: fv.state.audioEffectStackHandle;
-}
-
 - (void)resetDragSessionForFader:(SpliceKitFaderView *)fv {
     fv.state.isRecordingAutomation = NO;
     fv.state.didRecordAutomationInDrag = NO;
-    fv.state.didPrepareAutomationInDrag = NO;
+    fv.state.automationSamples = nil;
+    fv.state.lastAutomationChannel = nil;
     fv.state.lastAutomationPlayheadSeconds = -DBL_MAX;
-    fv.state.lastAutomationLinear = NAN;
-    if (!fv.state.openEffectStackHandlesByPointer) {
-        fv.state.openEffectStackHandlesByPointer = [NSMutableDictionary dictionary];
-    } else {
-        [fv.state.openEffectStackHandlesByPointer removeAllObjects];
-    }
+    fv.state.pendingVolumeChannel = nil;
+    fv.state.lastCommittedVolumeChannel = nil;
+    fv.state.lastVolumeCommit = -INFINITY;
 }
 
-- (void)ensureUndoTransactionForFader:(SpliceKitFaderView *)fv effectStackHandle:(NSString *)effectStackHandle {
-    if (!effectStackHandle) return;
-
-    id effectStack = SpliceKit_resolveHandle(effectStackHandle);
-    if (!effectStack) return;
-
-    if (!fv.state.openEffectStackHandlesByPointer) {
-        fv.state.openEffectStackHandlesByPointer = [NSMutableDictionary dictionary];
+- (void)commitPendingVolumeForFader:(SpliceKitFaderView *)fv {
+    SpliceKitFaderState *state = fv.state;
+    id channel = state.pendingVolumeChannel;
+    if (!channel) return;
+    double linear = state.pendingVolumeLinear;
+    if (channel == state.lastCommittedVolumeChannel && linear == state.lastCommittedVolumeLinear) {
+        state.pendingVolumeChannel = nil;
+        return;
+    }
+    __block id clip = nil;
+    NSString *error = SpliceKit_performTimelineEdit(@"Adjust Volume", ^NSString *(id timeline, id sequence, id root) {
+        clip = SpliceKit_mixerVolumeClipForChannel(channel, sequence);
+        if (!clip) return @"Volume channel is no longer on the active timeline";
+        return SpliceKit_mixerSetStaticChannelValue(channel, linear) ? nil : @"Failed to set channel value";
+    });
+    if (error) {
+        SpliceKit_log(@"[Mixer] %@", error);
+        return;
     }
 
-    NSString *pointerKey = [NSString stringWithFormat:@"%p", (__bridge void *)effectStack];
-    if (fv.state.openEffectStackHandlesByPointer[pointerKey]) return;
+    state.pendingVolumeChannel = nil;
+    state.lastCommittedVolumeChannel = channel;
+    state.lastCommittedVolumeLinear = linear;
+    state.lastVolumeCommit = NSProcessInfo.processInfo.systemUptime;
 
     @try {
-        SEL beginSel = NSSelectorFromString(@"actionBegin:animationHint:deferUpdates:");
-        if ([effectStack respondsToSelector:beginSel]) {
-            ((void (*)(id, SEL, id, id, BOOL))objc_msgSend)(
-                effectStack, beginSel, @"Adjust Volume", nil, NO);
+        id stack = [clip respondsToSelector:@selector(effectStack)]
+            ? ((id (*)(id, SEL))objc_msgSend)(clip, @selector(effectStack)) : nil;
+        if ([stack respondsToSelector:@selector(postEffectsChangedNotification)]) {
+            ((void (*)(id, SEL))objc_msgSend)(stack, @selector(postEffectsChangedNotification));
         }
-    } @catch (NSException *e) {}
-
-    fv.state.openEffectStackHandlesByPointer[pointerKey] = effectStackHandle;
+    } @catch (NSException *e) {
+        SpliceKit_log(@"[Mixer] Could not notify volume change: %@", e.reason);
+    }
 }
 
-- (void)finishUndoTransactionsForFader:(SpliceKitFaderView *)fv {
-    NSArray<NSString *> *handles = [fv.state.openEffectStackHandlesByPointer allValues];
-    for (NSString *effectStackHandle in handles) {
-        id effectStack = SpliceKit_resolveHandle(effectStackHandle);
-        if (!effectStack) continue;
+- (void)recordAutomationSampleForFader:(SpliceKitFaderView *)fv final:(BOOL)final {
+    SpliceKitFaderState *state = fv.state;
+    if (!state.isAutomationArmed || !state.isDragging || !self.transportPlaying || !state.isPlaying ||
+        !state.volumeChannelHandle || (state.didRecordAutomationInDrag && !state.automationSamples)) return;
 
-        @try {
-            SEL endSel = NSSelectorFromString(@"actionEnd:save:error:");
-            if ([effectStack respondsToSelector:endSel]) {
-                ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
-                    effectStack, endSel, @"Adjust Volume", YES, nil);
-            }
-        } @catch (NSException *e) {}
+    id channel = SpliceKit_resolveHandle(state.volumeChannelHandle);
+    if (!channel || (!final && channel == state.lastAutomationChannel &&
+        fabs(self.playheadSeconds - state.lastAutomationPlayheadSeconds) < 0.0005)) return;
+
+    NSMutableData *existing = [state.automationSamples objectForKey:channel];
+    NSMutableData *samples = existing ?: [NSMutableData data];
+    if (!SpliceKit_mixerAppendAutomationSample(channel, state.volumeLinear, samples)) return;
+    if (!existing) {
+        if (!state.automationSamples) {
+            state.automationSamples = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsObjectPointerPersonality
+                                                            valueOptions:NSPointerFunctionsStrongMemory];
+        }
+        [state.automationSamples setObject:samples forKey:channel];
     }
-    [fv.state.openEffectStackHandlesByPointer removeAllObjects];
-}
-
-- (BOOL)recordAutomationSampleForFader:(SpliceKitFaderView *)fv force:(BOOL)force {
-    if (!fv.state.isAutomationArmed) return NO;
-    if (!fv.state.isDragging || !self.transportPlaying || !fv.state.isPlaying) return NO;
-    if (!fv.state.clipHandle || !fv.state.volumeChannelHandle) return NO;
-
-    double linear = fv.state.volumeLinear;
-    if (linear < 0.0) linear = 0.0;
-    if (linear > 3.98) linear = 3.98;
-
-    if (!force && fabs(self.playheadSeconds - fv.state.lastAutomationPlayheadSeconds) < 0.0005) {
-        return NO;
-    }
-
-    id clip = SpliceKit_resolveHandle(fv.state.clipHandle);
-    id channel = SpliceKit_resolveHandle(fv.state.volumeChannelHandle);
-    if (!clip || !channel) return NO;
-
-    if (!fv.state.didPrepareAutomationInDrag) {
-        // Treat a fresh drag as a replacement pass for this fader's automation.
-        SpliceKit_removeChannelKeyframes(channel);
-        fv.state.didPrepareAutomationInDrag = YES;
-    }
-
-    BOOL ok = SpliceKit_mixerWriteAutomationPoint(clip, channel, linear);
-    if (ok) {
-        fv.state.isRecordingAutomation = YES;
-        fv.state.didRecordAutomationInDrag = YES;
-        fv.state.lastAutomationPlayheadSeconds = self.playheadSeconds;
-        fv.state.lastAutomationLinear = linear;
+    state.lastAutomationChannel = channel;
+    state.lastAutomationPlayheadSeconds = self.playheadSeconds;
+    if (!state.isRecordingAutomation) {
+        state.isRecordingAutomation = YES;
+        state.didRecordAutomationInDrag = YES;
         [fv updateFromState];
     }
-    return ok;
+}
+
+- (void)commitAutomationForFader:(SpliceKitFaderView *)fv {
+    SpliceKitFaderState *state = fv.state;
+    NSMapTable *tracks = state.automationSamples;
+    if (tracks.count == 0) return;
+
+    state.isRecordingAutomation = NO;
+    NSString *error = SpliceKit_performTimelineEdit(@"Record Volume Automation", ^NSString *(id timeline, id sequence, id root) {
+        for (id channel in tracks.keyEnumerator) {
+            if (!SpliceKit_mixerVolumeClipForChannel(channel, sequence)) return @"Automation target changed";
+            if (!SpliceKit_mixerWriteAutomationSamples(channel, [tracks objectForKey:channel])) {
+                return @"Failed to record volume automation";
+            }
+        }
+        return nil;
+    });
+    if (error) {
+        SpliceKit_log(@"[Mixer] %@", error);
+    } else {
+        state.automationSamples = nil;
+    }
+    [fv updateFromState];
 }
 
 - (void)recordAutomationSamplesIfNeeded {
     for (SpliceKitFaderView *fv in self.faderViews) {
         if (!fv.state.isDragging) continue;
         if (self.transportPlaying && fv.state.isAutomationArmed) {
-            [self recordAutomationSampleForFader:fv force:NO];
+            [self commitPendingVolumeForFader:fv];
+            [self recordAutomationSampleForFader:fv final:NO];
         } else if (fv.state.isRecordingAutomation) {
-            fv.state.isRecordingAutomation = NO;
-            [fv updateFromState];
+            [self commitAutomationForFader:fv];
         }
     }
 }
@@ -218,10 +207,6 @@
 - (void)beginVolumeChange:(NSInteger)faderIndex {
     SpliceKitFaderView *fv = self.faderViews[faderIndex];
     [self resetDragSessionForFader:fv];
-
-    if (![self isTransportPlayingNow]) {
-        [self ensureUndoTransactionForFader:fv effectStackHandle:[self currentUndoEffectStackHandleForFader:fv]];
-    }
     [fv updateFromState];
 }
 
@@ -235,38 +220,40 @@
 
     BOOL transportPlaying = [self isTransportPlayingNow];
     if (transportPlaying && fv.state.isAutomationArmed) {
-        [self recordAutomationSampleForFader:fv force:NO];
+        [self commitPendingVolumeForFader:fv];
+        [self recordAutomationSampleForFader:fv final:NO];
         return;
     }
 
+    if (fv.state.isRecordingAutomation) [self commitAutomationForFader:fv];
     if (fv.state.didRecordAutomationInDrag) return;
 
     NSString *handle = fv.state.volumeChannelHandle;
-    if (!handle) return;
-
-    id channel = SpliceKit_resolveHandle(handle);
+    id channel = transportPlaying ? nil : fv.state.pendingVolumeChannel;
+    if (!channel && handle) channel = SpliceKit_resolveHandle(handle);
     if (!channel) return;
 
-    SpliceKit_removeChannelKeyframes(channel);
-    SpliceKit_mixerSetStaticChannelValue(channel, linear);
-    [self notifyEffectsChangedForFader:fv];
+    fv.state.pendingVolumeChannel = channel;
+    fv.state.pendingVolumeLinear = linear;
+    if (transportPlaying &&
+        NSProcessInfo.processInfo.systemUptime - fv.state.lastVolumeCommit >= SpliceKit_mixerLiveVolumeInterval) {
+        [self commitPendingVolumeForFader:fv];
+    }
 }
 
 - (void)endVolumeChange:(NSInteger)faderIndex {
     SpliceKitFaderView *fv = self.faderViews[faderIndex];
-    if ([self isTransportPlayingNow] && fv.state.isAutomationArmed) {
-        [self recordAutomationSampleForFader:fv force:NO];
+    @try {
+        [self commitPendingVolumeForFader:fv];
+        if ([self isTransportPlayingNow] && fv.state.isAutomationArmed) {
+            [self recordAutomationSampleForFader:fv final:YES];
+        }
+        [self commitAutomationForFader:fv];
+    } @finally {
+        [self resetDragSessionForFader:fv];
+        fv.state.isDragging = NO;
+        [fv updateFromState];
     }
-
-    [self finishUndoTransactionsForFader:fv];
-    fv.state.isRecordingAutomation = NO;
-    fv.state.didRecordAutomationInDrag = NO;
-    fv.state.didPrepareAutomationInDrag = NO;
-    fv.state.lastAutomationPlayheadSeconds = -DBL_MAX;
-    fv.state.lastAutomationLinear = NAN;
-
-    fv.state.isDragging = NO;
-    [fv updateFromState];
 }
 
 @end

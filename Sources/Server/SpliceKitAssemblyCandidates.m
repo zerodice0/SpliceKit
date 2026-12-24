@@ -5,7 +5,7 @@
 
 #import "SpliceKitAssemblyInternal.h"
 
-NSDictionary *SpliceKit_collectAssemblyCandidates(const SpliceKit_AssemblyOptions *options,
+NSDictionary *SpliceKit_snapshotAssemblyCandidates(const SpliceKit_AssemblyOptions *options,
     SpliceKit_AssemblyCandidates *candidates) {
     NSString *sourceHandle = options->sourceHandle;
     NSString *sourceProjectName = options->sourceProjectName;
@@ -13,8 +13,6 @@ NSDictionary *SpliceKit_collectAssemblyCandidates(const SpliceKit_AssemblyOption
     NSArray *clipHandles = options->clipHandles;
     NSString *eventName = options->eventName;
     NSString *grid = options->grid;
-    BOOL includeAudio = options->includeAudio;
-    BOOL dryRun = options->dryRun;
 
     id timeline = SpliceKit_getActiveTimelineModule();
     if (!timeline) { return @{@"error": @"No active timeline module"}; }
@@ -146,23 +144,6 @@ NSDictionary *SpliceKit_collectAssemblyCandidates(const SpliceKit_AssemblyOption
     if (timelineGrid.count == 0 || sourceDuration <= 0.0001) {
         return @{@"error": @"Source clip has no usable timing metadata for the requested grid"};
     }
-    SpliceKit_BrowserClipLookup *browserLookup = &candidates->browserLookup;
-    NSString *sourceMediaURL = SpliceKit_assemblyMediaURLForClip(browserLookup, sourceItem, NULL);
-    if (sourceMediaURL.length == 0 && [sourceItem respondsToSelector:NSSelectorFromString(@"media")]) {
-        id sourceMedia = ((id (*)(id, SEL))objc_msgSend)(sourceItem, NSSelectorFromString(@"media"));
-        SEL originalMediaURLSel = NSSelectorFromString(@"originalMediaURL");
-        if (sourceMedia && [sourceMedia respondsToSelector:originalMediaURLSel]) {
-            id originalMediaURL = ((id (*)(id, SEL))objc_msgSend)(sourceMedia, originalMediaURLSel);
-            if ([originalMediaURL respondsToSelector:@selector(absoluteString)]) {
-                sourceMediaURL = ((id (*)(id, SEL))objc_msgSend)(originalMediaURL, @selector(absoluteString)) ?: @"";
-            }
-        }
-    }
-    NSString *sourceFallbackName = [sourceEntry[@"name"] isKindOfClass:[NSString class]]
-        ? sourceEntry[@"name"] : SpliceKit_displayNameForItem(sourceItem);
-    id sourceBrowserClip = SpliceKit_findBrowserClipMatchingMediaURL(browserLookup, sourceMediaURL, sourceFallbackName);
-    id sourceInsertObject = sourceBrowserClip ?: sourceItem;
-
     NSMutableArray<NSNumber *> *boundaries = [NSMutableArray arrayWithObject:@0.0];
     for (NSNumber *markerNum in timelineGrid) {
         double relative = [markerNum doubleValue] - sourceStartSec;
@@ -188,6 +169,34 @@ NSDictionary *SpliceKit_collectAssemblyCandidates(const SpliceKit_AssemblyOption
     id events = ((id (*)(id, SEL))objc_msgSend)(library, eventsSel);
     if (![events isKindOfClass:[NSArray class]] || [(NSArray *)events count] == 0) {
         return @{@"error": @"No events in library"};
+    }
+
+    id targetEvent = nil;
+    NSString *targetEventName = @"";
+    if (!options->targetCurrentTimeline && !options->dryRun) {
+        for (id event in (NSArray *)events) {
+            NSString *name = SpliceKit_displayNameForItem(event);
+            if (!eventName.length || [name localizedCaseInsensitiveContainsString:eventName]) {
+                targetEvent = event;
+                targetEventName = name;
+                break;
+            }
+        }
+        if (!targetEvent) return @{@"error": @"Couldn't find a target event for project creation"};
+    }
+
+    if ((options->includeAudio && !options->dryRun) || clipSourceProjectName.length > 0) {
+        NSMutableArray *browserClips = [NSMutableArray array];
+        for (id openLibrary in (NSArray *)libs) {
+            if (![openLibrary respondsToSelector:eventsSel]) continue;
+            NSArray *openEvents = ((id (*)(id, SEL))objc_msgSend)(openLibrary, eventsSel);
+            for (id event in openEvents) {
+                for (id clip in SpliceKit_copyBrowserClipsForEvent(event)) {
+                    [browserClips addObject:@{@"clip": clip, @"name": SpliceKit_displayNameForItem(clip)}];
+                }
+            }
+        }
+        candidates->browserLookup.clips = browserClips;
     }
 
     NSMutableSet<NSString *> *requestedClipKeys = [NSMutableSet set];
@@ -220,41 +229,13 @@ NSDictionary *SpliceKit_collectAssemblyCandidates(const SpliceKit_AssemblyOption
             double durationSec = [entry[@"end"] doubleValue] - [entry[@"start"] doubleValue];
             if (durationSec <= 0.050) continue;
 
-            NSString *mediaURL = SpliceKit_assemblyMediaURLForClip(browserLookup, clip, NULL);
-            if (mediaURL.length > 0) {
-                if (sourceMediaURL.length > 0 && [mediaURL isEqualToString:sourceMediaURL]) continue;
-                if (SpliceKit_mediaURLLooksAudioOnly(mediaURL)) continue;
-            }
-
-            // Resolve the timeline clip to its browser equivalent for native insertion.
-            // The native edit path requires organizer-backed items, not raw
-            // FFAnchoredMediaComponent objects from another sequence's timeline.
-            NSString *clipDisplayName = [entry[@"name"] isKindOfClass:[NSString class]]
-                ? entry[@"name"] : SpliceKit_displayNameForItem(clip);
-            id browserClip = SpliceKit_findBrowserClipMatchingMediaURL(browserLookup, mediaURL, clipDisplayName);
-            if (!browserClip && mediaURL.length > 0) {
-                // URL didn't match — media is likely inside a browser sequence.
-                // Fall back to name-based matching against browser clips.
-                browserClip = SpliceKit_findBrowserClipMatchingMediaURL(browserLookup, nil, clipDisplayName);
-            }
-            id poolClip = browserClip ?: clip;
-            double poolDurationSec = durationSec;
-            if (browserClip && [browserClip respondsToSelector:@selector(duration)]) {
-                SpliceKit_CMTime bDur = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(browserClip, @selector(duration));
-                double bDurSec = SpliceKit_cmtimeToSeconds(bDur);
-                if (bDurSec > poolDurationSec) poolDurationSec = bDurSec;
-            }
-
-            NSString *handle = SpliceKit_storeHandle(poolClip);
-            [clipPool addObject:[NSMutableDictionary dictionaryWithDictionary:@{
-                @"clip": poolClip,
+            [clipPool addObject:[@{
+                @"clip": clip,
                 @"pointerKey": pointerKey,
-                @"handle": handle ?: @"",
-                @"name": clipDisplayName,
-                @"event": clipSourceProjectName ?: @"",
-                @"durationSeconds": @(poolDurationSec),
-                @"mediaURL": mediaURL ?: @"",
-            }]];
+                @"name": entry[@"name"] ?: @"Clip",
+                @"event": clipSourceProjectName,
+                @"durationSeconds": @(durationSec),
+            } mutableCopy]];
         }
     } else {
         for (id event in (NSArray *)events) {
@@ -302,53 +283,124 @@ NSDictionary *SpliceKit_collectAssemblyCandidates(const SpliceKit_AssemblyOption
                 }
                 if (durationSec <= 0.050) continue;
 
-                NSString *mediaURL = SpliceKit_assemblyMediaURLForClip(browserLookup, clip, NULL);
-                NSString *clipClassName = NSStringFromClass([clip class]) ?: @"";
-                if (mediaURL.length > 0) {
-                    if (sourceMediaURL.length > 0 && [mediaURL isEqualToString:sourceMediaURL]) continue;
-                    if (SpliceKit_mediaURLLooksAudioOnly(mediaURL)) continue;
-                } else if (hasContainedItems ||
-                           [clipClassName containsString:@"Sequence"] ||
-                           [clipClassName containsString:@"Project"]) {
-                    // Keep the song-cut pool on media-backed clips instead of previously generated projects.
-                    continue;
-                }
-
-                NSString *handle = SpliceKit_storeHandle(clip);
-                [clipPool addObject:[NSMutableDictionary dictionaryWithDictionary:@{
+                NSString *clipClassName = NSStringFromClass([clip class]);
+                BOOL needsURL = hasContainedItems || [clipClassName containsString:@"Sequence"] ||
+                    [clipClassName containsString:@"Project"];
+                [clipPool addObject:[@{
                     @"clip": clip,
                     @"pointerKey": pointerKey,
-                    @"handle": handle ?: @"",
                     @"name": SpliceKit_displayNameForItem(clip),
-                    @"event": browserEventName ?: @"",
+                    @"event": browserEventName,
                     @"durationSeconds": @(durationSec),
-                    @"mediaURL": mediaURL ?: @"",
-                }]];
+                    @"needsURL": @(needsURL),
+                } mutableCopy]];
             }
         }
     }
-    if (clipPool.count == 0) {
-        return @{@"error": clipSourceProjectName.length > 0
-            ? @"No eligible source clips found in the requested clipSourceProjectName"
-            : @"No browser clips found for random beat assembly"};
-    }
-    if (includeAudio && !sourceInsertObject && !dryRun) {
-        return @{@"error": @"Couldn't resolve the selected beat source song for native insertion"};
-    }
-
     candidates->timeline = timeline;
     candidates->sequence = sequence;
     candidates->frameDuration = frameDuration;
-    candidates->activeVisibleEntries = activeVisibleEntries;
+    candidates->sequenceName = SpliceKit_displayNameForItem(sequence);
     candidates->sourceEntry = sourceEntry;
     candidates->sourceItem = sourceItem;
     candidates->sourceClipRange = sourceClipRange;
     candidates->tempo = tempo;
     candidates->sourceDuration = sourceDuration;
-    candidates->sourceMediaURL = sourceMediaURL;
-    candidates->sourceInsertObject = sourceInsertObject;
     candidates->sortedBoundaries = sortedBoundaries;
-    candidates->events = events;
+    candidates->library = library;
+    candidates->targetEvent = targetEvent;
+    candidates->targetEventName = targetEventName;
     candidates->clipPool = clipPool;
+    return nil;
+}
+
+NSDictionary *SpliceKit_resolveAssemblyCandidates(const SpliceKit_AssemblyOptions *options,
+    SpliceKit_AssemblyCandidates *candidates) {
+    BOOL native = [options->buildMode isEqualToString:@"native"];
+    BOOL nativeBuild = native && !options->dryRun;
+    BOOL projectPool = options->clipSourceProjectName.length > 0;
+    SpliceKit_BrowserClipLookup *lookup = &candidates->browserLookup;
+    lookup->deadline = NSProcessInfo.processInfo.systemUptime + 20;
+    lookup->urlsByClip = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsObjectPointerPersonality
+                                             valueOptions:NSPointerFunctionsStrongMemory];
+    lookup->firstClipByURL = [NSMutableDictionary dictionary];
+    NSDictionary *timeout = @{@"error": @"Timed out resolving assembly media URLs; no changes were made"};
+    NSString *sourceURL = SpliceKit_assemblyMediaURLForClip(lookup, candidates->sourceItem);
+    if (lookup->stopped) return timeout;
+
+    __block id songClip = nil;
+    if (nativeBuild && options->includeAudio) {
+        NSString *name = candidates->sourceEntry[@"name"];
+        songClip = SpliceKit_findBrowserClipMatchingMediaURL(lookup, sourceURL, name);
+        if (lookup->stopped) return timeout;
+        if (!songClip && sourceURL.length) songClip = SpliceKit_findBrowserClipMatchingMediaURL(lookup, nil, name);
+    } else if (!native && options->includeAudio && !options->dryRun && !sourceURL.length) {
+        id songBrowserClip = SpliceKit_findBrowserClipMatchingMediaURL(lookup, nil, candidates->sourceEntry[@"name"]);
+        sourceURL = SpliceKit_assemblyMediaURLForClip(lookup, songBrowserClip);
+        if (lookup->stopped) return timeout;
+    }
+
+    NSMutableArray *pool = [NSMutableArray arrayWithCapacity:candidates->clipPool.count];
+    for (NSMutableDictionary *entry in candidates->clipPool) {
+        @autoreleasepool {
+            id clip = entry[@"clip"];
+            NSString *url = SpliceKit_assemblyMediaURLForClip(lookup, clip);
+            if (lookup->stopped) return timeout;
+            if (!url) continue;
+            if (url.length && ([url isEqualToString:sourceURL] || SpliceKit_mediaURLLooksAudioOnly(url))) continue;
+            if (!url.length && [entry[@"needsURL"] boolValue]) continue;
+            entry[@"mediaURL"] = url;
+            [entry removeObjectForKey:@"needsURL"];
+            if (projectPool) {
+                id browserClip = SpliceKit_findBrowserClipMatchingMediaURL(lookup, url, entry[@"name"]);
+                if (lookup->stopped) return timeout;
+                if (!browserClip && url.length) {
+                    browserClip = SpliceKit_findBrowserClipMatchingMediaURL(lookup, nil, entry[@"name"]);
+                }
+                if (browserClip) entry[@"browserClip"] = browserClip;
+            }
+            [pool addObject:entry];
+        }
+    }
+
+    if (nativeBuild || projectPool) {
+        // The RPC may time out while this block runs. Never write through a pointer to its stack.
+        id sourceItem = candidates->sourceItem;
+        BOOL includeAudio = options->includeAudio;
+        __block NSArray *prepared = nil;
+        SpliceKit_executeOnMainThread(^{
+            NSMutableArray *usable = [NSMutableArray arrayWithCapacity:pool.count];
+            if (nativeBuild && includeAudio && !songClip) songClip = SpliceKit_assemblyOrganizerItem(sourceItem);
+            for (NSMutableDictionary *entry in pool) {
+                id browserClip = entry[@"browserClip"];
+                id clip = browserClip ?: entry[@"clip"];
+                if (browserClip && [browserClip respondsToSelector:@selector(duration)]) {
+                    SpliceKit_CMTime duration = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(browserClip, @selector(duration));
+                    double seconds = SpliceKit_cmtimeToSeconds(duration);
+                    if (seconds > [entry[@"durationSeconds"] doubleValue]) entry[@"durationSeconds"] = @(seconds);
+                }
+                if (nativeBuild && projectPool && !browserClip) clip = SpliceKit_assemblyOrganizerItem(clip);
+                if (!clip) continue;
+                entry[@"handle"] = SpliceKit_storeHandle(clip) ?: @"";
+                [entry removeObjectForKey:@"browserClip"];
+                [usable addObject:entry];
+            }
+            prepared = usable;
+        });
+        if (!prepared) return @{@"error": @"Could not prepare browser clips for beat assembly"};
+        candidates->clipPool = prepared;
+    } else {
+        for (NSMutableDictionary *entry in pool) entry[@"handle"] = SpliceKit_storeHandle(entry[@"clip"]) ?: @"";
+        candidates->clipPool = pool;
+    }
+    if (candidates->clipPool.count == 0) {
+        return @{@"error": projectPool ? @"No eligible source clips found in the requested clipSourceProjectName"
+                                     : @"No browser clips found for random beat assembly"};
+    }
+    if (nativeBuild && options->includeAudio && !songClip) {
+        return @{@"error": @"Couldn't resolve the selected beat source song for native insertion"};
+    }
+    candidates->sourceMediaURL = sourceURL;
+    candidates->sourceInsertObject = songClip;
     return nil;
 }

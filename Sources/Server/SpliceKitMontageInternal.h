@@ -24,7 +24,7 @@ typedef struct {
 NSDictionary *SpliceKit_nextMontageClip(NSArray *sortedClips, NSMutableSet *usedHandles,
     NSUInteger *nextClipIndex, NSUInteger *reuseIndex);
 
-void SpliceKit_writeAutomaticMontage(const SpliceKit_AutoMontage *montage, NSDictionary *__strong *result);
+NSDictionary *SpliceKit_writeAutomaticMontage(const SpliceKit_AutoMontage *montage);
 
 #pragma GCC visibility pop
 

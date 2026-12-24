@@ -296,7 +296,7 @@
 }
 
 - (void)loadSelectedClicked:(id)sender {
-    NSString *path = SKIPResolveFirstPathFromSelection();
+    NSString *path = SpliceKit_copyTimelineClipPathNearPlayhead();
     if (path.length == 0) {
         [self setMessage:@"No immersive BRAW clip is currently selected"];
         return;

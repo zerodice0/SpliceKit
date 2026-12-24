@@ -90,10 +90,27 @@ typedef NS_ENUM(NSInteger, SpliceKitLiveCamSegmentationQuality) {
     SpliceKitLiveCamSegmentationQualityAccurate = 2,
 };
 
+@interface SpliceKitLiveCamCaptureSettings : NSObject
+@property (nonatomic, strong, readonly) SpliceKitLiveCamPreset *preset;
+@property (nonatomic, strong, readonly) SpliceKitLiveCamAdjustmentState *adjustments;
+@property (nonatomic, assign, readonly) SpliceKitLiveCamBackgroundMode backgroundMode;
+@property (nonatomic, strong, readonly) CIColor *backgroundColor;
+@property (nonatomic, assign, readonly) BOOL transparentBackground;
+@property (nonatomic, assign, readonly) SpliceKitLiveCamSegmentationQuality segmentationQuality;
+@property (nonatomic, assign, readonly) NSUInteger maskRevision;
+@property (nonatomic, assign, readonly) CGFloat edgeSoftness;
+@property (nonatomic, assign, readonly) CGFloat refinement;
+@property (nonatomic, assign, readonly) CGFloat choke;
+@property (nonatomic, assign, readonly) CGFloat spill;
+@property (nonatomic, assign, readonly) CGFloat wrap;
+@property (nonatomic, assign, readonly) BOOL mirrored;
+@property (nonatomic, assign, readonly) BOOL muted;
+@property (nonatomic, assign, readonly) BOOL timestampOverlay;
+@end
+
 @interface SpliceKitLiveCamSegmentationEngine : NSObject
 @property (nonatomic, assign, readonly) BOOL supported;
 @property (nonatomic, assign, readonly) BOOL usingSubjectLift;
-@property (nonatomic, copy, readonly) NSString *lastError;
 @property (nonatomic, assign, readonly) NSUInteger maskGeneration;
 @property (nonatomic, assign) SpliceKitLiveCamSegmentationQuality quality;
 - (CIImage *)maskImageForSampleBuffer:(CMSampleBufferRef)sampleBuffer;
@@ -128,6 +145,7 @@ typedef NS_ENUM(NSInteger, SpliceKitLiveCamSegmentationQuality) {
                          maskParams:(SpliceKitLiveCamMaskParams *)maskParams
                     backgroundColor:(CIColor *)backgroundColor
                            mirrored:(BOOL)mirrored
+                   timestampOverlay:(BOOL)timestampOverlay
                           recording:(BOOL)recording
                          canvasSize:(CGSize)canvasSize;
 - (CIImage *)imageFittedForCanvas:(CIImage *)image
@@ -251,23 +269,28 @@ typedef NS_ENUM(NSInteger, SpliceKitLiveCamSegmentationQuality) {
 @property (nonatomic, strong) dispatch_queue_t sessionQueue;
 @property (nonatomic, strong) dispatch_queue_t videoQueue;
 @property (nonatomic, strong) dispatch_queue_t audioQueue;
-@property (nonatomic, strong) AVCaptureSession *session;
-@property (nonatomic, strong) AVCaptureDeviceInput *videoInput;
+@property (atomic, strong) AVCaptureSession *session;
 @property (nonatomic, strong) AVCaptureDeviceInput *audioInput;
-@property (nonatomic, strong) AVCaptureVideoDataOutput *videoOutput;
-@property (nonatomic, strong) AVCaptureAudioDataOutput *audioOutput;
+@property (atomic, strong) AVCaptureVideoDataOutput *videoOutput;
+@property (atomic, strong) AVCaptureAudioDataOutput *audioOutput;
+@property (nonatomic, assign) BOOL previewReady;
+@property (atomic, assign) NSUInteger previewConfigurationGeneration;
+@property (nonatomic, assign) BOOL previewReconfigurePending;
+@property (nonatomic, strong) SpliceKitLiveCamCaptureSettings *captureSettings;
+@property (nonatomic, assign) NSUInteger appliedMaskRevision;
 @property (nonatomic, strong) CIImage *latestPreviewImage;
 @property (nonatomic, assign) BOOL previewDrawPending;
 @property (nonatomic, assign) BOOL cameraAuthorized;
 @property (nonatomic, assign) BOOL microphoneAuthorized;
-@property (nonatomic, assign) BOOL recordingActive;
+@property (atomic, assign) BOOL recordingActive;
 @property (nonatomic, assign) BOOL finalizingRecording;
-@property (nonatomic, assign) BOOL writerDidStart;
-@property (nonatomic, assign) CMTime writerStartTime;
+// The video queue owns the writer. Audio may use it only between handoff and drain.
+@property (atomic, copy) NSString *writerFailure;
 @property (nonatomic, strong) AVAssetWriter *assetWriter;
 @property (nonatomic, strong) AVAssetWriterInput *videoWriterInput;
-@property (nonatomic, strong) AVAssetWriterInput *audioWriterInput;
 @property (nonatomic, strong) AVAssetWriterInputPixelBufferAdaptor *pixelBufferAdaptor;
+@property (nonatomic, strong) AVAssetWriterInput *audioWriterInput;
+@property (nonatomic, assign) CMTime audioWriterStartTime;
 @property (nonatomic, assign) CGSize recordingCanvasSize;
 @property (nonatomic, assign) BOOL recordingIsTransparent;
 @property (nonatomic, strong) NSURL *temporaryRecordingURL;
@@ -279,8 +302,8 @@ typedef NS_ENUM(NSInteger, SpliceKitLiveCamSegmentationQuality) {
 @property (nonatomic, copy) NSString *recordingEventName;
 @property (nonatomic, strong) NSTimer *elapsedTimer;
 @property (nonatomic, strong) NSDate *recordingStartDate;
-@property (nonatomic, assign) NSUInteger droppedVideoFrames;
-@property (nonatomic, assign) NSUInteger droppedAudioFrames;
+@property (atomic, assign) NSUInteger droppedVideoFrames;
+@property (atomic, assign) NSUInteger droppedAudioFrames;
 @property (atomic, assign) NSUInteger sourceAudioDiscontinuities;
 @property (atomic, assign) NSUInteger sourceAudioGapFrames;
 @property (atomic, assign) double capturedAudioSampleRate;
@@ -322,6 +345,7 @@ typedef NS_ENUM(NSInteger, SpliceKitLiveCamSegmentationQuality) {
 - (SpliceKitLiveCamBackgroundMode)selectedBackgroundMode;
 - (NSString *)selectedBackgroundModeName;
 - (void)persistDefaults;
+- (void)publishCaptureSettings;
 - (void)restoreSavedControlSelections;
 - (NSString *)selectedBackgroundColorKey;
 @end
@@ -378,7 +402,7 @@ typedef struct {
 - (void)stopPreviewSession;
 - (void)deviceSelectionChanged:(id)sender;
 - (void)configurationChanged:(id)sender;
-- (void)reconfigurePreviewSession;
+- (void)reconfigurePreviewSessionKeepingStatus:(BOOL)keepStatus;
 @end
 
 @interface SpliceKitLiveCamPanel (CaptureDevices)
@@ -394,7 +418,6 @@ typedef struct {
 
 @interface SpliceKitLiveCamPanel (Audio)
 - (NSDictionary<NSString *, id> *)audioWriterSettingsForCurrentSession;
-- (void)resetAudioDiagnosticsForRecording;
 - (void)trackAudioFormatAndContinuityFromSampleBuffer:(CMSampleBufferRef)sampleBuffer;
 - (void)handleAudioMeterFromSampleBuffer:(CMSampleBufferRef)sampleBuffer;
 - (void)appendAudioSampleBuffer:(CMSampleBufferRef)sampleBuffer;
@@ -403,6 +426,7 @@ typedef struct {
 @interface SpliceKitLiveCamPanel (Recording)
 - (void)recordClicked:(id)sender;
 - (void)stopClicked:(id)sender;
+- (void)reportRecordingFailure:(NSString *)failure;
 - (void)appendVideoFrame:(CIImage *)image atTime:(CMTime)presentationTime;
 @end
 
@@ -422,7 +446,6 @@ CIColor *SpliceKitLiveCamBackgroundCIColor(NSString *key);
 extern NSString * const kLiveCamVideoDeviceKey;
 extern NSString * const kLiveCamAudioDeviceKey;
 extern NSString * const kLiveCamResolutionKey;
-extern NSString * const kLiveCamTimestampOverlayKey;
 NSString *SpliceKitLiveCamString(id value);
 NSString *SpliceKitLiveCamTrimmedString(id value);
 
