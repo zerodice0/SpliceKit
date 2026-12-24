@@ -10,7 +10,7 @@ for i = 1, 200 do
     local now = pos.seconds or 0
     if now <= last_pos then break end
     last_pos = now
-    local r = sk.rpc("transitions.apply", {name = "Cross Dissolve", freeze_extend = true})
+    local r = sk.rpc("transitions.apply", {name = "Cross Dissolve", freezeExtend = true})
     if r and not r.error then
         added = added + 1
     else

@@ -343,19 +343,22 @@ apply_transition(name="Flow")         # apply Flow transition there
 ```
 
 ### Freeze Extend (not enough media handles)
-When clips don't have enough extra media beyond their edges for a transition, FCP normally
-shows a dialog offering to ripple trim. SpliceKit adds a third option: **"Use Freeze Frames"**.
+When clips don't have enough extra media beyond their edges for a transition, FCP trims the
+clips to make them overlap, which shortens the project. SpliceKit can freeze the frames at the
+cut instead, so every clip keeps its place and its visible frames.
 
-- **UI button**: Whenever the "not enough extra media" dialog appears (including manual use),
-  a "Use Freeze Frames" button is added. It extends clip edges with freeze frames and
-  re-applies the transition without shortening the project.
-- **API parameter**: Use `freeze_extend=True` to automatically extend with freeze frames:
+- **API parameter**: `freeze_extend=True` (the default) adds freeze frames only where media is
+  missing. The transition and its freeze frames are one undo step:
 ```
-apply_transition(name="Cross Dissolve", freeze_extend=True)  # auto freeze-extend if needed
+apply_transition(name="Cross Dissolve")                       # freeze frames if needed
+apply_transition(name="Cross Dissolve", freeze_extend=False)  # let FCP trim the clips
 ```
+- **UI button**: After FCP trims clips for a transition, its "Clips were trimmed to create the
+  transition" dialog also has a **"Use Freeze Frames"** button. It undoes the trim and adds the
+  transition again with freeze frames.
 
-This creates freeze frames at the outgoing clip's last frame and the incoming clip's first
-frame, providing the media handles needed for the transition overlap.
+`apply_transition_to_all_clips()` also uses freeze frames. If one side of a cut cannot be
+frozen (a gap or still without spare media), FCP trims the clips as usual.
 
 ## Command Palette
 ```

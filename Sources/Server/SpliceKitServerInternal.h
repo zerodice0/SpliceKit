@@ -282,30 +282,9 @@ double SpliceKit_channelValueAtTime(id channel, SpliceKit_CMTime time);
 BOOL SpliceKit_setChannelValueAtTimeWithOptions(id channel, double value, SpliceKit_CMTime time, unsigned int options);
 void SpliceKit_collectTitleText(id folder, NSMutableArray *results, int depth);
 
-// SpliceKitTransitions.m
-double SpliceKit_transitionFrameDurationSeconds(id timeline);
-double SpliceKit_transitionCurrentTimeSeconds(id timeline);
-BOOL SpliceKit_transitionSeekToSeconds(id timeline, double seconds);
+// SpliceKitTransitionsTimeline.m
 BOOL SpliceKit_sendTimelineSimpleAction(id timeline, NSString *selectorName);
-BOOL SpliceKit_transitionGetItemBounds(id item, double *outStart, double *outEnd);
-BOOL SpliceKit_transitionGetItemBoundsInContext(id context, id item,
-    double *outStart, double *outEnd);
-BOOL SpliceKit_transitionSelectItem(id timeline, id item);
-NSArray *SpliceKit_transitionContainedItems(id timeline);
-id SpliceKit_transitionFindRightClipInItems(NSArray *items, double timeSeconds, double frame);
-id SpliceKit_transitionFindRightClipNearTime(id timeline, double timeSeconds, double frame);
-id SpliceKit_transitionFindLeftClipNearTime(id timeline, double timeSeconds, double frame);
-NSArray *SpliceKit_transitionCandidateItems(id objects);
 NSUInteger SpliceKit_transitionCount(id timeline);
-BOOL SpliceKit_transitionExistsNearTime(id timeline, double timeSeconds, double tolerance);
-
-// SpliceKitFreezeExtend.m
-extern BOOL sFreezeExtendPendingAutoAccept;
-extern BOOL sFreezeExtendDidApply;
-void SpliceKit_clearFreezeExtendTransientState(void);
-BOOL SpliceKit_waitForTransitionInsertion(id timeline, NSUInteger previousCount,
-    NSTimeInterval timeoutSeconds);
-double SpliceKit_defaultTransitionDurationSeconds(id timeline);
 
 // SpliceKitMediaBrowser.m
 id SpliceKit_mediaRangeObject(id clip, SpliceKit_CMTimeRange range);

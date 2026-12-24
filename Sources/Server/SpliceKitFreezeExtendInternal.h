@@ -9,13 +9,16 @@
 #import "SpliceKitServerInternal.h"
 
 #pragma GCC visibility push(hidden)
-extern IMP sOrigDisplayTransitionAlert;
-extern BOOL sFreezeExtendForceOverlap;
-extern double sFreezeExtendTargetClipStart;
+// While active, transitions added to `sequence` get missing media from freeze frames.
 void SpliceKit_beginFreezeExtend(id sequence);
-BOOL SpliceKit_isFreezeExtendSequence(id sequence);
-double SpliceKit_transitionTargetStart(id objects, id context);
-char SpliceKit_swizzled_displayTransitionAlert(id self, SEL cmd, char *result);
+void SpliceKit_endFreezeExtend(void);
+extern BOOL sFreezeExtendDidApply;
+extern NSString *sFreezeExtendFailure;
+
+// Adds freeze frames beyond the edges a transition of `duration` will use.
+// Runs inside the open edit that adds the transition. Returns NO after a failed change.
+BOOL SpliceKit_addFreezeFrameHandles(id sequence, id objects, BOOL before, BOOL after,
+                                     CMTime duration, BOOL *extended, NSError **error);
 #pragma GCC visibility pop
 
 #endif

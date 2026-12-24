@@ -34,7 +34,7 @@
     - sk.rpc("transcript.open/getState/deleteSilences/close") --
       the full transcript lifecycle from open to cleanup
     - sk.rpc("scene.detect", {...}) for visual scene change detection
-    - sk.rpc("transitions.apply", {freeze_extend=true}) -- automatically
+    - sk.rpc("transitions.apply", {freezeExtend=true}) -- automatically
       creates freeze frames when media handles are insufficient
     - u.is_real_clip() to filter gaps/transitions when iterating
     - Statistics accumulator (stats table) for the final report
@@ -183,7 +183,7 @@ if #scene_times > 0 then
     sk.log(string.format("[AutoEditor] Found %d scene changes, markers added", #scene_times))
 
     -- Add transitions at scene breaks.
-    -- freeze_extend=true tells SpliceKit to create freeze frames at
+    -- freezeExtend=true tells SpliceKit to create freeze frames at
     -- clip edges if there are not enough media handles for the transition.
     -- Without this, FCP would show a dialog asking to ripple-trim.
     if CONFIG.add_transitions and #scene_times > 0 then
@@ -196,7 +196,7 @@ if #scene_times > 0 then
             sk.timeline("nextEdit")
             local ok = sk.rpc("transitions.apply", {
                 name = CONFIG.transition_name,
-                freeze_extend = true
+                freezeExtend = true
             })
             if ok and not ok.error then
                 added = added + 1

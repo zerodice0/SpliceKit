@@ -146,8 +146,7 @@ def apply_transition(name: str = "", effectID: str = "", freeze_extend: bool = T
         params["effectID"] = effectID
     if name:
         params["name"] = name
-    if freeze_extend:
-        params["freezeExtend"] = True
+    params["freezeExtend"] = freeze_extend
 
     r = bridge.call("transitions.apply", **params)
     if _err(r):
@@ -165,6 +164,7 @@ def apply_transition_to_all_clips() -> str:
 
     This selects all clips and adds the default transition at every edit point
     in a single operation. Much faster than applying transitions one at a time.
+    Clips without enough extra media get freeze frames, so the project keeps its length.
 
     Use list_transitions() to see which transition is currently set as default.
     """

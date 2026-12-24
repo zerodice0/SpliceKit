@@ -9,7 +9,7 @@
 #pragma mark - Transition Handlers
 //
 // List and apply FCP's 376+ built-in transitions. The freeze_extend option
-// auto-extends clip edges with hold frames when there's not enough media overlap.
+// adds freeze frames beyond clip edges when there's not enough media overlap.
 //
 NSDictionary *SpliceKit_handleTransitionsList(NSDictionary *params) {
     NSString *filter = params[@"filter"];
@@ -83,6 +83,11 @@ NSDictionary *SpliceKit_handleTransitionsList(NSDictionary *params) {
     return result ?: @{@"error": @"Failed to list transitions"};
 }
 
+static BOOL SpliceKit_waitForTransitionInsertion(id timeline, NSUInteger previousCount, NSTimeInterval timeout) {
+    SpliceKit_spinUntil(timeout, ^BOOL{ return SpliceKit_transitionCount(timeline) > previousCount; });
+    return SpliceKit_transitionCount(timeline) > previousCount;
+}
+
 NSDictionary *SpliceKit_handleTransitionsApply(NSDictionary *params) {
     NSString *effectID = SpliceKit_jsonString(params[@"effectID"]);
     NSString *name = SpliceKit_jsonString(params[@"name"]);
@@ -120,15 +125,18 @@ NSDictionary *SpliceKit_handleTransitionsApply(NSDictionary *params) {
                 } else {
                     [NSApp sendAction:add to:nil from:nil];
                 }
-                if (!SpliceKit_waitForTransitionInsertion(timeline, before, freezeExtend ? 2.0 : 0.5)) {
+                if (freezeExtend && sFreezeExtendFailure) {
+                    result = @{@"error": sFreezeExtendFailure};
+                    return;
+                }
+                if (!SpliceKit_waitForTransitionInsertion(timeline, before, 0.5)) {
                     result = @{@"error": @"No transition was inserted at the current edit point"};
                     return;
                 }
                 result = @{@"status": @"ok", @"transition": effect[@"name"], @"effectID": resolvedID,
-                           @"freezeExtended": @(sFreezeExtendDidApply)};
+                           @"freezeExtended": freezeExtend && sFreezeExtendDidApply ? @YES : @NO};
             } @finally {
-                sFreezeExtendDidApply = NO;
-                SpliceKit_clearFreezeExtendTransientState();
+                SpliceKit_endFreezeExtend();
                 if (saved) [defaults setObject:saved forKey:key];
                 else [defaults removeObjectForKey:key];
             }

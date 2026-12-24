@@ -190,9 +190,9 @@ NSDictionary *SpliceKit_handleAudioBusDiagnostics(NSString *method, NSDictionary
 // Each one fixes a pain point or adds a capability that FCP doesn't have natively.
 //
 
-// When FCP says "not enough extra media for this transition", we add a third
-// button: "Use Freeze Frames". It extends clip edges with hold frames so the
-// transition can overlap without shortening the project.
+// When clips lack the media for a transition, FCP trims them and asks whether to keep it.
+// We add a third button, "Use Freeze Frames", which freezes the frames at the cut so the
+// transition fits without shortening the project.
 void SpliceKit_installTransitionFreezeExtendSwizzle(void);
 
 // Lets you drag an effect onto empty timeline space to auto-create an adjustment

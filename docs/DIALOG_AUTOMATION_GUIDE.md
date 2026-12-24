@@ -206,11 +206,13 @@ click_dialog_button(button="Share")
 
 ### "Not Enough Media" Transition Warning
 
-When applying a transition and clips don't have enough media handles:
+When clips don't have enough media handles, FCP trims them and then asks whether to keep the
+transition. `apply_transition` adds freeze frames instead and shows no dialog, unless
+`freeze_extend=False`:
 
 ```python
-# Apply transition
-apply_transition(name="Cross Dissolve")
+# Apply transition and let FCP trim the clips
+apply_transition(name="Cross Dissolve", freeze_extend=False)
 
 # Check if the media handle warning appeared
 dialog = detect_dialog()
@@ -218,11 +220,11 @@ dialog = detect_dialog()
 # Option A: Use freeze frames (SpliceKit addition)
 click_dialog_button(button="Use Freeze Frames")
 
-# Option B: Let FCP ripple trim
-click_dialog_button(button="OK")
+# Option B: Keep the trimmed clips
+click_dialog_button(button="Keep Transition")
 
-# Option C: Cancel
-click_dialog_button(button="Cancel")
+# Option C: Undo the transition and the trim
+click_dialog_button(button="Remove Transition")
 ```
 
 ### Save Changes Dialog

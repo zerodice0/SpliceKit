@@ -108,8 +108,6 @@ Server/SpliceKitFlexMusicOutput.m
 Server/SpliceKitFlexMusicTiming.m
 Server/SpliceKitFreezeExtend.m
 Server/SpliceKitFreezeExtendHold.m
-Server/SpliceKitFreezeExtendRepair.m
-Server/SpliceKitFreezeExtendReplay.m
 Server/SpliceKitHandles.m
 Server/SpliceKitInspector.m
 Server/SpliceKitInspectorChannels.m

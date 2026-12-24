@@ -4,6 +4,7 @@
 //
 
 #import "SpliceKitTimelineActionsInternal.h"
+#import "SpliceKitFreezeExtendInternal.h"
 #import "SpliceKitTimelineEdit.h"
 
 BOOL SpliceKit_tryTimelineHistoryAction(NSString *action, NSDictionary *__strong *result) {
@@ -73,15 +74,23 @@ BOOL SpliceKit_tryTimelineTransitionAction(NSString *action, NSDictionary *__str
 
                 // Add transition — FCP adds to all edit points when all clips selected
                 SEL addSel = @selector(addTransition:);
-                if ([timelineModule respondsToSelector:addSel]) {
-                    ((void (*)(id, SEL, id))objc_msgSend)(timelineModule, addSel, nil);
-                } else {
-                    [[NSApplication sharedApplication] sendAction:addSel to:nil from:nil];
+                SpliceKit_beginFreezeExtend(((id (*)(id, SEL))objc_msgSend)(timelineModule, @selector(sequence)));
+                @try {
+                    if ([timelineModule respondsToSelector:addSel]) {
+                        ((void (*)(id, SEL, id))objc_msgSend)(timelineModule, addSel, nil);
+                    } else {
+                        [[NSApplication sharedApplication] sendAction:addSel to:nil from:nil];
+                    }
+                } @finally {
+                    SpliceKit_endFreezeExtend();
+                }
+                if (sFreezeExtendFailure) {
+                    allResult = @{@"error": sFreezeExtendFailure};
+                    return;
                 }
 
                 __block NSUInteger after = SpliceKit_transitionCount(timelineModule);
                 if (after == before) {
-                    // FCP may be asking whether to overlap clips with no media handles.
                     SpliceKit_spinUntil(0.5, ^BOOL{
                         after = SpliceKit_transitionCount(timelineModule);
                         return after > before;
@@ -96,7 +105,8 @@ BOOL SpliceKit_tryTimelineTransitionAction(NSString *action, NSDictionary *__str
                     @"action": @"addTransitionToAll",
                     @"status": @"ok",
                     @"transitionsAdded": @(added),
-                    @"totalTransitions": @(after)
+                    @"totalTransitions": @(after),
+                    @"freezeExtended": sFreezeExtendDidApply ? @YES : @NO
                 };
             } @catch (NSException *e) {
                 allResult = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};

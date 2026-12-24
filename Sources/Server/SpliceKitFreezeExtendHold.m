@@ -1,126 +1,84 @@
 //
 //  SpliceKitFreezeExtendHold.m
-//  Extends media with hold frames when the legacy transition alert is raised.
+//  Gives clips the media a transition needs beyond a cut by freezing their edge frames.
 //
 
 #import "SpliceKitFreezeExtendInternal.h"
-#import "SpliceKitTimelineEdit.h"
 
-static NSString *SpliceKit_applyHoldFrameExtension(id sequence, id clip, CMTime frame, CMTime holdDuration, BOOL atStart) {
-    SEL hold = @selector(operationRetimeHoldPreset:holdComponentTime:duration:newHoldComponentTime:error:);
-    SEL resolve = @selector(operationResolveLaneConflictsAfterRetimeExcludingObjects:error:);
-    SEL trim = @selector(operationTrimEdit:endEdits:edgeType:byDelta:trimCommand:trimFlags:temporalResolutionMode:animationHint:error:);
-    if (![sequence respondsToSelector:hold] || ![sequence respondsToSelector:resolve] ||
-        (!atStart && ![sequence respondsToSelector:trim])) {
-        return @"This Final Cut Pro version cannot extend a clip with hold frames";
-    }
-    if (((id (*)(id, SEL))objc_msgSend)(clip, @selector(sequence)) != sequence ||
-        ![clip respondsToSelector:@selector(clippedRange)] || ![clip respondsToSelector:@selector(duration)]) {
-        return @"The clip changed before its hold frame could be applied";
-    }
-
-    CMTimeRange range = ((CMTimeRange (*)(id, SEL))STRET_MSG)(clip, @selector(clippedRange));
-    CMTime previousDuration = ((CMTime (*)(id, SEL))STRET_MSG)(clip, @selector(duration));
-    if (!CMTIME_IS_NUMERIC(range.start) || !CMTIME_IS_NUMERIC(range.duration) || range.duration.value <= 0 ||
-        !CMTIME_IS_NUMERIC(previousDuration) || previousDuration.value <= 0) return @"Invalid clip range for a hold frame";
-    CMTime componentTime = atStart ? range.start : CMTimeMaximum(range.start, CMTimeSubtract(CMTimeRangeGetEnd(range), frame));
-    CMTime newComponentTime = kCMTimeInvalid;
-    NSError *error = nil;
-    NSArray *items = @[clip];
-    typedef BOOL (*HoldFn)(id, SEL, id, CMTime, CMTime, CMTime *, NSError **);
-    if (!((HoldFn)objc_msgSend)(sequence, hold, items, componentTime, holdDuration, &newComponentTime, &error)) {
-        return error.localizedDescription ?: @"Could not extend the clip with a hold frame";
-    }
-
-    CMTime duration = ((CMTime (*)(id, SEL))STRET_MSG)(clip, @selector(duration));
-    CMTime extension = CMTimeSubtract(duration, previousDuration);
-    if (!CMTIME_IS_NUMERIC(extension) || extension.value <= 0) return @"The hold frame did not extend the clip";
-    if (!atStart) {
-        CMTime delta = CMTimeSubtract(kCMTimeZero, extension);
-        typedef BOOL (*TrimFn)(id, SEL, id, id, int, CMTime, int, int, int, id, NSError **);
-        if (!((TrimFn)objc_msgSend)(sequence, trim, nil, items, 0, delta, 1, 2, 0, nil, &error)) {
-            return error.localizedDescription ?: @"Could not trim the hold frame";
-        }
-    }
-    typedef BOOL (*ResolveFn)(id, SEL, id, NSError **);
-    return ((ResolveFn)objc_msgSend)(sequence, resolve, items, &error) ? nil
-        : error.localizedDescription ?: @"Could not resolve lanes after extending the clip";
+static CMTimeRange SpliceKit_itemRange(id item, SEL selector) {
+    return ((CMTimeRange (*)(id, SEL))STRET_MSG)(item, selector);
 }
 
-static BOOL sHoldPending;
+static BOOL SpliceKit_clipHasHandle(id clip, BOOL atStart, CMTime needed) {
+    CMTimeRange visible = SpliceKit_itemRange(clip, @selector(clippedRange));
+    CMTimeRange media = SpliceKit_itemRange(clip, @selector(unclippedRange));
+    CMTime available = atStart ? CMTimeSubtract(visible.start, media.start)
+                               : CMTimeSubtract(CMTimeRangeGetEnd(media), CMTimeRangeGetEnd(visible));
+    return CMTimeCompare(available, needed) >= 0;
+}
 
-char SpliceKit_swizzled_displayTransitionAlert(id self, SEL cmd, char *result) {
-    typedef char (*AlertFn)(id, SEL, char *);
-    if (!SpliceKit_isFreezeExtendSequence(self)) {
-        return ((AlertFn)sOrigDisplayTransitionAlert)(self, cmd, result);
+static BOOL SpliceKit_clipCanBeFrozen(id clip) {
+    return [clip respondsToSelector:@selector(canBeRetimed)] &&
+        ((BOOL (*)(id, SEL))objc_msgSend)(clip, @selector(canBeRetimed));
+}
+
+// The hold goes inside the clip and pushes later frames back. Moving the visible range with
+// them hides the added part beyond the cut, so the clip looks the same and keeps its place.
+static BOOL SpliceKit_freezeClipEdge(id sequence, id clip, BOOL atStart, CMTime needed, CMTime frame,
+                                     BOOL *extended, NSError **error) {
+    if (SpliceKit_clipHasHandle(clip, atStart, needed)) return YES;
+    CMTimeRange visible = SpliceKit_itemRange(clip, @selector(clippedRange));
+    CMTimeRange media = SpliceKit_itemRange(clip, @selector(unclippedRange));
+    CMTime lastFrame = CMTimeSubtract(CMTimeRangeGetEnd(visible), frame);
+    CMTime edge = atStart ? visible.start : CMTimeMaximum(visible.start, lastFrame);
+    CMTime newEdge = kCMTimeInvalid;
+    typedef BOOL (*HoldFn)(id, SEL, id, CMTime, CMTime, CMTime *, NSError **);
+    if (!((HoldFn)objc_msgSend)(sequence, @selector(operationRetimeHoldPreset:holdComponentTime:duration:newHoldComponentTime:error:),
+                                @[clip], edge, needed, &newEdge, error)) return NO;
+
+    CMTime added = CMTimeSubtract(SpliceKit_itemRange(clip, @selector(unclippedRange)).duration, media.duration);
+    if (atStart) visible.start = CMTimeAdd(visible.start, added);
+    ((void (*)(id, SEL, CMTimeRange))objc_msgSend)(clip, @selector(setClippedRange:), visible);
+    if (!CMTIME_IS_NUMERIC(added) || !SpliceKit_clipHasHandle(clip, atStart, needed)) {
+        if (error) *error = [NSError errorWithDomain:@"SpliceKitFreezeExtend" code:1 userInfo:@{
+            NSLocalizedDescriptionKey: @"The freeze frame did not extend the clip"}];
+        return NO;
     }
+    *extended = YES;
+    return YES;
+}
 
-    id timeline = SpliceKit_getActiveTimelineModule();
-    if (((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence)) != self) {
-        return ((AlertFn)sOrigDisplayTransitionAlert)(self, cmd, result);
-    }
+BOOL SpliceKit_addFreezeFrameHandles(id sequence, id objects, BOOL before, BOOL after,
+                                     CMTime duration, BOOL *extended, NSError **error) {
+    if (![sequence respondsToSelector:@selector(operationRetimeHoldPreset:holdComponentTime:duration:newHoldComponentTime:error:)] ||
+        ![sequence respondsToSelector:@selector(editingFrameDuration)] || !CMTIME_IS_NUMERIC(duration)) return YES;
+    CMTime frame = ((CMTime (*)(id, SEL))STRET_MSG)(sequence, @selector(editingFrameDuration));
+    if (!CMTIME_IS_NUMERIC(frame) || frame.value <= 0) return YES;
+    // Half of the transition lies on each side of the cut. When FCP adds transitions to both edges
+    // of a clip at once, it shortens them unless every handle covers the whole transition.
+    double seconds = CMTimeGetSeconds(duration) / (before && after ? 1 : 2);
+    int64_t frames = (int64_t)ceil(seconds / CMTimeGetSeconds(frame) - 0.001);
+    CMTime needed = CMTimeMultiply(frame, (int32_t)MAX(1, frames));
 
-    double frame = SpliceKit_transitionFrameDurationSeconds(timeline);
-    double cut = isfinite(sFreezeExtendTargetClipStart) ? sFreezeExtendTargetClipStart
-        : SpliceKit_transitionCurrentTimeSeconds(timeline);
-    double halfDuration = SpliceKit_defaultTransitionDurationSeconds(timeline) / 2;
-    id left = SpliceKit_transitionFindLeftClipNearTime(timeline, cut, frame);
-    id right = SpliceKit_transitionFindRightClipNearTime(timeline, cut, frame);
-    double ls = 0, le = 0, rs = 0, re = 0;
-    BOOL hasLeft = SpliceKit_transitionGetItemBounds(left, &ls, &le);
-    BOOL hasRight = SpliceKit_transitionGetItemBounds(right, &rs, &re);
-    BOOL extendLeft = hasLeft && le - ls < halfDuration;
-    BOOL extendRight = hasRight && re - rs < halfDuration;
-    if (sHoldPending || (!extendLeft && !extendRight)) {
-        sFreezeExtendForceOverlap = YES;
-        if (result) *result = 1;
-        return 1;
-    }
-
-    if (result) *result = 0;
-    sHoldPending = YES;
-    SpliceKit_executeOnMainThreadAsync(^{
-        @try {
-            if (!SpliceKit_isFreezeExtendSequence(self) || SpliceKit_getActiveTimelineModule() != timeline ||
-                ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence)) != self || SpliceKit_openEditError(self)) return;
-            NSString *failure = SpliceKit_performTimelineEdit(@"Extend Transition with Hold Frames", ^NSString *(id active, id sequence, id root) {
-                if (active != timeline || sequence != self) return @"The transition's timeline is no longer active";
-                CMTime frameTime = ((CMTime (*)(id, SEL))STRET_MSG)(timeline, @selector(sequenceFrameDuration));
-                if (!CMTIME_IS_NUMERIC(frameTime) || frameTime.value <= 0) return @"Could not read the project frame duration";
-                CMTime duration = CMTimeMakeWithSeconds(MAX(2.0, halfDuration), frameTime.timescale);
-                NSString *error = extendLeft ? SpliceKit_applyHoldFrameExtension(sequence, left, frameTime, duration, NO) : nil;
-                if (!error && extendRight) error = SpliceKit_applyHoldFrameExtension(sequence, right, frameTime, duration, YES);
-                return error;
-            });
-            if (failure) {
-                SpliceKit_log(@"[FreezeExtend] %@", failure);
-                return;
-            }
-
-            double newCut = cut;
-            double rightEnd;
-            if (hasRight) SpliceKit_transitionGetItemBounds(right, &newCut, &rightEnd);
-            SpliceKit_transitionSeekToSeconds(timeline, MAX(0, newCut - frame));
-            SpliceKit_sendTimelineSimpleAction(timeline, @"deselectAll:");
-            SpliceKit_sendTimelineSimpleAction(timeline, @"nextEdit:");
-
-            NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-            NSString *key = @"FFSequenceTransDefaultDuration";
-            id saved = [defaults objectForKey:key];
-            NSUInteger before = SpliceKit_transitionCount(timeline);
-            @try {
-                double shortest = MIN(hasLeft ? le - ls : DBL_MAX, hasRight ? re - rs : DBL_MAX);
-                [defaults setFloat:(float)MAX(frame * 2, shortest * 2) forKey:key];
-                sFreezeExtendForceOverlap = YES;
-                SpliceKit_sendTimelineSimpleAction(timeline, @"addTransition:");
-                sFreezeExtendDidApply = SpliceKit_transitionCount(timeline) > before;
-            } @finally {
-                if (saved) [defaults setObject:saved forKey:key];
-                else [defaults removeObjectForKey:key];
-            }
-        } @finally {
-            sHoldPending = NO;
+    for (id object in [objects isKindOfClass:NSArray.class] ? [objects copy] : [objects allObjects]) {
+        id container = ((id (*)(id, SEL))objc_msgSend)(object, @selector(container));
+        if (((BOOL (*)(id, SEL))objc_msgSend)(object, @selector(isTransition)) ||
+            ![container respondsToSelector:@selector(containedItems)]) continue;
+        NSArray *items = ((id (*)(id, SEL))objc_msgSend)(container, @selector(containedItems));
+        NSUInteger index = [items indexOfObjectIdenticalTo:object];
+        if (index == NSNotFound) continue;
+        for (NSUInteger cut = before ? index : index + 1; cut <= (after ? index + 1 : index); cut++) {
+            // The project's first and last edges fade within the clip and need no extra media.
+            if (cut == 0 || cut >= items.count) continue;
+            id left = items[cut - 1], right = items[cut];
+            if (((BOOL (*)(id, SEL))objc_msgSend)(left, @selector(isTransition)) ||
+                ((BOOL (*)(id, SEL))objc_msgSend)(right, @selector(isTransition))) continue;
+            // Overlapping still trims both clips when one side, such as a gap, cannot be extended.
+            if ((!SpliceKit_clipHasHandle(left, NO, needed) && !SpliceKit_clipCanBeFrozen(left)) ||
+                (!SpliceKit_clipHasHandle(right, YES, needed) && !SpliceKit_clipCanBeFrozen(right))) continue;
+            if (!SpliceKit_freezeClipEdge(sequence, left, NO, needed, frame, extended, error) ||
+                !SpliceKit_freezeClipEdge(sequence, right, YES, needed, frame, extended, error)) return NO;
         }
-    });
-    return 1;
+    }
+    return YES;
 }

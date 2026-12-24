@@ -456,7 +456,7 @@ sk.rpc("transitions.apply", {effectID = "HEFlowTransition"})
 ### Freeze Extend (When Not Enough Handles)
 
 ```lua
-sk.rpc("transitions.apply", {name = "Cross Dissolve", freeze_extend = true})
+sk.rpc("transitions.apply", {name = "Cross Dissolve", freezeExtend = true})
 ```
 
 ### Remove Effects
