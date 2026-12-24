@@ -57,12 +57,6 @@ typedef NS_ENUM(NSInteger, SpliceKitCommandCategory) {
 - (void)togglePalette;
 - (BOOL)isVisible;
 
-// Execute a command by action name
-- (NSDictionary *)executeCommand:(NSString *)action type:(NSString *)type;
-
-// Search commands
-- (NSArray<SpliceKitCommand *> *)searchCommands:(NSString *)query;
-
 // Get command at display row (accounting for AI row offset)
 - (SpliceKitCommand *)commandForDisplayRow:(NSInteger)row;
 
@@ -74,17 +68,33 @@ typedef NS_ENUM(NSInteger, SpliceKitCommandCategory) {
 @property (nonatomic, strong) NSString *gemmaModel;
 @property (nonatomic, strong) NSTask *mlxServerTask;
 
+@end
+
+@interface SpliceKitCommandPalette (FuzzySearch)
+// Search commands
+- (NSArray<SpliceKitCommand *> *)searchCommands:(NSString *)query;
+@end
+
+@interface SpliceKitCommandPalette (Execution)
+// Execute a command by action name
+- (NSDictionary *)executeCommand:(NSString *)action type:(NSString *)type;
+@end
+
+@interface SpliceKitCommandPalette (AppleIntelligence)
 // AI natural language (async, calls completion on main thread)
 - (void)executeNaturalLanguage:(NSString *)query completion:(void(^)(NSArray<NSDictionary *> *actions, NSString *error))completion;
+@end
 
+@interface SpliceKitCommandPalette (Gemma)
 // Gemma 4 agentic natural language (async, multi-turn tool-calling loop)
 - (void)executeNaturalLanguageGemma:(NSString *)query
                          completion:(void(^)(NSString *summary, NSString *error))completion;
+@end
 
+@interface SpliceKitCommandPalette (AppleAgentic)
 // Apple Intelligence agentic (FoundationModels + Tool protocol, multi-turn)
 - (void)executeNaturalLanguageAppleAgentic:(NSString *)query
                                 completion:(void(^)(NSString *summary, NSString *error))completion;
-
 @end
 
 #endif /* SpliceKitCommandPalette_h */

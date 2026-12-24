@@ -60,12 +60,12 @@ caption system doesn't support.
 ```
 ┌─────────────────────────────────────────────────────────────┐
 │  MCP Server (Python)                                        │
-│  mcp/server.py — tool definitions                           │
+│  mcp/splicekit_mcp/captions.py — tool definitions           │
 │  open_captions(), generate_captions(), set_caption_style()  │
 │         │  JSON-RPC over TCP :9876                          │
 ├─────────┼───────────────────────────────────────────────────┤
 │  RPC Server (ObjC)                                          │
-│  SpliceKitServer.m — captions.* namespace dispatch          │
+│  Sources/Server — captions.* dispatch and handlers          │
 │  SpliceKit_handleCaptionsGenerate(), etc.                   │
 │         │  Direct ObjC calls                                │
 ├─────────┼───────────────────────────────────────────────────┤
@@ -95,11 +95,11 @@ caption system doesn't support.
 | File | Role |
 |------|------|
 | `Sources/SpliceKitCaptionPanel.h` | Interface, enums, model classes |
-| `Sources/SpliceKitCaptionPanel.m` | Full implementation (~1800 lines) |
+| `Sources/Captions/` | Full implementation |
 | `Sources/SpliceKitTranscriptPanel.h` | Transcript word model, engine enum |
-| `Sources/SpliceKitTranscriptPanel.m` | Transcription engine, word extraction |
-| `Sources/SpliceKitServer.m` | RPC handlers (lines 4107-4242, dispatch 15594-15614) |
-| `mcp/server.py` | MCP tool definitions (lines 3362-3625) |
+| `Sources/Transcript/` | Transcription engine, word extraction |
+| `Sources/Server/SpliceKitCaptionRPC.m` | RPC handlers (dispatched in `SpliceKitServer.m`) |
+| `mcp/splicekit_mcp/captions.py` | MCP tool definitions |
 
 ---
 
@@ -109,16 +109,16 @@ caption system doesn't support.
 User calls generate_captions(style="bold_pop")
     │
     ▼
-MCP server.py: generate_captions() ──────────────────────────────
+MCP captions.py: generate_captions() ──────────────────────────────
     │  bridge.call("captions.generate", style="bold_pop", ...)
     ▼
-SpliceKitServer.m: SpliceKit_handleCaptionsGenerate()
+SpliceKitCaptionRPC.m: SpliceKit_handleCaptionsGenerate()
     │  1. Resolve preset → SpliceKitCaptionStyle object
     │  2. Merge parameter overrides via dictionary round-trip
     │  3. [panel setStyle:style]
     │  4. dispatch_async(global queue) → [panel generateCaptions]
     ▼
-SpliceKitCaptionPanel.m: generateCaptions()
+SpliceKitCaptionPanelTimeline.m: generateCaptions()
     │
     │  Step 1: Validate words exist (from prior transcription)
     │  Step 2: [self regroupSegments] — organize words into segments
@@ -301,7 +301,7 @@ and caption systems — it's the common data currency.
 The caption panel does NOT transcribe audio itself. It delegates to
 `SpliceKitTranscriptPanel` and reuses its word timing data.
 
-**Code path** (`SpliceKitCaptionPanel.m:1170-1224`):
+**Code path** (`SpliceKitCaptionPanelTranscription.m`):
 
 ```objc
 - (void)transcribeTimeline {
@@ -374,7 +374,7 @@ This is accessible via the MCP `set_caption_words()` tool and the JSON-RPC
 
 ## 5. Word Segmentation Algorithm
 
-Defined in `SpliceKitCaptionPanel.m:1247-1326`. Segmentation groups words into
+Defined in `SpliceKitCaptionPanelTranscription.m`. Segmentation groups words into
 display chunks — each segment becomes one "line" of captions on screen.
 
 ### Grouping Modes
@@ -457,7 +457,7 @@ function regroupSegments():
 
 ## 6. FCPXML Generation — The Core Engine
 
-This is the heart of the caption system. Located at `SpliceKitCaptionPanel.m:1445-1702`.
+This is the heart of the caption system. Located at `SpliceKitCaptionPanelTimeline.m`.
 
 ### 6.1 Timeline Property Detection
 
@@ -970,7 +970,7 @@ NSOpenPanel usage is unaffected.
 
 ## 9. Style Preset System
 
-12 built-in presets are defined as static objects in `SpliceKitCaptionPanel.m:217-408`.
+12 built-in presets are defined as static objects in `SpliceKitCaptionPanelModels.m`.
 They're created once via `dispatch_once` and cached.
 
 | # | ID | Name | Font | Size | Text Color | Highlight Color | Outline | Shadow | Position | Animation |
@@ -1101,7 +1101,7 @@ updates the style model and refreshes the preview:
 
 ## 11. RPC Server Integration
 
-The `captions.*` namespace is dispatched in `SpliceKitServer.m` at lines 15594-15614:
+The `captions.*` namespace is dispatched in `SpliceKitServer.m`:
 
 ```objc
 else if ([method isEqualToString:@"captions.open"])
@@ -1188,7 +1188,7 @@ static NSDictionary *SpliceKit_handleCaptionsSetWords(NSDictionary *params) {
 
 ## 12. MCP Tool Definitions
 
-The MCP tools in `mcp/server.py` (lines 3362-3625) provide the external API.
+The MCP tools in `mcp/splicekit_mcp/captions.py` provide the external API.
 Each tool maps to a `captions.*` JSON-RPC call.
 
 | MCP Tool | RPC Method | Purpose |
@@ -1349,7 +1349,7 @@ and FCP import — all handled by the existing system.
 
 ### 14.3 Custom Style: Extending the Preset System
 
-To add new presets, modify `builtInPresets` in `SpliceKitCaptionPanel.m`:
+To add new presets, modify `builtInPresets` in `SpliceKitCaptionPanelModels.m`:
 
 ```objc
 // 13. Your Custom Style
@@ -1398,8 +1398,8 @@ strategies that could be implemented:
 
 #### A. Pasteboard FCPXML Import
 
-SpliceKit already has a pasteboard import handler in `SpliceKitServer.m`
-(the `SpliceKit_handlePasteboardImportXML` function referenced at line 32).
+SpliceKit already has a pasteboard import handler in `Sources/Server/SpliceKitFCPXML.m`
+(the `SpliceKit_handlePasteboardImportXML` function).
 Instead of the SRT swizzle, you could import the FCPXML directly:
 
 ```objc
@@ -1582,42 +1582,42 @@ static NSString *SpliceKitCaption_escapeXML(NSString *str) {
 | File | Lines | Content |
 |------|-------|---------|
 | `Sources/SpliceKitCaptionPanel.h` | 155 | Interface, enums, SpliceKitCaptionStyle, SpliceKitCaptionSegment, SpliceKitCaptionPanel |
-| `Sources/SpliceKitCaptionPanel.m` | 1798 | Full implementation: UI, style presets, segmentation, FCPXML generation, import, export |
+| `Sources/Captions/` | ~4400 | Full implementation: UI, style presets, segmentation, FCPXML generation, import, export |
 | `Sources/SpliceKitTranscriptPanel.h` | 102 | SpliceKitTranscriptWord model, engine enum, panel interface |
-| `Sources/SpliceKitTranscriptPanel.m` | ~4000 | Transcription engines, word extraction, silence detection |
-| `Sources/SpliceKitServer.m:4107-4242` | 136 | RPC handlers for `captions.*` namespace |
-| `Sources/SpliceKitServer.m:15594-15614` | 21 | RPC dispatch table for `captions.*` |
-| `mcp/server.py:3362-3625` | 264 | MCP tool definitions for external API |
+| `Sources/Transcript/` | ~5700 | Transcription engines, word extraction, silence detection |
+| `Sources/Server/SpliceKitCaptionRPC.m` | ~690 | RPC handlers for `captions.*` namespace |
+| `Sources/Server/SpliceKitServer.m` | ~1000 | RPC dispatch table for `captions.*` |
+| `mcp/splicekit_mcp/captions.py` | ~330 | MCP tool definitions for external API |
 
-### Line-level index of key functions in SpliceKitCaptionPanel.m
+### Key functions in Sources/Captions
 
-| Lines | Function |
-|-------|----------|
-| 37-43 | `SpliceKitCaption_colorToFCPXML()` — NSColor → FCPXML string |
-| 45-54 | `SpliceKitCaption_colorFromString()` — FCPXML string → NSColor |
-| 56-65 | `SpliceKitCaption_escapeXML()` — XML entity escaping |
-| 69-97 | `SpliceKitCaptionStyle -init` — default style values |
-| 217-408 | `+builtInPresets` — all 12 style presets |
-| 411-416 | `+presetWithID:` — preset lookup |
-| 422-445 | `SpliceKitCaptionSegment -toDictionary` |
-| 491-518 | `SpliceKitCaptionPanel -init` — defaults (24fps, 1920x1080) |
-| 522-547 | `-setupPanelIfNeeded` — NSPanel creation |
-| 549-926 | `-buildUI:` — complete UI layout |
-| 969-1013 | `-syncUIFromStyle` — UI ← style model sync |
-| 1015-1061 | `-updatePreview` — live preview rendering |
-| 1170-1196 | `-transcribeTimeline` — delegate to transcript panel |
-| 1204-1224 | `-importWordsFromTranscriptPanel` — word transfer |
-| 1226-1243 | `-setWordsManually:` — external word injection |
-| 1247-1313 | `-regroupSegments` — segmentation algorithm |
-| 1335-1396 | `-detectTimelineProperties` — frame rate + resolution |
-| 1398-1403 | `SpliceKitCaption_durRational()` — seconds → rational time |
-| 1405-1426 | `-textStyleXMLWithID:color:isHighlight:` — text-style-def |
-| 1428-1436 | `-yOffsetForPosition` — vertical position calculation |
-| 1445-1702 | **`-generateCaptions`** — THE CORE: FCPXML build + import |
-| 1706-1731 | `-exportSRT:` — SRT subtitle export |
-| 1733-1751 | `-exportTXT:` — plain text export |
-| 1753-1759 | `-srtTimestamp:` — seconds → HH:MM:SS,mmm |
-| 1763-1796 | `-getState` — current panel state as dictionary |
+| Function |
+|----------|
+| `SpliceKitCaption_colorToFCPXML()` — NSColor → FCPXML string |
+| `SpliceKitCaption_colorFromString()` — FCPXML string → NSColor |
+| `SpliceKitCaption_escapeXML()` — XML entity escaping |
+| `SpliceKitCaptionStyle -init` — default style values |
+| `+builtInPresets` — all 12 style presets |
+| `+presetWithID:` — preset lookup |
+| `SpliceKitCaptionSegment -toDictionary` |
+| `SpliceKitCaptionPanel -init` — defaults (24fps, 1920x1080) |
+| `-setupPanelIfNeeded` — NSPanel creation |
+| `-buildUI:` — complete UI layout |
+| `-syncUIFromStyle` — UI ← style model sync |
+| `-updatePreview` — live preview rendering |
+| `-transcribeTimeline` — delegate to transcript panel |
+| `-importWordsFromTranscriptPanel` — word transfer |
+| `-setWordsManually:` — external word injection |
+| `-regroupSegments` — segmentation algorithm |
+| `-detectTimelineProperties` — frame rate + resolution |
+| `SpliceKitCaption_durRational()` — seconds → rational time |
+| `-textStyleXMLWithID:color:isHighlight:` — text-style-def |
+| `-yOffsetForPosition` — vertical position calculation |
+| **`-generateCaptions`** — THE CORE: FCPXML build + import |
+| `-exportSRT:` — SRT subtitle export |
+| `-exportTXT:` — plain text export |
+| `-srtTimestamp:` — seconds → HH:MM:SS,mmm |
+| `-getState` — current panel state as dictionary |
 
 ---
 ---
@@ -1744,7 +1744,7 @@ and switch to the superior pasteboard FCPXML import path.
 
 Change the defaults that matter most for social media look:
 
-**File: `SpliceKitCaptionPanel.m` — `-init` (line 502-518)**
+**File: `SpliceKitCaptionPanel.m` — `-init`**
 
 ```objc
 // Current defaults:
@@ -1756,7 +1756,7 @@ _maxCharsPerSegment = 40;    // → change to 20
 // - position should be center (not bottom) for Reels/TikTok
 ```
 
-**File: `SpliceKitCaptionPanel.m` — `builtInPresets` (lines 217-408)**
+**File: `SpliceKitCaptionPanelModels.m` — `builtInPresets`**
 
 Add a new preset optimized for social media short-form content:
 
@@ -1792,7 +1792,7 @@ FCP then renders SRT captions using its built-in caption styling, not our styled
 titles.
 
 **The fix:** Use `SpliceKit_handlePasteboardImportXML()` which is already
-implemented in `SpliceKitServer.m:1018`. This writes FCPXML to NSPasteboard
+implemented in `Sources/Server/SpliceKitFCPXML.m`. This writes FCPXML to NSPasteboard
 with FCP's custom `IXXMLPasteboardType`, then triggers `FFXMLTranslationTask`
 to import it directly. No dialogs, no file I/O, and **all styling is preserved**.
 
@@ -1810,7 +1810,7 @@ This is a single function call replacing ~80 lines of swizzle code.
 
 #### 1c. Update MCP generate_captions defaults
 
-**File: `mcp/server.py` — `generate_captions()` (line 3535)**
+**File: `mcp/splicekit_mcp/captions.py` — `generate_captions()`**
 
 ```python
 def generate_captions(style: str = "", position: str = "center",  # was "bottom"
@@ -3169,10 +3169,10 @@ or exceeds legacy caption extension.
 
 | File | Action | Purpose |
 |------|--------|---------|
-| `Sources/SpliceKitCaptionPanel.m` | Modify | Default changes, pasteboard import, animation generation, background box, template support |
+| `Sources/Captions/` | Modify | Default changes, pasteboard import, animation generation, background box, template support |
 | `Sources/SpliceKitCaptionPanel.h` | Modify | New properties (showBackground, templatePath), new enum values |
-| `Sources/SpliceKitServer.m` | Modify | New RPC methods for template management |
-| `mcp/server.py` | Modify | New MCP tools, updated defaults |
+| `Sources/Server/SpliceKitCaptionRPC.m` | Modify | New RPC methods for template management |
+| `mcp/splicekit_mcp/captions.py` | Modify | New MCP tools, updated defaults |
 | `templates/Bold Pop.motn` | Create | Motion project for Bold Pop template |
 | `templates/Neon Glow.motn` | Create | Motion project for Neon Glow template |
 | `templates/Social Reels.motn` | Create | Motion project for Social Reels template |

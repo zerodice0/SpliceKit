@@ -295,6 +295,8 @@ mkdir -p "${APP_RES}/tools"
 cp build/SpliceKit "${APP_RES}/SpliceKit"
 cp build/silence-detector "${APP_RES}/tools/silence-detector"
 cp mcp/server.py "${APP_RES}/mcp/server.py"
+rsync -a --delete --delete-excluded --exclude='__pycache__/' \
+    mcp/splicekit_mcp/ "${APP_RES}/mcp/splicekit_mcp/"
 # Bundle Lua scripts
 if [ -d "Scripts/lua" ]; then
     mkdir -p "${APP_RES}/Scripts/lua"

@@ -9,6 +9,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PROBE_DIR = REPO_ROOT / "tools" / "audio-bus-probe-au"
 SOURCE = PROBE_DIR / "SpliceKitAudioBusProbe.c"
+METRICS_SOURCE = PROBE_DIR / "SpliceKitAudioBusProbeMetrics.c"
 INFO_PLIST = PROBE_DIR / "Info.plist"
 MAKEFILE = REPO_ROOT / "Makefile"
 READER = PROBE_DIR / "read_probe.py"
@@ -44,6 +45,7 @@ class AudioBusProbeAUTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.source = source(SOURCE)
+        cls.metrics_source = source(METRICS_SOURCE)
         cls.makefile = source(MAKEFILE)
         with INFO_PLIST.open("rb") as handle:
             cls.info = plistlib.load(handle)
@@ -72,6 +74,7 @@ class AudioBusProbeAUTests(unittest.TestCase):
         render = function_body(self.source, "SKBPRender")
         self.assertNotIn("fopen", render)
         self.assertNotIn("fprintf", render)
+        self.assertIn("fopen", function_body(self.metrics_source, "SKBPWriteStatus("))
         self.assertIn("SKBPAnalyzeAudio", render)
         self.assertIn("SKBPRecordRender", render)
         self.assertIn("SKBP_METRICS_BASENAME", self.source)

@@ -42,7 +42,7 @@ class FakeFastMCP:
         return decorator
 
 
-def load_server_module():
+def load_mcp_package():
     repo_root = Path(__file__).resolve().parents[1]
     module_path = repo_root / "mcp" / "server.py"
 
@@ -56,30 +56,31 @@ def load_server_module():
         "mcp.server": fake_mcp_server,
         "mcp.server.fastmcp": fake_fastmcp,
     }
-    previous_modules = {name: sys.modules.get(name) for name in injected_modules}
 
-    try:
-        sys.modules.update(injected_modules)
+    def is_splicekit_module(name):
+        return name == "splicekit_mcp" or name.startswith("splicekit_mcp.")
+
+    with (
+        patch.dict(sys.modules, injected_modules),
+        patch.object(sys, "path", [str(module_path.parent), *sys.path]),
+        patch("socket.create_connection", side_effect=ConnectionRefusedError),
+    ):
+        for name in tuple(sys.modules):
+            if is_splicekit_module(name):
+                del sys.modules[name]
 
         spec = importlib.util.spec_from_file_location("splicekit_mcp_server_under_test", module_path)
         module = importlib.util.module_from_spec(spec)
         assert spec.loader is not None
-        with patch("socket.create_connection", side_effect=ConnectionRefusedError):
-            spec.loader.exec_module(module)
-        return module
-    finally:
-        for name, previous in previous_modules.items():
-            if previous is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = previous
+        spec.loader.exec_module(module)
+        return sys.modules["splicekit_mcp"]
 
 
 class MCPToolAnnotationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.module = load_server_module()
-        cls.tools = {tool["name"]: tool for tool in cls.module.mcp.tools}
+        cls.modules = load_mcp_package()
+        cls.tools = {tool["name"]: tool for tool in cls.modules.core.server.tools}
 
     def test_every_registered_tool_has_required_annotations(self):
         required = {"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint", "title"}
@@ -145,10 +146,10 @@ class MCPToolAnnotationTests(unittest.TestCase):
             calls.append((method, params))
             return {"method": method, "params": params}
 
-        self.module.bridge.call = fake_call
+        self.modules.core.bridge.call = fake_call
 
-        self.module.mark_scene_changes(threshold=0.2, sample_interval=0.25)
-        self.module.blade_scene_changes(threshold=0.5, sample_interval=0.1)
+        self.modules.timeline.mark_scene_changes(threshold=0.2, sample_interval=0.25)
+        self.modules.timeline.blade_scene_changes(threshold=0.5, sample_interval=0.1)
 
         self.assertEqual(
             calls,
@@ -165,10 +166,10 @@ class MCPToolAnnotationTests(unittest.TestCase):
             calls.append((method, params))
             return {"method": method, "params": params}
 
-        self.module.bridge.call = fake_call
+        self.modules.core.bridge.call = fake_call
 
-        self.module.background_render_status()
-        self.module.background_render_control("hold_off", 2.5)
+        self.modules.core.background_render_status()
+        self.modules.core.background_render_control("hold_off", 2.5)
 
         self.assertEqual(
             calls,
@@ -195,14 +196,14 @@ class MCPToolAnnotationTests(unittest.TestCase):
                 return {"ok": True, "role": "Music", "effectIndex": 0, "busObjectCount": 1}
             return {"ok": True, "role": "Music", "effect": {"name": "Channel EQ"}, "busObjectCount": 1}
 
-        self.module.bridge.call = fake_call
+        self.modules.core.bridge.call = fake_call
 
-        solo_result = self.module.mixer_set_solo(index=0, mode="exclusive")
-        mute_result = self.module.mixer_set_mute(role="Music", mode="unmute")
-        bus_result = self.module.mixer_apply_bus_effect(name="Channel EQ", role="Music", dry_run=True)
-        open_result = self.module.mixer_open_bus_effect(effect_index=0, role="Music")
-        disable_result = self.module.mixer_set_bus_effect_enabled(effect_index=0, enabled=False, role="Music")
-        remove_result = self.module.mixer_remove_bus_effect(effect_index=0, role="Music")
+        solo_result = self.modules.mixer.mixer_set_solo(index=0, mode="exclusive")
+        mute_result = self.modules.mixer.mixer_set_mute(role="Music", mode="unmute")
+        bus_result = self.modules.mixer.mixer_apply_bus_effect(name="Channel EQ", role="Music", dry_run=True)
+        open_result = self.modules.mixer.mixer_open_bus_effect(effect_index=0, role="Music")
+        disable_result = self.modules.mixer.mixer_set_bus_effect_enabled(effect_index=0, enabled=False, role="Music")
+        remove_result = self.modules.mixer.mixer_remove_bus_effect(effect_index=0, role="Music")
 
         self.assertIn("Dialogue: soloed", solo_result)
         self.assertIn("Music: unmuted", mute_result)
@@ -247,12 +248,12 @@ class MCPToolAnnotationTests(unittest.TestCase):
             calls.append((method, params))
             return {"method": method, "params": params}
 
-        self.module.bridge.call = fake_call
+        self.modules.core.bridge.call = fake_call
 
-        self.module.list_handles()
-        self.module.inspect_handle("obj_7")
-        self.module.release_handle("obj_7")
-        self.module.release_all_handles()
+        self.modules.timeline.list_handles()
+        self.modules.timeline.inspect_handle("obj_7")
+        self.modules.timeline.release_handle("obj_7")
+        self.modules.timeline.release_all_handles()
 
         self.assertEqual(
             calls,
@@ -271,12 +272,12 @@ class MCPToolAnnotationTests(unittest.TestCase):
             calls.append((method, params))
             return {"ok": True}
 
-        self.module.bridge.call = fake_call
+        self.modules.core.bridge.call = fake_call
 
-        self.module.timeline_navigation_action("nextEdit")
-        self.module.timeline_edit_action("addMarker")
-        self.module.timeline_destructive_action("blade")
-        self.module.history_action("undo")
+        self.modules.timeline.timeline_navigation_action("nextEdit")
+        self.modules.timeline.timeline_edit_action("addMarker")
+        self.modules.timeline.timeline_destructive_action("blade")
+        self.modules.timeline.history_action("undo")
 
         self.assertEqual(
             calls,
@@ -289,25 +290,25 @@ class MCPToolAnnotationTests(unittest.TestCase):
         )
 
     def test_read_only_scene_tool_rejects_mutating_legacy_actions(self):
-        result = self.module.detect_scene_changes(action="markers")
+        result = self.modules.timeline.detect_scene_changes(action="markers")
         self.assertIn("read-only", result)
 
     def test_timeline_split_wrappers_accept_documented_actions(self):
-        self.module.bridge.call = lambda method, **params: {"ok": True, "action": params["action"]}
+        self.modules.core.bridge.call = lambda method, **params: {"ok": True, "action": params["action"]}
 
-        self.assertIn("ok", self.module.timeline_navigation_action("enableBeatDetection"))
-        self.assertIn("ok", self.module.timeline_navigation_action("nextKeyframe"))
-        self.assertIn("ok", self.module.timeline_edit_action("addKeyframe"))
-        self.assertIn("ok", self.module.timeline_destructive_action("removeAllKeyframesFromClip"))
-        self.assertIn("ok", self.module.timeline_edit_action("transcodeMedia"))
+        self.assertIn("ok", self.modules.timeline.timeline_navigation_action("enableBeatDetection"))
+        self.assertIn("ok", self.modules.timeline.timeline_navigation_action("nextKeyframe"))
+        self.assertIn("ok", self.modules.timeline.timeline_edit_action("addKeyframe"))
+        self.assertIn("ok", self.modules.timeline.timeline_destructive_action("removeAllKeyframesFromClip"))
+        self.assertIn("ok", self.modules.timeline.timeline_edit_action("transcodeMedia"))
 
     def test_history_actions_are_rejected_by_non_destructive_split(self):
-        result = self.module.timeline_edit_action("undo")
+        result = self.modules.timeline.timeline_edit_action("undo")
         self.assertIn("history_action()", result)
 
     def test_background_render_control_rejects_invalid_inputs(self):
-        self.assertIn("action must be", self.module.background_render_control("pause", 1.0))
-        self.assertIn("seconds must be > 0", self.module.background_render_control("hold_off", 0))
+        self.assertIn("action must be", self.modules.core.background_render_control("pause", 1.0))
+        self.assertIn("seconds must be > 0", self.modules.core.background_render_control("hold_off", 0))
 
     def test_trim_clips_to_beats_forwards_expected_bridge_call(self):
         calls = []
@@ -339,9 +340,9 @@ class MCPToolAnnotationTests(unittest.TestCase):
                 ],
             }
 
-        self.module.bridge.call = fake_call
+        self.modules.core.bridge.call = fake_call
 
-        result = self.module.trim_clips_to_beats(
+        result = self.modules.timeline_edits.trim_clips_to_beats(
             grid="half_beat",
             randomize=True,
             random_min_step=2,
@@ -378,7 +379,7 @@ class MCPToolAnnotationTests(unittest.TestCase):
         )
 
     def test_trim_clips_to_beats_rejects_invalid_target_handle_json(self):
-        result = self.module.trim_clips_to_beats(target_handles="{bad json")
+        result = self.modules.timeline_edits.trim_clips_to_beats(target_handles="{bad json")
         self.assertIn("Invalid target_handles JSON", result)
 
     def test_sync_clips_to_song_beats_uses_overlay_shortcut(self):
@@ -403,9 +404,9 @@ class MCPToolAnnotationTests(unittest.TestCase):
                 "plan": [],
             }
 
-        self.module.bridge.call = fake_call
+        self.modules.core.bridge.call = fake_call
 
-        result = self.module.sync_clips_to_song_beats(
+        result = self.modules.timeline_edits.sync_clips_to_song_beats(
             mode="random_half_beat",
             overlay_only=True,
             random_min_step=2,
@@ -457,9 +458,9 @@ class MCPToolAnnotationTests(unittest.TestCase):
                 ],
             }
 
-        self.module.bridge.call = fake_call
+        self.modules.core.bridge.call = fake_call
 
-        result = self.module.assemble_random_clips_to_song_beats(
+        result = self.modules.timeline_edits.assemble_random_clips_to_song_beats(
             grid="bar",
             project_name="Beat Cut",
             event_name="Beat Tests",
@@ -501,7 +502,7 @@ class MCPToolAnnotationTests(unittest.TestCase):
         )
 
     def test_assemble_random_clips_to_song_beats_rejects_invalid_clip_handle_json(self):
-        result = self.module.assemble_random_clips_to_song_beats(clip_handles="{bad json")
+        result = self.modules.timeline_edits.assemble_random_clips_to_song_beats(clip_handles="{bad json")
         self.assertIn("Invalid clip_handles JSON", result)
 
     def test_build_song_cut_maps_aggressive_preset(self):
@@ -525,9 +526,9 @@ class MCPToolAnnotationTests(unittest.TestCase):
                 "plan": [],
             }
 
-        self.module.bridge.call = fake_call
+        self.modules.core.bridge.call = fake_call
 
-        result = self.module.build_song_cut(
+        result = self.modules.timeline_edits.build_song_cut(
             pace="aggressive",
             project_name="Song Cut Demo",
             event_name="Beat Tests",
@@ -585,9 +586,9 @@ class MCPToolAnnotationTests(unittest.TestCase):
                 "plan": [],
             }
 
-        self.module.bridge.call = fake_call
+        self.modules.core.bridge.call = fake_call
 
-        result = self.module.build_song_cut(
+        result = self.modules.timeline_edits.build_song_cut(
             project_name="Song Cut Natural",
             build_mode="fcpxml",
             random_seed=42,
@@ -640,9 +641,9 @@ class MCPToolAnnotationTests(unittest.TestCase):
                 "plan": [],
             }
 
-        self.module.bridge.call = fake_call
+        self.modules.core.bridge.call = fake_call
 
-        result = self.module.build_song_cut(
+        result = self.modules.timeline_edits.build_song_cut(
             project_name="Ignored",
             source_project_name="Here We Go feat We Lepers - Instrumental by ivywild Song License",
             clip_source_project_name="THE LIONESS - A Kenyan Woman's Unexpected Journey to Photography",
@@ -677,7 +678,7 @@ class MCPToolAnnotationTests(unittest.TestCase):
         )
 
     def test_build_song_cut_rejects_invalid_pace(self):
-        result = self.module.build_song_cut(pace="slow")
+        result = self.modules.timeline_edits.build_song_cut(pace="slow")
         self.assertIn('pace must be one of', result)
 
     def test_livecam_wrappers_forward_expected_bridge_calls(self):
@@ -687,11 +688,11 @@ class MCPToolAnnotationTests(unittest.TestCase):
             calls.append((method, params))
             return {"method": method, "params": params}
 
-        self.module.bridge.call = fake_call
+        self.modules.core.bridge.call = fake_call
 
-        self.module.open_livecam()
-        self.module.close_livecam()
-        self.module.get_livecam_status()
+        self.modules.editor.open_livecam()
+        self.modules.editor.close_livecam()
+        self.modules.editor.get_livecam_status()
 
         self.assertEqual(
             calls,

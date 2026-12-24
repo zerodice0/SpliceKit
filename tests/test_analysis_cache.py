@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from test_mcp_tool_annotations import load_server_module
+from test_mcp_tool_annotations import load_mcp_package
 
 
 ANALYZER_STUB = """
@@ -41,12 +41,14 @@ print('  ' + json.dumps({'tool': name, 'filePath': supplied_path,
 class AnalysisCacheTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.module = load_server_module()
+        cls.module = load_mcp_package().music
 
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)}))
-        self.enterContext(patch.object(self.module, "__file__", str(self.home / "mcp/server.py")))
+        self.enterContext(
+            patch.object(self.module, "__file__", str(self.home / "mcp/splicekit_mcp/music.py"))
+        )
         tools = self.home / "Applications/SpliceKit/tools"
         tools.mkdir(parents=True)
         self.beat_tool = tools / "beat-detector"

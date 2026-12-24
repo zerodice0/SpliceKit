@@ -7,7 +7,8 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SOURCE = REPO_ROOT / "tools" / "audio-bus-probe-au" / "SpliceKitAudioBusProbe.c"
+SOURCE_DIR = REPO_ROOT / "tools" / "audio-bus-probe-au"
+SOURCES = [SOURCE_DIR / "SpliceKitAudioBusProbe.c", SOURCE_DIR / "SpliceKitAudioBusProbeMetrics.c"]
 BUILD_ROOT = REPO_ROOT / "build" / "audio-bus-probe-variants"
 INSTALL_ROOT = Path.home() / "Library" / "Audio" / "Plug-Ins" / "Components"
 
@@ -92,7 +93,7 @@ def build_variant(variant):
         define_string("SKBP_METRICS_BASENAME", variant["metrics"]),
         f"-DSKBP_AU_SUBTYPE='{variant['subtype']}'",
         f"-DSKBP_AU_MANUFACTURER='{variant['manufacturer']}'",
-        str(SOURCE),
+        *map(str, SOURCES),
         "-o",
         str(binary),
     ]

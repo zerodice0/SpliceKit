@@ -3,13 +3,24 @@ import unittest
 from pathlib import Path
 
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-SERVER = REPO_ROOT / "Sources" / "SpliceKitServer.m"
-MIXER_PANEL = REPO_ROOT / "Sources" / "SpliceKitMixerPanel.m"
+SOURCES = Path(__file__).resolve().parents[1] / "Sources"
+SERVER = (
+    "Server/SpliceKitMixerBusEffects.m",
+    "Server/SpliceKitMixerRPC.m",
+    "Server/SpliceKitMixerClips.m",
+    "Server/SpliceKitMixerBusRPC.m",
+)
+MIXER_PANEL = (
+    "MixerPanel/SpliceKitMixerPanelInternal.h",
+    "MixerPanel/SpliceKitMixerPanel.m",
+    "MixerPanel/SpliceKitMixerPanelFaders.m",
+    "MixerPanel/SpliceKitMixerPanelEffects.m",
+    "MixerPanel/SpliceKitMixerPanelVolume.m",
+)
 
 
-def source(path):
-    return path.read_text(encoding="utf-8")
+def source(paths):
+    return "\n".join((SOURCES / path).read_text(encoding="utf-8") for path in paths)
 
 
 def function_body(text, name):

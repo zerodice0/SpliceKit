@@ -6,7 +6,7 @@
 // on disk, no MediaExtension ceremony.
 //
 // The actual SDK decoding runs via host-side helpers implemented in
-// SpliceKitBRAW.mm (SpliceKitBRAW_DecodeFrameIntoPixelBufferEye, etc.). Those
+// Sources/BRAW (SpliceKitBRAW_DecodeFrameIntoPixelBufferEye, etc.). Those
 // live in the same dylib, so calls are direct (no dlsym needed). This file
 // is responsible only for:
 //   • The VTVideoDecoderClass vtable (create, start session, decode, etc.)
@@ -32,9 +32,9 @@
 #include <new>
 #include <cmath>
 
-// -------- Host-side helpers defined in SpliceKitBRAW.mm ----------------------
+// -------- Host-side helpers defined in Sources/BRAW ----------------------
 // Same dylib → direct link, no dlsym. These match the signatures declared
-// at extern "C" in SpliceKitBRAW.mm.
+// at extern "C" in Sources/BRAW.
 
 extern "C" {
 BOOL SpliceKitBRAW_ReadClipMetadata(CFStringRef pathRef,

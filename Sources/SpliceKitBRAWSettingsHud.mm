@@ -15,7 +15,7 @@
 #import <objc/runtime.h>
 #import <CoreMedia/CoreMedia.h>
 
-// Host-side BRAW entry points (defined in SpliceKitBRAW.mm). Declared here so
+// Host-side BRAW entry points (defined in Sources/BRAW). Declared here so
 // we don't need a header change in SpliceKit.h.
 extern "C" {
 void SpliceKitBRAW_SetRAWSettingsForPath(CFStringRef pathRef, CFDictionaryRef settingsRef);

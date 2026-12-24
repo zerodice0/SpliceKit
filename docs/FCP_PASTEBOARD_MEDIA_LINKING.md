@@ -915,7 +915,7 @@ fcpxml.pasteImport(xml='''<?xml version="1.0" encoding="UTF-8"?>
 
 ### How the Bridge Does It (implementation detail)
 
-The `SpliceKit_handlePasteboardImportXML` function in `SpliceKitServer.m`:
+The `SpliceKit_handlePasteboardImportXML` function in `Sources/Server/SpliceKitFCPXML.m`:
 
 1. **Writes FCPXML to the system pasteboard** using `IXXMLPasteboardType.generic` and `.current` UTIs
 2. **Creates `FFXMLTranslationTask`** from the pasteboard via `initForPasteboard:`

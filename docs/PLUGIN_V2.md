@@ -168,7 +168,7 @@ same-name 교체/해제, reservation-only 경합, 후속 entry의 이름 재사�
 ## 오프라인 검증
 
 `python3 tests/plugin_v2/run.py --output <자기 agent-work>/final-gate`가 production
-`SpliceKitPluginV2.m`, `SpliceKitPluginRegistry.m`, `SpliceKitRuntime.m`,
+`SpliceKitPluginV2.m`, `SpliceKitPluginV2Transport.m`, `SpliceKitPluginRegistry.m`, `SpliceKitRuntime.m`,
 `SpliceKitPlugins.m`를 격리된 dylib로 컴파일하고 public-OS socketpair와 작은 fixture
 dylib로 경계를 검증합니다. FCP의 SDK/private initializer와 전체 SDK의 app constructor는
 로드하지 않습니다. logger는 no-op이고 builtin metadata catalog는 nil입니다.

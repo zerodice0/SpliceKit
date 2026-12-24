@@ -5,7 +5,7 @@
 // under the "com.splicekit.braw.rawprocessor" key (same key the VT-shim path
 // wrote under previously, so existing libraries with BRAW settings keep working).
 //
-// The BRAW SDK host bridge in SpliceKitBRAW.mm reads settings via
+// The BRAW SDK host bridge in Sources/BRAW reads settings via
 // SpliceKitBRAW_CopyRAWSettingsForPath(path) and applies them per decode job.
 // This class is a typed façade over the untyped dictionary the cache stores.
 
@@ -13,7 +13,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-// Canonical settings-dict keys. Match the keys SpliceKitBRAW.mm already
+// Canonical settings-dict keys. Match the keys Sources/BRAW already
 // expects when iterating rawSettings dictionaries.
 //
 // FRAME attributes (per-frame, animatable):

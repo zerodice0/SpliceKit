@@ -56,7 +56,9 @@ compiler = subprocess.check_output([clang, "--version"], text=True)
 flags = [clang, "-isysroot", sdk, "-arch", "arm64", "-mmacosx-version-min=14.0", "-fobjc-arc", "-fblocks", "-fmodules",
          "-fmodules-cache-path=" + str(out / "ModuleCache"), "-Wno-nullability-completeness",
          "-Wno-deprecated-declarations", "-I", str(repo / "Sources"), "-framework", "Foundation", "-framework", "AppKit"]
+plugin_v2 = repo / "Sources/PluginV2"
 headers = list((repo / "Sources").glob("*.h")) + list(tests.glob("*.h"))
+headers.append(plugin_v2 / "SpliceKitPluginV2Internal.h")
 lib = out / "libPluginV2Harness.dylib"
 
 def build(output, sources, extra, label, dependencies=()):
@@ -72,7 +74,8 @@ def build(output, sources, extra, label, dependencies=()):
     stamp.write_text(json.dumps({"fingerprint": fingerprint, "command": shlex.join(command),
         "inputs": {str(p): digest(p) for p in inputs}, "outputSHA256": digest(output)}, indent=2) + "\n")
 
-build(lib, [repo / "Sources/SpliceKitPluginV2.m", repo / "Sources/SpliceKitPluginRegistry.m",
+build(lib, [plugin_v2 / "SpliceKitPluginV2.m", plugin_v2 / "SpliceKitPluginV2Transport.m",
+            repo / "Sources/SpliceKitPluginRegistry.m",
             repo / "Sources/SpliceKitRuntime.m", repo / "Sources/SpliceKitPlugins.m", tests / "Support.m"],
       ["-dynamiclib", "-install_name", str(lib)], "compile-production-boundary")
 if any(case not in ("legacy-methods-wire", "init-rollback-wire", "transport-wire") for case in cases):

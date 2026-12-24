@@ -15,9 +15,11 @@ fi
 # Sources/ and vendor/lua are no longer bundled — the pre-built dylib is sufficient.
 # From-source builds use the repo checkout directly (Makefile / patch_fcp.sh).
 
-# Copy MCP server
+# Copy MCP server and tool package
 mkdir -p "$APP_RESOURCES/mcp"
 cp "$REPO_DIR/mcp/server.py" "$APP_RESOURCES/mcp/server.py"
+rsync -a --delete --delete-excluded --exclude='__pycache__/' \
+    "$REPO_DIR/mcp/splicekit_mcp/" "$APP_RESOURCES/mcp/splicekit_mcp/"
 echo "Bundled mcp/server.py"
 
 # Generate bundled Sentry config from the current build environment.

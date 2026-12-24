@@ -6,6 +6,8 @@ MODULE_CACHE_DIR = $(BUILD_DIR)/ModuleCache
 OBJC_FLAGS = -fobjc-arc -fmodules -fmodules-cache-path=$(abspath $(MODULE_CACHE_DIR))
 OBJCXX_FLAGS = $(OBJC_FLAGS) -std=c++17
 DEBUG_FLAGS = -g -O2
+# Header dependencies, so that editing a private header rebuilds the files that use it
+DEP_FLAGS = -MMD -MP
 LINKER_FLAGS = -undefined dynamic_lookup -dynamiclib
 CPP_LIBS = -lc++
 INSTALL_NAME = -install_name @rpath/SpliceKit.framework/Versions/A/SpliceKit
@@ -48,7 +50,7 @@ AUDIO_BUS_PROBE_DIR = tools/audio-bus-probe-au
 AUDIO_BUS_PROBE_COMPONENT = $(BUILD_DIR)/SpliceKitAudioBusProbe.component
 AUDIO_BUS_PROBE_BINARY = $(AUDIO_BUS_PROBE_COMPONENT)/Contents/MacOS/SpliceKitAudioBusProbe
 AUDIO_BUS_PROBE_INFO = $(AUDIO_BUS_PROBE_DIR)/Info.plist
-AUDIO_BUS_PROBE_SOURCE = $(AUDIO_BUS_PROBE_DIR)/SpliceKitAudioBusProbe.c
+AUDIO_BUS_PROBE_SOURCES = $(AUDIO_BUS_PROBE_DIR)/SpliceKitAudioBusProbe.c $(AUDIO_BUS_PROBE_DIR)/SpliceKitAudioBusProbeMetrics.c
 AUDIO_BUS_PROBE_INSTALL_DIR = $(HOME)/Library/Audio/Plug-Ins/Components
 TOOLS_DIR = $(HOME)/Applications/SpliceKit/tools
 PARAKEET_PKG_DIR = patcher/SpliceKitPatcher.app/Contents/Resources/tools/parakeet-transcriber
@@ -70,8 +72,8 @@ BRAW_DECODER_BUNDLE = $(BRAW_BUILD_DIR)/Codecs/SpliceKitBRAWDecoder.bundle
 BRAW_DECODER_EXEC = $(BRAW_DECODER_BUNDLE)/Contents/MacOS/SpliceKitBRAWDecoder
 BRAW_DECODER_INFO = Plugins/BRAW/Codecs/SpliceKitBRAWDecoder.bundle/Contents/Info.plist
 BRAW_COMMON_SOURCES = $(BRAW_SOURCE_DIR)/BRAWCommon.mm
-BRAW_IMPORT_SOURCES = $(BRAW_COMMON_SOURCES) $(BRAW_SOURCE_DIR)/BRAWFormatReader.mm
-BRAW_DECODER_SOURCES = $(BRAW_COMMON_SOURCES) $(BRAW_SOURCE_DIR)/BRAWVideoDecoder.mm
+BRAW_IMPORT_SOURCES = $(BRAW_COMMON_SOURCES) $(BRAW_SOURCE_DIR)/BRAWFormatReader.mm $(BRAW_SOURCE_DIR)/BRAWFormatReaderTracks.mm
+BRAW_DECODER_SOURCES = $(BRAW_COMMON_SOURCES) $(BRAW_SOURCE_DIR)/BRAWVideoDecoder.mm $(BRAW_SOURCE_DIR)/BRAWVideoDecoderRuntime.mm
 BRAW_FRAMEWORKS = -framework Foundation -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework MediaToolbox -framework Accelerate
 BRAW_CFLAGS = $(ARCHS) $(MIN_VERSION) $(OBJCXX_FLAGS) $(DEBUG_FLAGS) -fvisibility=hidden -I $(BRAW_SOURCE_DIR) -I $(BRAW_PRIVATE_DIR)
 BRAW_LDFLAGS = -bundle $(CPP_LIBS)
@@ -130,13 +132,13 @@ tools: $(SILENCE_DETECTOR) $(STRUCTURE_ANALYZER) $(MIXER_APP)
 audio-bus-probe: $(AUDIO_BUS_PROBE_BINARY)
 	@echo "Built: $(AUDIO_BUS_PROBE_COMPONENT)"
 
-$(AUDIO_BUS_PROBE_BINARY): $(AUDIO_BUS_PROBE_SOURCE) $(AUDIO_BUS_PROBE_INFO) | $(BUILD_DIR)
+$(AUDIO_BUS_PROBE_BINARY): $(AUDIO_BUS_PROBE_SOURCES) $(AUDIO_BUS_PROBE_DIR)/SpliceKitAudioBusProbeInternal.h $(AUDIO_BUS_PROBE_INFO) | $(BUILD_DIR)
 	@mkdir -p "$(AUDIO_BUS_PROBE_COMPONENT)/Contents/MacOS"
 	@cp "$(AUDIO_BUS_PROBE_INFO)" "$(AUDIO_BUS_PROBE_COMPONENT)/Contents/Info.plist"
 	$(CC) $(ARCHS) $(MIN_VERSION) -std=c11 -O2 -Wall -Wextra -Wno-deprecated-declarations \
 		-fvisibility=hidden -dynamiclib \
 		-framework AudioToolbox -framework AudioUnit -framework CoreAudio -framework CoreFoundation -framework CoreServices \
-		"$(AUDIO_BUS_PROBE_SOURCE)" -o "$(AUDIO_BUS_PROBE_BINARY)"
+		$(AUDIO_BUS_PROBE_SOURCES) -o "$(AUDIO_BUS_PROBE_BINARY)"
 	@codesign --force --sign - "$(AUDIO_BUS_PROBE_COMPONENT)" >/dev/null
 
 install-audio-bus-probe: audio-bus-probe
@@ -235,9 +237,6 @@ $(SENTRY_FRAMEWORK): Scripts/ensure_sentry_framework.sh
 $(BUILD_DIR)/lua: | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/lua
 
-$(BUILD_DIR)/obj: | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/obj
-
 $(SILENCE_DETECTOR): tools/silence-detector.swift | $(BUILD_DIR)
 	swiftc -O -suppress-warnings -o $(SILENCE_DETECTOR) tools/silence-detector.swift
 	@echo "Built: $(SILENCE_DETECTOR)"
@@ -259,13 +258,17 @@ $(LUA_LIB): $(LUA_OBJS) | $(BUILD_DIR)
 	libtool -static -o $@ $^
 	@echo "Built: $(LUA_LIB)"
 
-$(BUILD_DIR)/obj/%.o: Sources/%.m Sources/SpliceKit.h $(SENTRY_FRAMEWORK) | $(BUILD_DIR)/obj
-	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) $(DEBUG_FLAGS) $(VERSION_DEFINE) \
+$(BUILD_DIR)/obj/%.o: Sources/%.m Sources/SpliceKit.h $(SENTRY_FRAMEWORK) | $(BUILD_DIR)
+	@mkdir -p $(@D)
+	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) $(DEBUG_FLAGS) $(DEP_FLAGS) $(VERSION_DEFINE) \
 		-I Sources -I $(LUA_DIR) -F $(SENTRY_FRAMEWORK_DIR) -c $< -o $@
 
-$(BUILD_DIR)/obj/%.o: Sources/%.mm Sources/SpliceKit.h $(SENTRY_FRAMEWORK) | $(BUILD_DIR)/obj
-	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJCXX_FLAGS) $(DEBUG_FLAGS) $(VERSION_DEFINE) \
+$(BUILD_DIR)/obj/%.o: Sources/%.mm Sources/SpliceKit.h $(SENTRY_FRAMEWORK) | $(BUILD_DIR)
+	@mkdir -p $(@D)
+	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJCXX_FLAGS) $(DEBUG_FLAGS) $(DEP_FLAGS) $(VERSION_DEFINE) \
 		-I Sources -I $(LUA_DIR) -F $(SENTRY_FRAMEWORK_DIR) -c $< -o $@
+
+-include $(OBJS:.o=.d)
 
 $(OUTPUT): $(OBJS) $(LUA_LIB) $(SENTRY_FRAMEWORK) | $(BUILD_DIR)
 	$(CC) $(ARCHS) $(MIN_VERSION) $(FRAMEWORKS) $(LINKER_FLAGS) \
@@ -296,14 +299,14 @@ clean:
 $(BRAW_BUILD_DIR): | $(BUILD_DIR)
 	@mkdir -p "$(BRAW_BUILD_DIR)"
 
-$(BRAW_IMPORT_EXEC): $(BRAW_IMPORT_SOURCES) $(BRAW_IMPORT_INFO) | $(BRAW_BUILD_DIR)
+$(BRAW_IMPORT_EXEC): $(BRAW_IMPORT_SOURCES) $(BRAW_SOURCE_DIR)/BRAWFormatReaderInternal.h $(BRAW_IMPORT_INFO) | $(BRAW_BUILD_DIR)
 	@mkdir -p "$(BRAW_IMPORT_BUNDLE)/Contents/MacOS"
 	@cp "$(BRAW_IMPORT_INFO)" "$(BRAW_IMPORT_BUNDLE)/Contents/Info.plist"
 	$(CC) $(BRAW_CFLAGS) $(BRAW_FRAMEWORKS) $(BRAW_IMPORT_SOURCES) $(BRAW_LDFLAGS) -o "$(BRAW_IMPORT_EXEC)"
 	@codesign --force --sign - "$(BRAW_IMPORT_BUNDLE)" >/dev/null
 	@echo "Built: $(BRAW_IMPORT_BUNDLE)"
 
-$(BRAW_DECODER_EXEC): $(BRAW_DECODER_SOURCES) $(BRAW_DECODER_INFO) | $(BRAW_BUILD_DIR)
+$(BRAW_DECODER_EXEC): $(BRAW_DECODER_SOURCES) $(BRAW_SOURCE_DIR)/BRAWVideoDecoderInternal.h $(BRAW_DECODER_INFO) | $(BRAW_BUILD_DIR)
 	@mkdir -p "$(BRAW_DECODER_BUNDLE)/Contents/MacOS"
 	@cp "$(BRAW_DECODER_INFO)" "$(BRAW_DECODER_BUNDLE)/Contents/Info.plist"
 	$(CC) $(BRAW_CFLAGS) $(BRAW_FRAMEWORKS) $(BRAW_DECODER_SOURCES) $(BRAW_LDFLAGS) -o "$(BRAW_DECODER_EXEC)"

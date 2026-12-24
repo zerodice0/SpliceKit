@@ -6,13 +6,19 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "Sources" / "SpliceKitLiveCam.m"
+SOURCE_DIR = ROOT / "Sources" / "LiveCam"
+PANEL_SOURCE = SOURCE_DIR / "SpliceKitLiveCam.m"
+RENDERER_SOURCE = SOURCE_DIR / "SpliceKitLiveCamRenderer.m"
+SEGMENTATION_SOURCE = SOURCE_DIR / "SpliceKitLiveCamSegmentation.m"
+CAPTURE_SOURCE = SOURCE_DIR / "SpliceKitLiveCamCapture.m"
 SOAK_SOURCE = ROOT / "tests" / "livecam_mask_history_soak.m"
 
 
 class LiveCamMaskHistoryTests(unittest.TestCase):
     def test_production_history_is_materialized_and_bounded(self):
-        source = SOURCE.read_text(encoding="utf-8")
+        source = "\n".join(
+            path.read_text(encoding="utf-8") for path in (RENDERER_SOURCE, PANEL_SOURCE)
+        )
 
         self.assertIn("materializedMaskForHistory", source)
         self.assertIn("CVPixelBufferPoolCreatePixelBufferWithAuxAttributes", source)
@@ -23,14 +29,16 @@ class LiveCamMaskHistoryTests(unittest.TestCase):
         self.assertIn("@autoreleasepool", source)
 
     def test_reused_vision_mask_skips_duplicate_refinement(self):
-        source = SOURCE.read_text(encoding="utf-8")
+        source = "\n".join(
+            path.read_text(encoding="utf-8") for path in (RENDERER_SOURCE, SEGMENTATION_SOURCE)
+        )
 
         self.assertIn("params.sourceGeneration == self.previousMaskSourceGeneration", source)
         self.assertIn("return self.previousMaskForBlend;", source)
         self.assertIn("inferenceFrameInterval", source)
 
     def test_selected_capture_resolution_is_enforced(self):
-        source = SOURCE.read_text(encoding="utf-8")
+        source = CAPTURE_SOURCE.read_text(encoding="utf-8")
 
         self.assertIn("SpliceKitLiveCamSessionPresetForResolution", source)
         self.assertIn("AVCaptureSessionPreset1280x720", source)

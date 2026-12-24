@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-import importlib.util
 import sys
 import tempfile
 import types
@@ -7,66 +6,7 @@ import unittest
 from contextlib import contextmanager
 from pathlib import Path
 
-
-class FakeFastMCP:
-    def __init__(self, name, instructions=""):
-        self.name = name
-        self.instructions = instructions
-        self.tools = []
-        self.resources = []
-        self.prompts = []
-
-    def tool(self, annotations=None):
-        def decorator(func):
-            self.tools.append({"name": func.__name__, "annotations": dict(annotations or {}), "func": func})
-            return func
-
-        return decorator
-
-    def resource(self, uri, **kwargs):
-        def decorator(func):
-            self.resources.append({"uri": uri, "func": func, **kwargs})
-            return func
-
-        return decorator
-
-    def prompt(self, **kwargs):
-        def decorator(func):
-            self.prompts.append({"func": func, **kwargs})
-            return func
-
-        return decorator
-
-
-def load_server_module():
-    repo_root = Path(__file__).resolve().parents[1]
-    module_path = repo_root / "mcp" / "server.py"
-
-    fake_mcp = types.ModuleType("mcp")
-    fake_mcp_server = types.ModuleType("mcp.server")
-    fake_fastmcp = types.ModuleType("mcp.server.fastmcp")
-    fake_fastmcp.FastMCP = FakeFastMCP
-
-    injected_modules = {
-        "mcp": fake_mcp,
-        "mcp.server": fake_mcp_server,
-        "mcp.server.fastmcp": fake_fastmcp,
-    }
-    previous_modules = {name: sys.modules.get(name) for name in injected_modules}
-
-    try:
-        sys.modules.update(injected_modules)
-        spec = importlib.util.spec_from_file_location("splicekit_mcp_server_under_test", module_path)
-        module = importlib.util.module_from_spec(spec)
-        assert spec.loader is not None
-        spec.loader.exec_module(module)
-        return module
-    finally:
-        for name, previous in previous_modules.items():
-            if previous is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = previous
+from test_mcp_tool_annotations import load_mcp_package
 
 
 class FakeTrack(list):
@@ -112,7 +52,7 @@ class FakeClip:
 class OTIOCompatTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.module = load_server_module()
+        cls.modules = load_mcp_package()
 
     @contextmanager
     def fake_otio(self, *, available_adapters=None, write_to_string=None):
@@ -152,7 +92,7 @@ class OTIOCompatTests(unittest.TestCase):
     def test_adapter_candidates_prefer_modern_fcpxml_name(self):
         with self.fake_otio(available_adapters=["fcpx_xml", "fcpxml"]):
             self.assertEqual(
-                self.module._otio_fcpx_adapter_candidates(),
+                self.modules.fcpxml._otio_fcpx_adapter_candidates(),
                 ["fcpxml", "fcpx_xml"],
             )
 
@@ -166,7 +106,7 @@ class OTIOCompatTests(unittest.TestCase):
                     raise RuntimeError("missing plugin")
                 return "ok"
 
-            self.assertEqual(self.module._otio_with_fcpx_adapter(operation), "ok")
+            self.assertEqual(self.modules.fcpxml._otio_with_fcpx_adapter(operation), "ok")
             self.assertEqual(calls, ["fcpxml", "fcpx_xml"])
 
     def test_prepare_for_fcp_preserves_title_generators_across_metadata_variants(self):
@@ -185,7 +125,7 @@ class OTIOCompatTests(unittest.TestCase):
             )
             timeline = FakeTimeline(tracks=[FakeTrack([title_kind, title_params, non_title])])
 
-            prepared = self.module._otio_prepare_for_fcp(timeline)
+            prepared = self.modules.otio._otio_prepare_for_fcp(timeline)
 
             self.assertIs(prepared.tracks[0][0], title_kind)
             self.assertIs(prepared.tracks[0][1], title_params)
@@ -204,8 +144,8 @@ class OTIOCompatTests(unittest.TestCase):
                 name="Library",
             )
 
-            self.assertEqual(self.module._otio_all_timelines(result), [timeline_a, timeline_b])
-            self.assertIs(self.module._otio_first_timeline(result), timeline_a)
+            self.assertEqual(self.modules.otio._otio_all_timelines(result), [timeline_a, timeline_b])
+            self.assertIs(self.modules.otio._otio_first_timeline(result), timeline_a)
 
     def test_read_fcpx_document_reads_package_entrypoint(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -215,7 +155,7 @@ class OTIOCompatTests(unittest.TestCase):
             info_path.write_text("<fcpxml version='1.14'/>", encoding="utf-8")
 
             self.assertEqual(
-                self.module._otio_read_fcpx_document(str(package_path)),
+                self.modules.fcpxml._otio_read_fcpx_document(str(package_path)),
                 "<fcpxml version='1.14'/>",
             )
 
@@ -225,7 +165,7 @@ class OTIOCompatTests(unittest.TestCase):
             package_path.mkdir()
 
             with self.assertRaisesRegex(FileNotFoundError, "Info.fcpxml"):
-                self.module._otio_read_fcpx_document(str(package_path))
+                self.modules.fcpxml._otio_read_fcpx_document(str(package_path))
 
     def test_write_fcpx_string_passes_version_to_modern_adapter(self):
         calls = []
@@ -236,7 +176,7 @@ class OTIOCompatTests(unittest.TestCase):
 
         with self.fake_otio(available_adapters=["fcpxml"], write_to_string=write_to_string):
             self.assertEqual(
-                self.module._otio_write_fcpx_string(FakeTimeline(), fcpxml_version="1.10"),
+                self.modules.fcpxml._otio_write_fcpx_string(FakeTimeline(), fcpxml_version="1.10"),
                 "xml",
             )
 
@@ -253,7 +193,7 @@ class OTIOCompatTests(unittest.TestCase):
 
         with self.fake_otio(available_adapters=["fcpx_xml"], write_to_string=write_to_string):
             self.assertEqual(
-                self.module._otio_write_fcpx_string(FakeTimeline(), fcpxml_version="1.10"),
+                self.modules.fcpxml._otio_write_fcpx_string(FakeTimeline(), fcpxml_version="1.10"),
                 "legacy-xml",
             )
 

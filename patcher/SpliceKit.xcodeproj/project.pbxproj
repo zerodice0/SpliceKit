@@ -21,6 +21,9 @@
 		BB0000000000000000000008 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000008 /* Assets.xcassets */; };
 		BB0000000000000000000009 /* ShellHelpers.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000000C /* ShellHelpers.swift */; };
 		BB000000000000000000000C /* PatcherSentry.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000000D /* PatcherSentry.swift */; };
+		BB000000000000000000000D /* PatcherModelLifecycle.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000000E /* PatcherModelLifecycle.swift */; };
+		BB000000000000000000000E /* PatcherModelInstallation.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000000F /* PatcherModelInstallation.swift */; };
+		BB000000000000000000000F /* PatcherModelDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000010 /* PatcherModelDiagnostics.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -52,6 +55,9 @@
 		AA0000000000000000000009 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		AA000000000000000000000C /* ShellHelpers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShellHelpers.swift; sourceTree = "<group>"; };
 		AA000000000000000000000D /* PatcherSentry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PatcherSentry.swift; sourceTree = "<group>"; };
+		AA000000000000000000000E /* PatcherModelLifecycle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PatcherModelLifecycle.swift; sourceTree = "<group>"; };
+		AA000000000000000000000F /* PatcherModelInstallation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PatcherModelInstallation.swift; sourceTree = "<group>"; };
+		AA0000000000000000000010 /* PatcherModelDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PatcherModelDiagnostics.swift; sourceTree = "<group>"; };
 		FF0000000000000000000001 /* SpliceKit.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SpliceKit.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -120,6 +126,9 @@
 			isa = PBXGroup;
 			children = (
 				AA0000000000000000000002 /* PatcherModel.swift */,
+				AA000000000000000000000E /* PatcherModelLifecycle.swift */,
+				AA000000000000000000000F /* PatcherModelInstallation.swift */,
+				AA0000000000000000000010 /* PatcherModelDiagnostics.swift */,
 				AA000000000000000000000D /* PatcherSentry.swift */,
 				AA000000000000000000000C /* ShellHelpers.swift */,
 			);
@@ -242,6 +251,23 @@
 			inputPaths = (
 				"$(BUILT_PRODUCTS_DIR)/SpliceKit_prebuilt/SpliceKit",
 				"$(PROJECT_DIR)/../mcp/server.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/__init__.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/application.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/automation.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/captions.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/core.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/diagnostics.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/editor.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/fcpxml.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/finishing.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/inspection_and_transcripts.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/media_editing.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/mixer.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/music.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/otio.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/projects.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/timeline.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/timeline_edits.py",
 			);
 			name = "Bundle SpliceKit Resources";
 			outputPaths = (
@@ -260,6 +286,9 @@
 			files = (
 				BB0000000000000000000001 /* SpliceKitApp.swift in Sources */,
 				BB0000000000000000000002 /* PatcherModel.swift in Sources */,
+				BB000000000000000000000D /* PatcherModelLifecycle.swift in Sources */,
+				BB000000000000000000000E /* PatcherModelInstallation.swift in Sources */,
+				BB000000000000000000000F /* PatcherModelDiagnostics.swift in Sources */,
 				BB0000000000000000000003 /* WizardView.swift in Sources */,
 				BB0000000000000000000004 /* WelcomePanel.swift in Sources */,
 				BB0000000000000000000005 /* PatchingPanel.swift in Sources */,

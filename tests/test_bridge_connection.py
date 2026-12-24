@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from threading import Event
 from unittest.mock import call, patch
 
-from test_mcp_tool_annotations import load_server_module
+from test_mcp_tool_annotations import load_mcp_package
 
 
 def frame(**payload):
@@ -16,7 +16,7 @@ def frame(**payload):
 class BridgeConnectionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.module = load_server_module()
+        cls.modules = load_mcp_package()
 
     @contextmanager
     def fake_server(self, *conversations):
@@ -32,7 +32,7 @@ class BridgeConnectionTests(unittest.TestCase):
                         client.settimeout(2)
                         conversation(client, reader)
 
-            connection = self.module.BridgeConnection(*listener.getsockname())
+            connection = self.modules.core.BridgeConnection(*listener.getsockname())
             server = worker.submit(serve)
             try:
                 yield connection
@@ -150,8 +150,8 @@ class BridgeConnectionTests(unittest.TestCase):
                     response.update(executed=1, failed=1, errors=[{
                         "index": 1, "type": "timeline", "action": "blade", "error": "no project",
                     }])
-                with patch.object(self.module.bridge, "call_with_timeout", return_value=response) as rpc:
-                    text = self.module.batch_timeline_actions(json.dumps(actions))
+                with patch.object(self.modules.core.bridge, "call_with_timeout", return_value=response) as rpc:
+                    text = self.modules.timeline_edits.batch_timeline_actions(json.dumps(actions))
                 rpc.assert_called_once_with(34, "timeline.batchActions", actions=actions)
                 if report_failure:
                     self.assertEqual(text, "Executed 2 actions (1 failed):\n"
@@ -164,8 +164,8 @@ class BridgeConnectionTests(unittest.TestCase):
         actions = [{"action": "blade", "repeat": 0}, {"type": "wait", "seconds": 0}, {"action": "addMarker"}]
         response = {"status": "ok", "executed": 0, "results": ["timeline.addMarker"], "failed": 1,
                     "errors": [{"index": 0, "type": "timeline", "action": "addMarker", "error": "no project"}]}
-        with patch.object(self.module.bridge, "call_with_timeout", return_value=response) as rpc:
-            text = self.module.batch_timeline_actions(json.dumps(actions))
+        with patch.object(self.modules.core.bridge, "call_with_timeout", return_value=response) as rpc:
+            text = self.modules.timeline_edits.batch_timeline_actions(json.dumps(actions))
         rpc.assert_called_once_with(32, "timeline.batchActions", actions=[actions[-1]])
         self.assertEqual(text, "Executed 3 actions (1 failed):\n"
                                "[0] timeline.blade -> OK\n[1] wait 0s -> OK\n"
@@ -187,10 +187,10 @@ class BridgeConnectionTests(unittest.TestCase):
 
         with (
             self.fake_server(respond) as bridge,
-            patch.object(self.module, "bridge", bridge),
-            patch.object(self.module, "_batch_timeout", return_value=0.1),
+            patch.object(self.modules.core.bridge, "call_with_timeout", bridge.call_with_timeout),
+            patch.object(self.modules.timeline_edits, "_batch_timeout", return_value=0.1),
         ):
-            text = self.module.batch_timeline_actions(json.dumps([action] * 101))
+            text = self.modules.timeline_edits.batch_timeline_actions(json.dumps([action] * 101))
         self.assertEqual([(request["method"], len(request["params"]["actions"])) for request in requests],
                          [("timeline.batchActions", 50), ("timeline.batchActions", 50)])
         self.assertIn("Executed 50 actions:", text)
@@ -207,8 +207,8 @@ class BridgeConnectionTests(unittest.TestCase):
             {"method": "playback.seekToTime", "params": {"seconds": "$start.seconds"}},
         ]
         response = {"results": [{"result": {}}] * len(calls), "completed": len(calls), "failed": 0}
-        with patch.object(self.module.bridge, "call_with_timeout", return_value=response) as rpc:
-            self.assertEqual(json.loads(self.module.bridge_batch(calls)), response)
+        with patch.object(self.modules.core.bridge, "call_with_timeout", return_value=response) as rpc:
+            self.assertEqual(json.loads(self.modules.timeline_edits.bridge_batch(calls)), response)
         rpc.assert_called_once_with(156, "rpc.batch", calls=calls, stopOnError=True)
 
     def test_bridge_batch_passes_through_references_and_errors(self):
@@ -218,29 +218,29 @@ class BridgeConnectionTests(unittest.TestCase):
         ]
         response = {"results": [{"result": {"time": 1}}, {"error": {"code": -32000, "message": "편집 실패"}}],
                     "completed": 2, "failed": 1}
-        with patch.object(self.module.bridge, "call_with_timeout", return_value=response) as rpc:
-            text = self.module.bridge_batch(calls, stop_on_error=False)
+        with patch.object(self.modules.core.bridge, "call_with_timeout", return_value=response) as rpc:
+            text = self.modules.timeline_edits.bridge_batch(calls, stop_on_error=False)
         rpc.assert_called_once_with(34, "rpc.batch", calls=calls, stopOnError=False)
         self.assertEqual(json.loads(text), response)
         self.assertIn("편집 실패", text)
         self.assertNotIn("\n", text)
 
         missing = {"error": {"code": -32601, "message": "Method not found: rpc.batch"}}
-        with patch.object(self.module.bridge, "call_with_timeout", return_value=missing) as rpc:
-            text = self.module.bridge_batch(calls)
+        with patch.object(self.modules.core.bridge, "call_with_timeout", return_value=missing) as rpc:
+            text = self.modules.timeline_edits.bridge_batch(calls)
         rpc.assert_called_once_with(34, "rpc.batch", calls=calls, stopOnError=True)
         self.assertIn("Update SpliceKit and restart Final Cut Pro", text)
 
     def test_query_projections_return_requested_fields_and_numeric_times(self):
         timeline = {"playheadTime": 1.25, "items": [{"name": "장면", "startTime": 0.0}]}
         browser = {"clips": [{"name": "장면"}]}
-        with patch.object(self.module.bridge, "call", side_effect=[{}, timeline, {}, browser]) as rpc:
-            text = self.module.get_timeline_clips()
-            projected = self.module.get_timeline_clips(
+        with patch.object(self.modules.core.bridge, "call", side_effect=[{}, timeline, {}, browser]) as rpc:
+            text = self.modules.timeline.get_timeline_clips()
+            projected = self.modules.timeline.get_timeline_clips(
                 limit=2, offset=0, start_seconds=0.0, end_seconds=4.0, fields=["name", "startTime"], compact=True,
             )
-            self.module.browser_list_clips()
-            clips = self.module.browser_list_clips(event="Rushes", fields=["name"], limit=1, offset=0, name="장")
+            self.modules.media_editing.browser_list_clips()
+            clips = self.modules.media_editing.browser_list_clips(event="Rushes", fields=["name"], limit=1, offset=0, name="장")
         self.assertIn("Playhead:", text)
         self.assertEqual(json.loads(projected), timeline)
         self.assertEqual(json.loads(clips), browser)
@@ -262,21 +262,21 @@ class BridgeConnectionTests(unittest.TestCase):
             with self.subTest(placement=placement):
                 response = {"status": "ok", "action": placement, "clip": "First",
                             "count": len(clips), "placementVerified": True}
-                with patch.object(self.module.bridge, "call", return_value=response) as rpc:
-                    result = self.module.browser_place_clips(clips, placement=placement)
+                with patch.object(self.modules.core.bridge, "call", return_value=response) as rpc:
+                    result = self.modules.media_editing.browser_place_clips(clips, placement=placement)
                 rpc.assert_called_once_with(method, clips=clips)
                 self.assertEqual(json.loads(result), response)
 
     def test_browser_place_clips_rejects_invalid_placement_and_empty_batches(self):
-        with patch.object(self.module.bridge, "call") as rpc:
-            self.assertTrue(self.module.browser_place_clips([{"index": 0}], "replace").startswith("Error:"))
-            self.assertTrue(self.module.browser_place_clips([]).startswith("Error:"))
+        with patch.object(self.modules.core.bridge, "call") as rpc:
+            self.assertTrue(self.modules.media_editing.browser_place_clips([{"index": 0}], "replace").startswith("Error:"))
+            self.assertTrue(self.modules.media_editing.browser_place_clips([]).startswith("Error:"))
         rpc.assert_not_called()
 
     def test_browser_place_clips_defaults_to_append_and_returns_clip_errors(self):
         clips = [{"name": "Missing"}]
-        with patch.object(self.module.bridge, "call", return_value={"error": "clips[0]: Clip not found"}) as rpc:
-            result = self.module.browser_place_clips(clips)
+        with patch.object(self.modules.core.bridge, "call", return_value={"error": "clips[0]: Clip not found"}) as rpc:
+            result = self.modules.media_editing.browser_place_clips(clips)
         rpc.assert_called_once_with("browser.appendClip", clips=clips)
         self.assertEqual(result, "Error: clips[0]: Clip not found")
 
@@ -284,8 +284,8 @@ class BridgeConnectionTests(unittest.TestCase):
         response = {"applied": 1, "errors": 0, "total": 1,
                     "results": [{"clip": 0, "success": True, "effect": "Blur"}],
                     "effect": "Blur", "effectID": "blur-id"}
-        with patch.object(self.module.bridge, "call_with_timeout", return_value=response) as rpc:
-            result = json.loads(self.module.batch_apply_effect(name="Blur", clip_count=1200))
+        with patch.object(self.modules.core.bridge, "call_with_timeout", return_value=response) as rpc:
+            result = json.loads(self.modules.finishing.batch_apply_effect(name="Blur", clip_count=1200))
         rpc.assert_called_once()
         self.assertGreaterEqual(rpc.call_args.args[0], 120)
         self.assertEqual(rpc.call_args.args[1:], ("timeline.batchClipEdit",))
@@ -293,8 +293,8 @@ class BridgeConnectionTests(unittest.TestCase):
         self.assertEqual(result, response)
 
     def test_batch_effect_id_takes_precedence_and_zero_means_through_the_end(self):
-        with patch.object(self.module.bridge, "call_with_timeout", return_value={}) as rpc:
-            self.module.batch_apply_effect(name="Blur", effectID="blur-id")
+        with patch.object(self.modules.core.bridge, "call_with_timeout", return_value={}) as rpc:
+            self.modules.finishing.batch_apply_effect(name="Blur", effectID="blur-id")
         rpc.assert_called_once()
         self.assertEqual(rpc.call_args.args[1:], ("timeline.batchClipEdit",))
         self.assertEqual(rpc.call_args.kwargs, {"clipCount": 0, "effectID": "blur-id"})
@@ -303,8 +303,8 @@ class BridgeConnectionTests(unittest.TestCase):
         response = {"applied": 1, "errors": 0, "total": 1,
                     "results": [{"clip": 0, "success": True, "correction": "addColorWheels"}],
                     "correction": "addColorWheels"}
-        with patch.object(self.module.bridge, "call_with_timeout", return_value=response) as rpc:
-            result = json.loads(self.module.batch_color_correct(correction="addColorWheels", clip_count=4))
+        with patch.object(self.modules.core.bridge, "call_with_timeout", return_value=response) as rpc:
+            result = json.loads(self.modules.finishing.batch_color_correct(correction="addColorWheels", clip_count=4))
         rpc.assert_called_once()
         self.assertEqual(rpc.call_args.args[1:], ("timeline.batchClipEdit",))
         self.assertEqual(rpc.call_args.kwargs, {"clipCount": 4, "action": "addColorWheels"})
@@ -312,18 +312,18 @@ class BridgeConnectionTests(unittest.TestCase):
 
     def test_native_clip_batch_does_not_retry_an_unconfirmed_edit(self):
         timeout = {"error": "Bridge call timed out", "deliveryUnknown": True}
-        with patch.object(self.module.bridge, "call_with_timeout", return_value=timeout) as rpc:
-            result = json.loads(self.module.batch_apply_effect(name="Blur", clip_count=3))
+        with patch.object(self.modules.core.bridge, "call_with_timeout", return_value=timeout) as rpc:
+            result = json.loads(self.modules.finishing.batch_apply_effect(name="Blur", clip_count=3))
         rpc.assert_called_once()
         self.assertIn("unknown", result["error"])
         self.assertIn("Check the timeline before retrying.", result["error"])
 
     def test_failed_clip_navigation_never_applies_more_balance_color_edits(self):
         error = {"code": -32000, "message": "no next edit"}
-        with patch.object(self.module.bridge, "call_with_timeout", return_value={
+        with patch.object(self.modules.core.bridge, "call_with_timeout", return_value={
             "results": [{"result": {}}, {"result": {}}, {"error": error}], "stoppedAt": 2,
         }) as rpc:
-            result = json.loads(self.module.batch_color_correct(correction="balanceColor", clip_count=4))
+            result = json.loads(self.modules.finishing.batch_color_correct(correction="balanceColor", clip_count=4))
         rpc.assert_called_once()
         self.assertEqual(rpc.call_args.args[1:], ("rpc.batch",))
         self.assertEqual(
@@ -334,13 +334,13 @@ class BridgeConnectionTests(unittest.TestCase):
 
     def test_match_color_returns_completed_clip_on_later_timeout(self):
         with (
-            patch.object(self.module, "_BATCH_CHUNK_SIZE", 4),
-            patch.object(self.module.bridge, "call_with_timeout", side_effect=[
+            patch.object(self.modules.timeline_edits, "_BATCH_CHUNK_SIZE", 4),
+            patch.object(self.modules.core.bridge, "call_with_timeout", side_effect=[
                 {"results": [{"result": {}}, {"result": {}}, {"result": {}}]},
                 {"error": "Bridge call timed out", "deliveryUnknown": True},
             ]) as rpc,
         ):
-            result = json.loads(self.module.batch_color_correct(correction="matchColor", clip_count=3))
+            result = json.loads(self.modules.finishing.batch_color_correct(correction="matchColor", clip_count=3))
         self.assertEqual(rpc.call_count, 2)
         self.assertEqual(rpc.call_args.args[1:], ("rpc.batch",))
         self.assertEqual(rpc.call_args.kwargs["calls"][1]["params"], {"action": "matchColor"})
@@ -352,13 +352,13 @@ class BridgeConnectionTests(unittest.TestCase):
         plan = {"actions": [{"type": "playback", "action": "nextFrame", "repeat": 3}, {"action": "addMarker"}]}
         error = {"code": -32000, "message": "unavailable"}
         with (
-            patch.object(self.module.bridge, "call", return_value=plan),
-            patch.object(self.module.bridge, "call_with_timeout", side_effect=[
+            patch.object(self.modules.core.bridge, "call", return_value=plan),
+            patch.object(self.modules.core.bridge, "call_with_timeout", side_effect=[
                 {"results": [{"error": error}], "stoppedAt": 0},
                 {"results": [{"result": {}}]},
             ]) as rpc,
         ):
-            result = self.module.ai_command("Go forward, then mark")
+            result = self.modules.editor.ai_command("Go forward, then mark")
         self.assertEqual(rpc.call_count, 2)
         self.assertEqual(rpc.call_args.kwargs["calls"], [{"method": "timeline.action", "params": {"action": "addMarker"}}])
         self.assertIn("Error on playback.nextFrame", result)

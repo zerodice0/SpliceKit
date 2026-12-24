@@ -45,7 +45,7 @@
 #define SPLICEKIT_BRAW_RAW_EXTERN_C extern
 #endif
 
-// SpliceKit_registerPluginMethod lives in SpliceKitServer.m (plain ObjC, C
+// SpliceKit_registerPluginMethod lives in SpliceKitPluginRegistry.m (plain ObjC, C
 // linkage). Since we're .mm and build with -undefined dynamic_lookup, we must
 // explicitly request C linkage or the runtime loader looks for a C++-mangled
 // symbol that doesn't exist and we crash on first call.

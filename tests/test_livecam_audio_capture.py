@@ -3,13 +3,22 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "Sources" / "SpliceKitLiveCam.m"
+SOURCE_DIR = ROOT / "Sources" / "LiveCam"
 
 
 class LiveCamAudioCaptureTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.source = SOURCE.read_text(encoding="utf-8")
+        cls.source = "\n".join(
+            (SOURCE_DIR / name).read_text(encoding="utf-8")
+            for name in (
+                "SpliceKitLiveCam.m",
+                "SpliceKitLiveCamAudio.m",
+                "SpliceKitLiveCamCapture.m",
+                "SpliceKitLiveCamRecording.m",
+                "SpliceKitLiveCamViews.m",
+            )
+        )
 
     def test_writer_uses_session_aware_audio_settings(self):
         self.assertIn(

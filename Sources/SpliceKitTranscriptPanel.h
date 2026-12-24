@@ -79,14 +79,6 @@ typedef NS_ENUM(NSInteger, SpliceKitTranscriptEngine) {
 - (void)hidePanel;
 - (BOOL)isVisible;
 
-// Transcription
-- (void)transcribeTimeline;                    // auto-detect clips from current timeline
-- (void)transcribeFromURL:(NSURL *)audioURL;   // transcribe a specific audio/video file
-- (void)transcribeFromURL:(NSURL *)audioURL
-       timelineStart:(double)timelineStart
-       trimStart:(double)trimStart
-       trimDuration:(double)trimDuration;
-
 // State
 - (NSDictionary *)getState;
 - (void)restorePersistedStateForCurrentSequenceIfNeeded;
@@ -98,30 +90,53 @@ typedef NS_ENUM(NSInteger, SpliceKitTranscriptEngine) {
 @property (nonatomic, readonly, copy) NSString *fullText;
 @property (nonatomic, readonly, copy) NSString *errorMessage;
 
-// Editing operations - return result dictionaries
-- (NSDictionary *)deleteWordsFromIndex:(NSUInteger)startIndex count:(NSUInteger)count;
-- (NSDictionary *)moveWordsFromIndex:(NSUInteger)startIndex count:(NSUInteger)count toIndex:(NSUInteger)destIndex;
-
 // Engine selection
 @property (nonatomic) SpliceKitTranscriptEngine engine; // default: SpliceKitTranscriptEngineFCPNative
 @property (nonatomic, copy) NSString *parakeetModelVersion; // @"v3" (multilingual) or @"v2" (English)
 
 // Silence operations
 @property (nonatomic) double silenceThreshold;  // seconds, default 0.3
+
+@end
+
+// Transcription
+@interface SpliceKitTranscriptPanel (Timeline)
+- (void)transcribeTimeline;                    // auto-detect clips from current timeline
+@end
+
+@interface SpliceKitTranscriptPanel (SpeechEngines)
+- (void)transcribeFromURL:(NSURL *)audioURL;   // transcribe a specific audio/video file
+- (void)transcribeFromURL:(NSURL *)audioURL
+       timelineStart:(double)timelineStart
+       trimStart:(double)trimStart
+       trimDuration:(double)trimDuration;
+@end
+
+@interface SpliceKitTranscriptPanel (SilencesAndSpeakers)
 - (void)detectSilences;                          // recompute silences from word timings
 - (void)redetectSilencesAndRefreshUI;            // detectSilences + rebuild text view
-- (NSDictionary *)deleteAllSilences;
-- (NSDictionary *)deleteSilencesLongerThan:(double)minDuration;
 
 // Speaker assignment
 - (void)setSpeaker:(NSString *)speaker forWordsFrom:(NSUInteger)startIndex count:(NSUInteger)count;
+@end
 
+@interface SpliceKitTranscriptPanel (Editing)
+// Editing operations - return result dictionaries
+- (NSDictionary *)deleteWordsFromIndex:(NSUInteger)startIndex count:(NSUInteger)count;
+- (NSDictionary *)moveWordsFromIndex:(NSUInteger)startIndex count:(NSUInteger)count toIndex:(NSUInteger)destIndex;
+
+- (NSDictionary *)deleteAllSilences;
+- (NSDictionary *)deleteSilencesLongerThan:(double)minDuration;
+@end
+
+@interface SpliceKitTranscriptPanel (Search)
 // Search
 - (NSDictionary *)searchTranscript:(NSString *)query;
+@end
 
+@interface SpliceKitTranscriptPanel (Sync)
 // Playhead sync
 - (void)updatePlayheadHighlight:(double)timeInSeconds;
-
 @end
 
 #endif /* SpliceKitTranscriptPanel_h */

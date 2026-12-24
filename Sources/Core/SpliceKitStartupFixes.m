@@ -1,0 +1,306 @@
+//
+//  SpliceKitStartupFixes.m
+//  Applies startup and shutdown fixes for CloudContent and related FCP features.
+//
+
+#import "SpliceKitInternal.h"
+
+#pragma mark - Crash Prevention & Startup Fixes
+//
+// FCP has a few code paths that crash or hang when running outside its normal
+// signed/entitled environment. We patch them out before they have a chance to fire.
+//
+// These swizzles are applied in the constructor (before main), so they need to
+// target classes that are available early — mostly Swift classes in the main
+// binary and ProCore framework classes.
+//
+
+// Replacement IMPs for blocking problematic methods
+static void noopMethod(id self, SEL _cmd) {
+    SpliceKit_log(@"BLOCKED: -[%@ %@]", NSStringFromClass([self class]), NSStringFromSelector(_cmd));
+}
+
+static void noopMethodWithArg(id self, SEL _cmd, id arg) {
+    SpliceKit_log(@"BLOCKED: -[%@ %@]", NSStringFromClass([self class]), NSStringFromSelector(_cmd));
+}
+
+static void noopCloudContentFirstLaunchWithCompletion(id self, SEL _cmd, id completion) {
+    SpliceKit_log(@"BLOCKED CloudContent first launch: -[%@ %@]",
+                  NSStringFromClass([self class]), NSStringFromSelector(_cmd));
+    if (!completion) return;
+
+    @try {
+        void (^completionBlock)(NSError *) = completion;
+        completionBlock(nil);
+    } @catch (NSException *e) {
+        SpliceKit_log(@"CloudContent first-launch completion callback failed: %@ %@", e.name, e.reason);
+    }
+}
+
+static BOOL returnNO(id self, SEL _cmd) {
+    SpliceKit_log(@"BLOCKED (returning NO): +[%@ %@]",
+                  NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
+    return NO;
+}
+
+// Silent variant — no logging. Used for high-frequency swizzles like isSPVEnabled
+// which gets called dozens of times during startup.
+BOOL returnNO_silent(id self, SEL _cmd) {
+    return NO;
+}
+
+static void noopMethodWith2Args(id self, SEL _cmd, id arg1, id arg2) {}
+
+// PCUserDefaultsMigrator runs on quit and calls copyDataFromSource:toTarget:,
+// which walks a potentially massive media directory tree via getattrlistbulk.
+// On large libraries this hangs for 30+ seconds, making FCP feel like it froze.
+// Since we don't need the migration, we just no-op it.
+void SpliceKit_fixShutdownHang(void) {
+    Class migrator = objc_getClass("PCUserDefaultsMigrator");
+    if (migrator) {
+        SEL sel = NSSelectorFromString(@"copyDataFromSource:toTarget:");
+        Method m = class_getInstanceMethod(migrator, sel);
+        if (m) {
+            method_setImplementation(m, (IMP)noopMethodWith2Args);
+            SpliceKit_log(@"Swizzled PCUserDefaultsMigrator.copyDataFromSource: (fixes shutdown hang)");
+        }
+    }
+}
+
+static BOOL SpliceKit_replaceInstanceMethod(Class cls,
+                                            SEL sel,
+                                            IMP imp,
+                                            const char *phase,
+                                            NSString *trackingKey) {
+    Method method = class_getInstanceMethod(cls, sel);
+    if (!method) return NO;
+
+    method_setImplementation(method, imp);
+    SpliceKit_log(@"  [%s] Swizzled %s -%@", phase, class_getName(cls), NSStringFromSelector(sel));
+    if (trackingKey.length > 0) {
+        SpliceKit_trackSwizzle(trackingKey, YES);
+    }
+    return YES;
+}
+
+static BOOL SpliceKit_replaceClassMethod(Class cls,
+                                         SEL sel,
+                                         IMP imp,
+                                         const char *phase,
+                                         NSString *trackingKey) {
+    Method method = class_getClassMethod(cls, sel);
+    if (!method) return NO;
+
+    method_setImplementation(method, imp);
+    SpliceKit_log(@"  [%s] Swizzled %s +%@", phase, class_getName(cls), NSStringFromSelector(sel));
+    if (trackingKey.length > 0) {
+        SpliceKit_trackSwizzle(trackingKey, YES);
+    }
+    return YES;
+}
+
+static void SpliceKit_logCloudContentMethods(Class cls) {
+    unsigned int methodCount = 0;
+    Method *methods = class_copyMethodList(cls, &methodCount);
+    for (unsigned int j = 0; j < methodCount && j < 30; j++) {
+        SpliceKit_log(@"    method: %@", NSStringFromSelector(method_getName(methods[j])));
+    }
+    if (methods) free(methods);
+}
+
+static void SpliceKit_swizzleCloudContentClass(Class cls, const char *phase) {
+    if (!cls) return;
+
+    const char *name = class_getName(cls);
+    if (!name) return;
+
+    if (strstr(name, "CCFirstLaunchHelper") || strstr(name, "CloudContentFirstLaunchHelper")) {
+        SpliceKit_log(@"  [%s] Found class: %s", phase, name);
+
+        BOOL handled = NO;
+        SEL asyncCompletionSel = NSSelectorFromString(@"setupAndPresentFirstLaunchIfNeededWithCompletionHandler:");
+        handled |= SpliceKit_replaceInstanceMethod(cls,
+                                                   asyncCompletionSel,
+                                                   (IMP)noopCloudContentFirstLaunchWithCompletion,
+                                                   phase,
+                                                   @"CloudContentFirstLaunchHelper.setupAndPresent(completion:)");
+
+        SEL directSel = NSSelectorFromString(@"setupAndPresentFirstLaunchIfNeeded");
+        handled |= SpliceKit_replaceInstanceMethod(cls,
+                                                   directSel,
+                                                   (IMP)noopMethod,
+                                                   phase,
+                                                   @"CloudContentFirstLaunchHelper.setupAndPresent");
+
+        if (!handled) {
+            SpliceKit_log(@"  [%s] WARNING: %s exists but first-launch selectors were not found", phase, name);
+            SpliceKit_logCloudContentMethods(cls);
+            SpliceKit_trackSwizzle(@"CloudContentFirstLaunchHelper.setupAndPresent", NO);
+            SpliceKit_trackSwizzle(@"CloudContentFirstLaunchHelper.setupAndPresent(completion:)", NO);
+        }
+    }
+
+    if (strstr(name, "CloudContentCatalog") && !strstr(name, "RegistryManifest")) {
+        SpliceKit_log(@"  [%s] Found class: %s", phase, name);
+
+        SpliceKit_replaceInstanceMethod(cls,
+                                        NSSelectorFromString(@"isCloudContentEnabled"),
+                                        (IMP)returnNO_silent,
+                                        phase,
+                                        @"CloudContentCatalog.isCloudContentEnabled");
+        SpliceKit_replaceInstanceMethod(cls,
+                                        NSSelectorFromString(@"isRunningSubscriptionApp"),
+                                        (IMP)returnNO_silent,
+                                        phase,
+                                        @"CloudContentCatalog.isRunningSubscriptionApp");
+        SpliceKit_replaceInstanceMethod(cls,
+                                        NSSelectorFromString(@"startListeningForApplicationDidBecomeActiveNotifications"),
+                                        (IMP)noopMethod,
+                                        phase,
+                                        @"CloudContentCatalog.activeListener");
+
+        SEL updateSel = NSSelectorFromString(@"updateCatalogAndRegistry");
+        Method updateMethod = class_getInstanceMethod(cls, updateSel);
+        if (updateMethod) {
+            method_setImplementation(updateMethod, (IMP)noopMethod);
+            SpliceKit_log(@"  [%s] Swizzled %s -updateCatalogAndRegistry", phase, name);
+            SpliceKit_trackSwizzle(@"CloudContentCatalog.updateCatalogAndRegistry", YES);
+        } else {
+            SpliceKit_log(@"  [%s] NOTE: %s has no ObjC -updateCatalogAndRegistry selector; guarded related ObjC entry points instead", phase, name);
+            SpliceKit_trackSwizzle(@"CloudContentCatalog.updateCatalogAndRegistry", NO);
+        }
+    }
+
+    // CloudContentFeatureFlag — prevent user-visible first-launch UI paths.
+    if (strstr(name, "CloudContentFeatureFlag")) {
+        SpliceKit_log(@"  [%s] Found class: %s", phase, name);
+        BOOL handled = NO;
+        handled |= SpliceKit_replaceClassMethod(cls,
+                                                @selector(isEnabled),
+                                                (IMP)returnNO,
+                                                phase,
+                                                @"CloudContentFeatureFlag.isEnabled");
+        handled |= SpliceKit_replaceClassMethod(cls,
+                                                NSSelectorFromString(@"shouldShowFirstLaunchExperience"),
+                                                (IMP)returnNO_silent,
+                                                phase,
+                                                @"CloudContentFeatureFlag.shouldShowFirstLaunchExperience");
+        if (!handled) {
+            SpliceKit_log(@"  [%s] WARNING: %s exists but known feature-flag selectors were not found", phase, name);
+            SpliceKit_trackSwizzle(@"CloudContentFeatureFlag.isEnabled", NO);
+        }
+    }
+}
+
+static void SpliceKit_swizzleKnownCloudContentClasses(const char *phase) {
+    const char *classNames[] = {
+        "CCFirstLaunchHelper",
+        "_TtC13Final_Cut_Pro29CloudContentFirstLaunchHelper",
+        "_TtC17Final_Cut_Pro_App29CloudContentFirstLaunchHelper",
+        "_TtC13Final_Cut_Pro19CloudContentCatalog",
+        "_TtC17Final_Cut_Pro_App19CloudContentCatalog",
+        "_TtC13Final_Cut_Pro23CloudContentFeatureFlag",
+        "_TtC17Final_Cut_Pro_App23CloudContentFeatureFlag",
+        NULL
+    };
+
+    for (int i = 0; classNames[i] != NULL; i++) {
+        SpliceKit_swizzleCloudContentClass(objc_getClass(classNames[i]), phase);
+    }
+}
+
+// Brute-force CloudContent neutralizer: first targets the known Swift/ObjC
+// classes by exact runtime name, then enumerates registered classes to catch
+// Apple renames between FCP editions and point releases.
+void SpliceKit_swizzleCloudContentClasses(const char *phase) {
+    SpliceKit_swizzleKnownCloudContentClasses(phase);
+
+    int numClasses = objc_getClassList(NULL, 0);
+    if (numClasses <= 0) return;
+
+    Class *classes = (Class *)malloc(sizeof(Class) * numClasses);
+    if (!classes) return;
+    objc_getClassList(classes, numClasses);
+
+    for (int i = 0; i < numClasses; i++) {
+        const char *name = class_getName(classes[i]);
+        if (!name) continue;
+        if (strstr(name, "CCFirstLaunchHelper") ||
+            strstr(name, "CloudContentFirstLaunchHelper") ||
+            strstr(name, "CloudContentCatalog") ||
+            strstr(name, "CloudContentFeatureFlag")) {
+            SpliceKit_swizzleCloudContentClass(classes[i], phase);
+        }
+    }
+
+    free(classes);
+}
+
+// CloudContent/ImagePlayground crashes at launch because:
+//   PEAppController.presentMainWindowOnAppLaunch: checks CloudContentFeatureFlag.isEnabled,
+//   which triggers CloudContentCatalog.shared -> CCFirstLaunchHelper -> CloudKit.
+//   Without proper iCloud entitlements, CloudKit throws an uncaught exception.
+//
+// Fix: make the feature flag return NO so the entire code path is skipped.
+// Same deal with FFImagePlayground.isAvailable — it goes through a similar CloudKit path.
+void SpliceKit_disableCloudContent(void) {
+    SpliceKit_log(@"Disabling CloudContent/ImagePlayground...");
+
+    // Swift class names get mangled. Try the mangled name first, then the demangled form.
+    Class ccFlag = objc_getClass("_TtC13Final_Cut_Pro23CloudContentFeatureFlag");
+    if (!ccFlag) {
+        ccFlag = objc_getClass("Final_Cut_Pro.CloudContentFeatureFlag");
+    }
+
+    if (ccFlag) {
+        Method m = class_getClassMethod(ccFlag, @selector(isEnabled));
+        if (m) {
+            method_setImplementation(m, (IMP)returnNO);
+            SpliceKit_log(@"  Swizzled +[CloudContentFeatureFlag isEnabled] -> NO");
+            SpliceKit_trackSwizzle(@"CloudContentFeatureFlag.isEnabled", YES);
+        } else {
+            SpliceKit_log(@"  WARNING: +isEnabled not found on CloudContentFeatureFlag");
+            SpliceKit_trackSwizzle(@"CloudContentFeatureFlag.isEnabled", NO);
+        }
+    } else {
+        SpliceKit_log(@"  WARNING: CloudContentFeatureFlag class not found");
+        SpliceKit_trackSwizzle(@"CloudContentFeatureFlag.isEnabled", NO);
+    }
+
+    Class ipClass = objc_getClass("_TtC5Flexo17FFImagePlayground");
+    if (!ipClass) ipClass = objc_getClass("Flexo.FFImagePlayground");
+    if (ipClass) {
+        Method m = class_getClassMethod(ipClass, @selector(isAvailable));
+        if (m) {
+            method_setImplementation(m, (IMP)returnNO);
+            SpliceKit_log(@"  Swizzled +[FFImagePlayground isAvailable] -> NO");
+        }
+    }
+
+    // Handle the first-launch helper directly — the feature flag swizzle may not
+    // take effect on all FCP versions, so we also noop the helper that triggers
+    // CloudKit (which requires iCloud entitlements lost after re-signing).
+    //
+    // FCP < 12.2: ObjC class CCFirstLaunchHelper, method -setupAndPresentFirstLaunchIfNeededWithCompletionHandler:
+    // FCP >= 12.2: Swift class CloudContentFirstLaunchHelper, method -setupAndPresentFirstLaunchIfNeeded
+    Class ccHelper = objc_getClass("CCFirstLaunchHelper");
+    if (ccHelper) {
+        SEL sel = NSSelectorFromString(@"setupAndPresentFirstLaunchIfNeededWithCompletionHandler:");
+        Method m = class_getInstanceMethod(ccHelper, sel);
+        if (m) {
+            method_setImplementation(m, (IMP)noopMethodWithArg);
+            SpliceKit_log(@"  Handled CCFirstLaunchHelper (CloudKit entitlements fix)");
+            SpliceKit_trackSwizzle(@"CloudContentFirstLaunchHelper.setupAndPresent(completion:)", YES);
+        } else {
+            SpliceKit_trackSwizzle(@"CloudContentFirstLaunchHelper.setupAndPresent(completion:)", NO);
+        }
+    }
+
+    // Brute-force scan: enumerate ALL registered ObjC classes and swizzle anything
+    // with CloudContent in the name. This avoids guessing Swift mangled names, which
+    // vary by FCP version and compiler. At constructor time Swift classes may not be
+    // registered yet (lazy loading), so we also retry this in WillFinishLaunching.
+    SpliceKit_swizzleCloudContentClasses("constructor");
+
+    SpliceKit_log(@"CloudContent/ImagePlayground disabled.");
+}

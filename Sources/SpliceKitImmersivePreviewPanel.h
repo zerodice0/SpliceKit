@@ -16,7 +16,6 @@
 - (void)hideInViewer;
 - (BOOL)isViewerVisible;
 
-- (NSDictionary *)statusSnapshot;
 - (BOOL)loadSelectedClipWithError:(NSError **)error;
 - (BOOL)loadClipAtPath:(NSString *)path error:(NSError **)error;
 - (void)loadClipAtPathAsync:(NSString *)path
@@ -25,11 +24,15 @@
 - (void)setEyeModeIdentifier:(NSString *)identifier;
 - (void)setViewModeIdentifier:(NSString *)identifier;
 - (void)setViewportYaw:(double)yaw pitch:(double)pitch fov:(double)fov;
+
+@end
+
+@interface SpliceKitImmersivePreviewPanel (Rendering)
+- (NSDictionary *)statusSnapshot;
 - (void)resetPerformanceCounters;
 - (BOOL)requestPreviewRenderInteractive:(BOOL)interactive error:(NSError **)error;
 - (BOOL)refreshPreviewWithError:(NSError **)error;
 - (BOOL)sendCurrentFrameToVisionPro:(NSError **)error;
-
 @end
 
 #ifdef __cplusplus

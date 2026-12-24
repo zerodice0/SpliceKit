@@ -195,9 +195,9 @@ Key files:
 
 - `Sources/SpliceKitSentry.m`
   Runtime Sentry bootstrap, scrubber, breadcrumbs, crash follow-up event
-- `Sources/SpliceKit.m`
+- `Sources/Core/SpliceKit.m`
   Early runtime init, launch-phase tagging, legacy crash-handler fallback
-- `Sources/SpliceKitServer.m`
+- `Sources/Server/SpliceKitServer.m`
   RPC exception capture and `last_rpc_method` tagging
 - `patcher/SpliceKit/Models/PatcherSentry.swift`
   Patcher bootstrap and nonfatal reporting

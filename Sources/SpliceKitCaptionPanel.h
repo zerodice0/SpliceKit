@@ -123,15 +123,6 @@ extern NSNotificationName const SpliceKitCaptionDidGenerateNotification;
 
 + (instancetype)sharedPanel;
 
-// Panel visibility
-- (void)showPanel;
-- (void)hidePanel;
-- (BOOL)isVisible;
-
-// Transcription (delegates to SpliceKitTranscriptPanel)
-- (void)transcribeTimeline;
-- (void)setWordsManually:(NSArray<NSDictionary *> *)wordDicts;
-
 // Style
 - (void)setStyle:(SpliceKitCaptionStyle *)style;
 - (SpliceKitCaptionStyle *)currentStyle;
@@ -141,29 +132,54 @@ extern NSNotificationName const SpliceKitCaptionDidGenerateNotification;
 @property (nonatomic) NSUInteger maxWordsPerSegment;     // default 5
 @property (nonatomic) NSUInteger maxCharsPerSegment;     // default 40
 @property (nonatomic) double maxSecondsPerSegment;       // default 3.0
-- (void)regroupSegments;
 
 // Output mode
 @property (nonatomic) SpliceKitCaptionOutputMode outputMode;
-
-// Generation & Export
-- (NSDictionary *)generateCaptions;
-- (NSDictionary *)generateNativeCaptions:(NSString *)language format:(NSString *)format;
-- (NSDictionary *)exportSRT:(NSString *)outputPath;
-- (NSDictionary *)exportTXT:(NSString *)outputPath;
 
 // FCPXML for export/debug (set by generateCaptions)
 @property (nonatomic, copy) NSString *generatedFCPXML;
 
 // State
-- (NSDictionary *)getState;
-- (void)restorePersistedStateForCurrentSequenceIfNeeded;
-// Returns YES only when an automatic restore should be tried again.
-- (BOOL)repairPersistedCaptionsOnCurrentSequenceIfNeeded;
 @property (nonatomic, readonly) SpliceKitCaptionStatus status;
 @property (nonatomic, readonly) NSArray<SpliceKitCaptionSegment *> *segments;
 @property (nonatomic, readonly) NSArray<SpliceKitTranscriptWord *> *words;
 
+@end
+
+@interface SpliceKitCaptionPanel (Visibility)
+// Panel visibility
+- (void)showPanel;
+- (void)hidePanel;
+- (BOOL)isVisible;
+@end
+
+@interface SpliceKitCaptionPanel (Persistence)
+// State
+- (NSDictionary *)getState;
+- (void)restorePersistedStateForCurrentSequenceIfNeeded;
+// Returns YES only when an automatic restore should be tried again.
+- (BOOL)repairPersistedCaptionsOnCurrentSequenceIfNeeded;
+@end
+
+@interface SpliceKitCaptionPanel (Timeline)
+// Generation
+- (NSDictionary *)generateCaptions;
+- (NSDictionary *)generateNativeCaptions:(NSString *)language format:(NSString *)format;
+@end
+
+@interface SpliceKitCaptionPanel (Transcription)
+// Transcription (delegates to SpliceKitTranscriptPanel)
+- (void)transcribeTimeline;
+- (void)setWordsManually:(NSArray<NSDictionary *> *)wordDicts;
+
+// Segmentation
+- (void)regroupSegments;
+@end
+
+@interface SpliceKitCaptionPanel (Export)
+// Export
+- (NSDictionary *)exportSRT:(NSString *)outputPath;
+- (NSDictionary *)exportTXT:(NSString *)outputPath;
 @end
 
 #endif /* SpliceKitCaptionPanel_h */

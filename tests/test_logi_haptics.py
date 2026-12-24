@@ -17,7 +17,7 @@ class LogiHapticsIntegrationTests(unittest.TestCase):
 
     def test_native_sources_are_built_and_installed(self):
         sources = self.read("Sources/SOURCES.txt")
-        initializer = self.read("Sources/SpliceKit.m")
+        initializer = self.read("Sources/Core/SpliceKit.m")
         for filename in ("SpliceKitHapticBridge.m", "SpliceKitHapticSnapEmitters.m"):
             self.assertIn(filename, sources)
         self.assertIn("SpliceKit_installHapticBridge", initializer)
