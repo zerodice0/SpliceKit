@@ -6,6 +6,7 @@
 //
 
 #import "SpliceKitInternal.h"
+#import "../SpliceKitTimelineRefresh.h"
 
 extern NSDictionary *SpliceKit_handleProjectOpen(NSDictionary *params);
 extern void SpliceKit_installMixerSkimHooks(void);
@@ -250,6 +251,9 @@ static void SpliceKit_appDidLaunch(void) {
             SpliceKit_installSidebarCoalesceLiveScroll();
         });
     }
+
+    // Update only what an edit changed instead of the whole timeline view.
+    SpliceKit_safeInstall("TimelineRefresh", ^{ SpliceKit_installTimelineRefresh(); });
 
     // Timeline Performance Mode — master toggle for the interaction-suspend,
     // 120Hz playhead overlay, and TLKOptimizedReload knob. Respects the user's

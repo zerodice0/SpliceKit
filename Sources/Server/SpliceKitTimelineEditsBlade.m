@@ -4,6 +4,7 @@
 //
 
 #import "SpliceKitServerInternal.h"
+#import "../SpliceKitTimelineRefresh.h"
 
 static id SpliceKit_editTimelineView(id timeline) {
     return [timeline respondsToSelector:@selector(timelineView)]
@@ -201,36 +202,45 @@ NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
             __block NSUInteger undoSteps = 0;
             NSMutableArray *results = [NSMutableArray arrayWithCapacity:sortedTimes.count];
             __block BOOL editOpen = NO, changed = NO;
+            __block BOOL burstOpen = NO, laneBatchOpen = NO;
             __block CMTime lastDirectTime = kCMTimeInvalid;
             __block NSString *commitFailure = nil;
             void (^closeEdit)(void) = ^{
                 if (!editOpen) return;
                 editOpen = NO;
                 NSError *commitError = nil;
-                BOOL saved = NO;
+                BOOL save = NO, saved = NO;
                 @try {
-                    if (changed && [sequence respondsToSelector:@selector(forceUpdate)]) {
-                        ((void (*)(id, SEL))objc_msgSend)(sequence, @selector(forceUpdate));
+                    @try {
+                        if (laneBatchOpen) {
+                            laneBatchOpen = NO;
+                            NSError *laneError = nil;
+                            if (!SpliceKit_endLaneConflictBatch(&laneError)) {
+                                commitFailure = laneError.localizedDescription ?: @"Failed to resolve lane conflicts";
+                            }
+                        }
+                        save = changed && !commitFailure;
+                    } @finally {
+                        saved = ((BOOL (*)(id, SEL, BOOL, NSError **))objc_msgSend)(
+                            sequence, endSel, save, &commitError);
+                        if (saved && save) [undo setActionName:@"Blade at Times"];
                     }
                 } @finally {
                     @try {
-                        saved = ((BOOL (*)(id, SEL, BOOL, NSError **))objc_msgSend)(
-                            sequence, endSel, changed, &commitError);
-                        if (saved && changed) [undo setActionName:@"Blade at Times"];
-                    } @finally {
                         [undo endUndoGrouping];
+                    } @finally {
+                        if (burstOpen) {
+                            burstOpen = NO;
+                            SpliceKit_endTimelineBurst();
+                        }
                     }
                 }
-                if (changed && !saved) {
+                if (commitFailure) return;
+                if (save && !saved) {
                     commitFailure = commitError.localizedDescription ?: @"Failed to commit cuts";
                     return;
                 }
-                if (changed) {
-                    undoSteps++;
-                    if ([timeline respondsToSelector:@selector(reloadTimelineView:)]) {
-                        ((void (*)(id, SEL, id))objc_msgSend)(timeline, @selector(reloadTimelineView:), nil);
-                    }
-                }
+                if (save) undoSteps++;
                 changed = NO;
                 SpliceKit_setEditPlayhead(timeline, lastDirectTime);
             };
@@ -257,7 +267,7 @@ NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
                         } else {
                             id item = canSplitDirectly ? SpliceKit_directBladeItem(timeline, root, target) : nil;
                             if (!item) {
-                                // Don't pump the UI run loop inside a native edit.
+                                // The fallback pumps the run loop and must run after the burst.
                                 closeEdit();
                                 if (commitFailure) break;
                                 BOOL budgetReached = NO;
@@ -277,6 +287,10 @@ NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
                                         @try {
                                             ((void (*)(id, SEL))objc_msgSend)(sequence, beginSel);
                                             editOpen = YES;
+                                            burstOpen = YES;
+                                            SpliceKit_beginTimelineBurst();
+                                            laneBatchOpen = YES;
+                                            SpliceKit_beginLaneConflictBatch(root);
                                         } @finally {
                                             if (!editOpen) [undo endUndoGrouping];
                                         }

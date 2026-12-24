@@ -151,6 +151,7 @@ Server/SpliceKitTimelineActionsSelectors.m
 Server/SpliceKitTimelineActionsSpecial.m
 Server/SpliceKitTimelineEdits.m
 Server/SpliceKitTimelineEditsBatch.m
+Server/SpliceKitTimelineEditsBatchClips.m
 Server/SpliceKitTimelineEditsBlade.m
 Server/SpliceKitTimelineQuery.m
 Server/SpliceKitTransitions.m
@@ -263,6 +264,7 @@ SpliceKitTimelineInteractionSuspend.m
 PlayheadOverlay/SpliceKitTimelinePlayheadOverlay.m
 PlayheadOverlay/SpliceKitTimelinePlayheadOverlayDisplayLink.m
 SpliceKitTimelinePerfMode.m
+SpliceKitTimelineRefresh.m
 URLImport/SpliceKitURLImport.m
 URLImport/SpliceKitURLImportTools.m
 URLImport/SpliceKitURLImportDownload.m

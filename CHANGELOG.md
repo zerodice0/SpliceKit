@@ -26,6 +26,16 @@ same page or via `appcast.xml`.
   fresh/existing-pair bootstrap contract and no fallback installation.
 
 ### Changed
+- **Editing large timelines is faster.** After an edit, only the clips it changed
+  are redrawn instead of every clip in the project. This applies to edits made in
+  Final Cut Pro as well as through SpliceKit. To restore the previous refresh, set
+  the `fastTimelineRefresh` option to off.
+- **`batch_timeline_actions` refreshes the timeline once for a run of seeks, cuts,
+  markers, deletes, nudges, and undos** instead of after every action. Each action
+  still has its own undo step.
+- **Blade at Times resolves clip lanes and refreshes the timeline once** for all of
+  its cuts, and undoing a large edit no longer redraws the timeline for every part
+  of it.
 - **Cuts and markers added by one batch call are now one undo step.** Previously,
   every cut and marker needed its own undo.
 - **Range, cut, and frame-step commands no longer wait for fixed delays.** They

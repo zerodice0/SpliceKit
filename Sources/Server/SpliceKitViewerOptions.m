@@ -5,6 +5,7 @@
 
 #import "SpliceKitServerInternal.h"
 #import "SpliceKitPlaybackRPCSpeed.h"
+#import "../SpliceKitTimelineRefresh.h"
 
 static NSDictionary *SpliceKit_optionsSnapshot(void) {
     SpliceKitCommandPalette *palette = [SpliceKitCommandPalette sharedPalette];
@@ -20,6 +21,7 @@ static NSDictionary *SpliceKit_optionsSnapshot(void) {
         @"aiEngine": @(palette.aiEngine),
         @"gemmaModel": SpliceKit_jsonString(palette.gemmaModel) ?: @"unsloth/gemma-4-E4B-it-UD-MLX-4bit",
         @"sidebarCoalesceLiveScroll": @(SpliceKit_isSidebarCoalesceLiveScrollEnabled()),
+        @"fastTimelineRefresh": @(SpliceKit_isFastTimelineRefreshEnabled()),
         @"timelineOverviewBar": @(SpliceKit_isTimelineOverviewBarEnabled()),
         @"timelinePerformanceMode": @(SpliceKit_isTimelinePerformanceModeEnabled()),
         @"timelineInteractionSuspend": @(SpliceKit_isTimelineInteractionSuspendEnabled()),
@@ -101,6 +103,10 @@ static NSDictionary *SpliceKit_setOption(NSDictionary *params) {
         SpliceKit_setSidebarCoalesceLiveScrollEnabled([enabled boolValue]);
         return @{@"status": @"ok",
                  @"sidebarCoalesceLiveScroll": @(SpliceKit_isSidebarCoalesceLiveScrollEnabled())};
+    } else if ([option isEqualToString:@"fastTimelineRefresh"]) {
+        if (!enabled) return @{@"error": @"'enabled' parameter required (true/false)"};
+        SpliceKit_setFastTimelineRefreshEnabled([enabled boolValue]);
+        return @{@"status": @"ok", @"fastTimelineRefresh": @(SpliceKit_isFastTimelineRefreshEnabled())};
     } else if ([option isEqualToString:@"timelineOverviewBar"]) {
         if (!enabled) return @{@"error": @"'enabled' parameter required (true/false)"};
         SpliceKit_setTimelineOverviewBarEnabled([enabled boolValue]);

@@ -1,9 +1,10 @@
 //
 //  SpliceKitTimelineEditsBatch.m
-//  Applies batches of timeline actions and clip edits.
+//  Applies batches of timeline and playback actions.
 //
 
 #import "SpliceKitServerInternal.h"
+#import "../SpliceKitTimelineRefresh.h"
 
 // The time limit equals the longest time the MCP client waits for a batch.
 enum { SpliceKit_batchWorkLimit = 10000, SpliceKit_batchTimeLimit = 300 };
@@ -35,7 +36,234 @@ static NSString *SpliceKit_batchLimitsError(NSArray *actions) {
     return nil;
 }
 
-// Batch timeline/playback actions executed server-side (no per-action round-trip)
+typedef struct {
+    NSDictionary *entry;
+    NSString *type;
+    NSString *name;
+    NSNumber *seekSeconds;
+    NSInteger repeat;
+    BOOL burstSafe;
+} SpliceKit_BatchAction;
+
+static BOOL SpliceKit_isBurstTimelineAction(NSString *name) {
+    static NSSet<NSString *> *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        names = [NSSet setWithArray:@[
+            @"blade", @"bladeAll", @"addMarker", @"addTodoMarker", @"addChapterMarker",
+            @"undo", @"redo", @"deselectAll", @"nudgeLeft", @"nudgeRight", @"delete", @"replaceWithGap",
+        ]];
+    });
+    return [names containsObject:name];
+}
+
+static SpliceKit_BatchAction SpliceKit_describeBatchAction(id entry) {
+    SpliceKit_BatchAction action = { .type = @"", .name = @"" };
+    if (![entry isKindOfClass:[NSDictionary class]]) return action;
+
+    action.entry = entry;
+    id type = action.entry[@"type"];
+    id name = action.entry[@"action"];
+    action.type = [type isKindOfClass:[NSString class]] ? type : (type ? @"" : @"timeline");
+    action.name = [name isKindOfClass:[NSString class]] ? name : @"";
+    if ([action.type isEqualToString:@"seek"]) {
+        action.seekSeconds = SpliceKit_jsonNumber(action.entry[@"seconds"]);
+        action.burstSafe = action.seekSeconds != nil;
+    } else {
+        BOOL timeline = [action.type isEqualToString:@"timeline"];
+        if (timeline || [action.type isEqualToString:@"playback"]) {
+            action.repeat = (NSInteger)MAX(1.0, [action.entry[@"repeat"] doubleValue]);
+            action.burstSafe = timeline && SpliceKit_isBurstTimelineAction(action.name);
+        }
+    }
+    return action;
+}
+
+static NSString *SpliceKit_batchActionSummary(SpliceKit_BatchAction action) {
+    if (action.seekSeconds) return [NSString stringWithFormat:@"seek %.2fs", action.seekSeconds.doubleValue];
+    return [NSString stringWithFormat:@"%@.%@%@", action.type, action.name,
+            action.repeat > 1 ? [NSString stringWithFormat:@" x%ld", (long)action.repeat] : @""];
+}
+
+static NSDictionary *SpliceKit_batchActionError(NSUInteger index, SpliceKit_BatchAction action,
+    NSString *failure, NSInteger completedRepeats) {
+    return @{@"index": @(index), @"type": action.type, @"action": action.name,
+             @"error": failure, @"completedRepeats": @(completedRepeats)};
+}
+
+static void SpliceKit_recordBatchAction(NSMutableArray *results, NSMutableArray *errors,
+    NSUInteger index, SpliceKit_BatchAction action, NSString *summary, NSString *failure,
+    NSInteger completedRepeats) {
+    [results addObject:summary];
+    if (failure) [errors addObject:SpliceKit_batchActionError(index, action, failure, completedRepeats)];
+}
+
+static NSString *SpliceKit_runBatchRepeats(NSDictionary *params, BOOL playback, NSInteger repeat,
+    NSProcessInfo *clock, NSTimeInterval deadline, NSInteger *completed) {
+    do {
+        @autoreleasepool {
+            @try {
+                NSDictionary *response = playback ? SpliceKit_handlePlayback(params)
+                                                  : SpliceKit_handleTimelineAction(params);
+                if (!response || response[@"error"]) {
+                    return response[@"error"] ?: @"Action did not return a result";
+                }
+                (*completed)++;
+            } @catch (NSException *e) {
+                return [NSString stringWithFormat:@"Exception: %@", e.reason];
+            }
+        }
+    } while (*completed < repeat && clock.systemUptime < deadline);
+    return nil;
+}
+
+static NSString *SpliceKit_runBurstSeek(NSNumber *seconds) {
+    @autoreleasepool {
+        @try {
+            NSDictionary *response = SpliceKit_handlePlaybackSeek(@{@"seconds": seconds});
+            return response ? response[@"error"] : @"Seek did not return a result";
+        } @catch (NSException *e) {
+            return [NSString stringWithFormat:@"Exception: %@", e.reason];
+        }
+    }
+}
+
+typedef struct {
+    NSMutableArray *results;
+    NSMutableArray *errors;
+    NSInteger completedRepeats;
+    BOOL started;
+} SpliceKit_BatchBurst;
+
+static void SpliceKit_recordBurstRefreshFailure(SpliceKit_BatchBurst *burst, NSArray *actions,
+    NSUInteger nextIndex, NSException *exception) {
+    // Attribute the refresh failure to the last attempted entry without replaying its edits.
+    BOOL unfinished = burst->completedRepeats > 0;
+    if (!unfinished && burst->results.count == 0) @throw exception;
+
+    NSUInteger index = unfinished ? nextIndex : nextIndex - 1;
+    NSNumber *lastErrorIndex = burst->errors.lastObject[@"index"];
+    if (lastErrorIndex && lastErrorIndex.unsignedIntegerValue == index) return;
+
+    SpliceKit_BatchAction action = SpliceKit_describeBatchAction(actions[index]);
+    NSString *failure = [NSString stringWithFormat:@"Exception: %@", exception.reason];
+    if (unfinished) {
+        SpliceKit_recordBatchAction(burst->results, burst->errors, index, action,
+            SpliceKit_batchActionSummary(action), failure, burst->completedRepeats);
+        burst->completedRepeats = 0;
+    } else {
+        [burst->errors addObject:SpliceKit_batchActionError(index, action, failure, action.repeat)];
+    }
+}
+
+static SpliceKit_BatchBurst SpliceKit_runBatchBurst(NSArray *actions, NSUInteger firstIndex,
+    SpliceKit_BatchAction firstAction, NSInteger completedRepeats, NSProcessInfo *clock,
+    NSTimeInterval batchDeadline) {
+    __block SpliceKit_BatchBurst output = {0};
+    SpliceKit_executeOnMainThread(^{
+        NSTimeInterval now = clock.systemUptime;
+        if (now >= batchDeadline) return;
+
+        NSTimeInterval deadline = MIN(batchDeadline, now + 0.5);
+        SpliceKit_BatchBurst burst = {
+            .results = [NSMutableArray array], .errors = [NSMutableArray array],
+            .completedRepeats = completedRepeats, .started = YES,
+        };
+        SpliceKit_BatchAction action = firstAction;
+        NSUInteger index = firstIndex;
+        SpliceKit_beginTimelineBurst();
+        @try {
+            do {
+                NSString *failure;
+                if (action.seekSeconds) {
+                    failure = SpliceKit_runBurstSeek(action.seekSeconds);
+                } else {
+                    failure = SpliceKit_runBatchRepeats(@{@"action": action.name}, NO, action.repeat,
+                        clock, deadline, &burst.completedRepeats);
+                    if (!failure && burst.completedRepeats < action.repeat) break;
+                }
+
+                SpliceKit_recordBatchAction(burst.results, burst.errors, index, action,
+                    SpliceKit_batchActionSummary(action), failure, burst.completedRepeats);
+                burst.completedRepeats = 0;
+                if (++index == actions.count || clock.systemUptime >= deadline) break;
+                action = SpliceKit_describeBatchAction(actions[index]);
+            } while (action.burstSafe && clock.systemUptime < deadline);
+        } @finally {
+            @try {
+                SpliceKit_endTimelineBurst();
+            } @catch (NSException *e) {
+                SpliceKit_recordBurstRefreshFailure(&burst, actions, index, e);
+            }
+        }
+        output = burst;
+    });
+    // A timed-out dispatch throws before the caller can read the burst's output.
+    return output;
+}
+
+static NSString *SpliceKit_runOrdinaryRepeats(SpliceKit_BatchAction action, NSProcessInfo *clock,
+    NSTimeInterval batchDeadline, NSString *stopReason, BOOL *budgetReached,
+    NSInteger *completedRepeats) {
+    BOOL playback = [action.type isEqualToString:@"playback"];
+    NSDictionary *params = @{@"action": action.name};
+    while (*completedRepeats < action.repeat) {
+        if (clock.systemUptime >= batchDeadline) break;
+
+        NSInteger remaining = action.repeat - *completedRepeats;
+        __block NSInteger finished = 0;
+        __block NSString *chunkFailure = nil;
+        SpliceKit_executeOnMainThread(^{
+            if (clock.systemUptime >= batchDeadline) return;
+            if (playback && SpliceKit_tryStepFrames(action.name, remaining)) {
+                finished = remaining;
+                return;
+            }
+            NSTimeInterval deadline = MIN(batchDeadline, clock.systemUptime + 0.25);
+            chunkFailure = SpliceKit_runBatchRepeats(params, playback, remaining, clock, deadline, &finished);
+        });
+        // Only a returned dispatch can publish completed repeats.
+        *completedRepeats += finished;
+        if (chunkFailure) return chunkFailure;
+        if (finished == 0) break;
+    }
+    if (*completedRepeats == action.repeat) return nil;
+    *budgetReached = YES;
+    return stopReason;
+}
+
+static NSString *SpliceKit_runOrdinaryBatchAction(SpliceKit_BatchAction action, BOOL onMain,
+    NSProcessInfo *clock, NSTimeInterval batchDeadline, NSString *stopReason,
+    NSString *__strong *summary, BOOL *budgetReached, NSInteger *completedRepeats) {
+    if (!action.entry) return @"Action must be an object";
+
+    if ([action.type isEqualToString:@"wait"]) {
+        double secs = [action.entry[@"seconds"] doubleValue];
+        if (secs <= 0) secs = 0.5;
+        *summary = [NSString stringWithFormat:@"wait %.2fs", secs];
+        if (secs > batchDeadline - clock.systemUptime) {
+            *budgetReached = YES;
+            return stopReason;
+        }
+        if (onMain) {
+            SpliceKit_spinUntil(secs, ^BOOL{ return clock.systemUptime >= batchDeadline; });
+        } else {
+            [NSThread sleepForTimeInterval:secs];
+        }
+        return nil;
+    }
+    if (action.repeat > 0) {
+        *summary = SpliceKit_batchActionSummary(action);
+        if (action.name.length == 0) return @"Action name required";
+        return SpliceKit_runOrdinaryRepeats(action, clock, batchDeadline, stopReason,
+            budgetReached, completedRepeats);
+    }
+    if ([action.type isEqualToString:@"seek"]) return @"Seek requires finite seconds";
+
+    *summary = [NSString stringWithFormat:@"unknown type: %@", action.type];
+    return *summary;
+}
+
 NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
     NSArray *actions = params[@"actions"];
     if (![actions isKindOfClass:[NSArray class]] || actions.count == 0) {
@@ -51,365 +279,67 @@ NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
     NSString *stopReason = [NSString stringWithFormat:@"Batch stopped after %.1f seconds", budget];
     BOOL budgetReached = NO;
     NSUInteger stoppedAt = 0;
+    NSInteger completedRepeats = 0;
     NSMutableArray *results = [NSMutableArray arrayWithCapacity:actions.count];
     NSMutableArray *errors = [NSMutableArray array];
-    NSUInteger executed = 0;
 
-    for (id entry in actions) {
+    while (results.count < actions.count) {
         stoppedAt = results.count;
-        if (clock.systemUptime >= batchDeadline) { budgetReached = YES; break; }
+        budgetReached = clock.systemUptime >= batchDeadline;
+        if (budgetReached && completedRepeats == 0) break;
+
+        SpliceKit_BatchAction action = SpliceKit_describeBatchAction(actions[stoppedAt]);
         NSString *summary = @"invalid action";
-        NSString *type = @"";
-        NSString *actionName = @"";
         NSString *failure = nil;
         NSString *timeout = nil;
-        NSInteger completedRepeats = 0;
         @try {
-            if (![entry isKindOfClass:[NSDictionary class]]) {
-                failure = @"Action must be an object";
-            } else {
-                NSDictionary *act = entry;
-                type = [act[@"type"] isKindOfClass:[NSString class]] ? act[@"type"] : (act[@"type"] ? @"" : @"timeline");
-                actionName = [act[@"action"] isKindOfClass:[NSString class]] ? act[@"action"] : @"";
-                BOOL playback = [type isEqualToString:@"playback"];
-                if ([type isEqualToString:@"wait"]) {
-                    double secs = [act[@"seconds"] doubleValue];
-                    if (secs <= 0) secs = 0.5;
-                    summary = [NSString stringWithFormat:@"wait %.2fs", secs];
-                    NSTimeInterval timeLeft = batchDeadline - clock.systemUptime;
-                    if (secs > timeLeft) {
-                        budgetReached = YES;
-                        failure = stopReason;
-                    } else if (onMain) {
-                        SpliceKit_spinUntil(secs, ^BOOL{ return clock.systemUptime >= batchDeadline; });
-                    } else {
-                        [NSThread sleepForTimeInterval:secs];
+            if (action.burstSafe) {
+                if (!budgetReached) {
+                    SpliceKit_BatchBurst burst = SpliceKit_runBatchBurst(actions, stoppedAt, action,
+                        completedRepeats, clock, batchDeadline);
+                    if (burst.started) {
+                        [results addObjectsFromArray:burst.results];
+                        [errors addObjectsFromArray:burst.errors];
+                        completedRepeats = burst.completedRepeats;
+                        continue;
                     }
-                } else if (playback || [type isEqualToString:@"timeline"]) {
-                    NSInteger repeat = (NSInteger)MAX(1.0, [act[@"repeat"] doubleValue]);
-                    summary = [NSString stringWithFormat:@"%@.%@%@", type, actionName,
-                               repeat > 1 ? [NSString stringWithFormat:@" x%ld", (long)repeat] : @""];
-                    if (actionName.length == 0) {
-                        failure = @"Action name required";
-                    } else {
-                        NSDictionary *actionParams = @{@"action": actionName};
-                        while (completedRepeats < repeat) {
-                            if (clock.systemUptime >= batchDeadline) {
-                                budgetReached = YES;
-                                failure = stopReason;
-                                break;
-                            }
-                            NSInteger remaining = repeat - completedRepeats;
-                            __block NSInteger finished = 0;
-                            __block NSString *chunkFailure = nil;
-                            SpliceKit_executeOnMainThread(^{
-                                if (clock.systemUptime >= batchDeadline) return;
-                                if (playback && SpliceKit_tryStepFrames(actionName, remaining)) {
-                                    finished = remaining;
-                                    return;
-                                }
-                                NSTimeInterval deadline = MIN(batchDeadline, clock.systemUptime + 0.25);
-                                do {
-                                    @autoreleasepool {
-                                        @try {
-                                            NSDictionary *response = playback ? SpliceKit_handlePlayback(actionParams)
-                                                                             : SpliceKit_handleTimelineAction(actionParams);
-                                            if (!response || response[@"error"]) {
-                                                chunkFailure = response[@"error"] ?: @"Action did not return a result";
-                                                return;
-                                            }
-                                            finished++;
-                                        } @catch (NSException *e) {
-                                            chunkFailure = [NSString stringWithFormat:@"Exception: %@", e.reason];
-                                            return;
-                                        }
-                                    }
-                                } while (finished < remaining && clock.systemUptime < deadline);
-                            });
-                            // Only a returned dispatch can publish completed repeats.
-                            completedRepeats += finished;
-                            if (chunkFailure) {
-                                failure = chunkFailure;
-                                break;
-                            }
-                            if (finished == 0) {
-                                budgetReached = YES;
-                                failure = stopReason;
-                                break;
-                            }
-                        }
-                    }
-                } else if ([type isEqualToString:@"seek"]) {
-                    NSNumber *seconds = SpliceKit_jsonNumber(act[@"seconds"]);
-                    if (!seconds) {
-                        failure = @"Seek requires finite seconds";
-                    } else {
-                        summary = [NSString stringWithFormat:@"seek %.2fs", seconds.doubleValue];
-                        __block NSDictionary *response = nil;
-                        __block BOOL started = NO;
-                        SpliceKit_executeOnMainThread(^{
-                            if (clock.systemUptime >= batchDeadline) return;
-                            started = YES;
-                            response = SpliceKit_handlePlaybackSeek(@{@"seconds": seconds});
-                        });
-                        if (!started) {
-                            budgetReached = YES;
-                            failure = stopReason;
-                        } else {
-                            failure = response ? response[@"error"] : @"Seek did not return a result";
-                        }
-                    }
-                } else {
-                    summary = [NSString stringWithFormat:@"unknown type: %@", type];
-                    failure = summary;
+                    budgetReached = YES;
                 }
+                summary = SpliceKit_batchActionSummary(action);
+                failure = stopReason;
+            } else {
+                failure = SpliceKit_runOrdinaryBatchAction(action, onMain, clock, batchDeadline,
+                    stopReason, &summary, &budgetReached, &completedRepeats);
             }
         } @catch (NSException *e) {
+            if (action.burstSafe) summary = SpliceKit_batchActionSummary(action);
             SpliceKitRPCWaitStatus state = SpliceKit_getRPCWaitStatus();
             if (state == SpliceKitRPCWaitNotStarted || state == SpliceKitRPCWaitStillRunning) {
-                // The timed-out block may still be editing; don't read its
-                // outputs or schedule another block.
+                // The timed-out block may still be editing. Report only progress known before it.
                 timeout = e.reason;
                 failure = timeout;
             } else {
                 failure = [NSString stringWithFormat:@"Exception: %@", e.reason];
             }
         }
-        NSUInteger index = results.count;
-        [results addObject:summary];
-        if (failure) {
-            [errors addObject:@{@"index": @(index), @"type": type,
-                                @"action": actionName, @"error": failure,
-                                @"completedRepeats": @(completedRepeats)}];
-        } else {
-            executed++;
-        }
+
+        SpliceKit_recordBatchAction(results, errors, stoppedAt, action, summary, failure, completedRepeats);
         if (timeout) {
             return @{@"error": @{@"code": @(-32001), @"message": timeout, @"data": @{
-                @"executed": @(executed), @"failed": @(errors.count), @"errors": errors,
-                @"results": results, @"stoppedAt": @(index),
+                @"executed": @(results.count - errors.count), @"failed": @(errors.count),
+                @"errors": errors, @"results": results, @"stoppedAt": @(stoppedAt),
             }}};
         }
         if (budgetReached) break;
+        completedRepeats = 0;
     }
 
     if (budgetReached) {
-        return @{@"status": @"partial", @"executed": @(executed), @"failed": @(errors.count),
-                 @"errors": errors, @"results": results, @"stopReason": stopReason,
+        return @{@"status": @"partial", @"executed": @(results.count - errors.count),
+                 @"failed": @(errors.count), @"errors": errors, @"results": results, @"stopReason": stopReason,
                  @"actionLimit": @(SpliceKit_batchWorkLimit),
                  @"timeBudgetSeconds": @(budget), @"stoppedAt": @(stoppedAt)};
     }
-    return @{@"status": @"ok", @"executed": @(executed), @"failed": @(errors.count),
+    return @{@"status": @"ok", @"executed": @(results.count - errors.count), @"failed": @(errors.count),
              @"errors": errors, @"results": results};
-}
-
-static NSUInteger SpliceKit_batchClipEffectCount(id clip, BOOL audio) {
-    id stack = audio ? SpliceKit_mixerBusEffectStackForObject(clip) : SpliceKit_effectDragVideoEffectsTarget(clip);
-    if (!audio && !stack && [clip respondsToSelector:@selector(effectStack)]) {
-        stack = ((id (*)(id, SEL))objc_msgSend)(clip, @selector(effectStack));
-    }
-    id effects = [stack respondsToSelector:@selector(effects)]
-        ? ((id (*)(id, SEL))objc_msgSend)(stack, @selector(effects)) : nil;
-    if (![effects respondsToSelector:@selector(count)] &&
-        [stack respondsToSelector:@selector(visibleEffects)]) {
-        effects = ((id (*)(id, SEL))objc_msgSend)(stack, @selector(visibleEffects));
-    }
-    if (!audio && ![effects respondsToSelector:@selector(count)] && [clip respondsToSelector:@selector(effects)]) {
-        effects = ((id (*)(id, SEL))objc_msgSend)(clip, @selector(effects));
-    }
-    return [effects respondsToSelector:@selector(count)] ? [effects count] : 0;
-}
-
-static CMTimeRange SpliceKit_batchClipRange(id item, id root) {
-    SEL clippedSel = @selector(clippedRangeInContainerSpace:);
-    if ([item respondsToSelector:clippedSel]) {
-        // Clip and playhead coordinates must both be relative to the active
-        // root item, including its nonzero timeline start.
-        return ((CMTimeRange (*)(id, SEL, id))STRET_MSG)(item, clippedSel, root);
-    }
-    SEL effectiveSel = @selector(effectiveRangeOfObject:);
-    return [root respondsToSelector:effectiveSel]
-        ? ((CMTimeRange (*)(id, SEL, id))STRET_MSG)(root, effectiveSel, item)
-        : kCMTimeRangeInvalid;
-}
-
-static NSArray *SpliceKit_batchClipSelection(id timeline) {
-    SEL sel = @selector(selectedItems:includeItemBeforePlayheadIfLast:);
-    if ([timeline respondsToSelector:sel]) {
-        return ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)(timeline, sel, NO, NO);
-    }
-    return [timeline respondsToSelector:@selector(selectedItems)]
-        ? ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(selectedItems)) : nil;
-}
-
-NSDictionary *SpliceKit_handleBatchClipEdit(NSDictionary *params) {
-    NSNumber *clipCount = params[@"clipCount"];
-    if (![clipCount isKindOfClass:[NSNumber class]] || CFGetTypeID((__bridge CFTypeRef)clipCount) == CFBooleanGetTypeID()) {
-        return @{@"error": @"clipCount must be a nonnegative integer"};
-    }
-    double count = clipCount.doubleValue;
-    if (!(count >= 0 && count < 0x1p63 && floor(count) == count)) {
-        return @{@"error": @"clipCount must be a nonnegative integer"};
-    }
-    NSUInteger limit = clipCount.unsignedIntegerValue ?: NSUIntegerMax;
-    NSString *effectID = params[@"effectID"];
-    NSString *name = params[@"name"];
-    NSString *action = params[@"action"];
-    if ((effectID != nil) + (name != nil) + (action != nil) != 1) {
-        return @{@"error": @"Specify exactly one of effectID, name, or action"};
-    }
-    if ([@"" isEqual:effectID]) return @{@"error": @"effectID must not be empty"};
-    NSString *selectorName = nil;
-    if ([action isKindOfClass:[NSString class]]) selectorName = SpliceKit_colorCorrectionSelectorName(action);
-    if (action && !selectorName) return @{@"error": @"Unsupported color correction action"};
-    SEL correctionSelector = selectorName ? NSSelectorFromString(selectorName) : NULL;
-
-    __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
-        @try {
-            id timeline = SpliceKit_getActiveTimelineModule();
-            if (!timeline) { result = @{@"error": @"No active timeline module"}; return; }
-            id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
-            id spine = [sequence respondsToSelector:@selector(primaryObject)]
-                ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject)) : nil;
-            id root = [timeline respondsToSelector:@selector(rootItem)]
-                ? ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(rootItem)) : spine;
-            if (root != spine) {
-                result = @{@"error": @"The opened clip has no primary storyline to edit. Go back to the project."};
-                return;
-            }
-            NSArray *items = [spine respondsToSelector:@selector(containedItems)]
-                ? ((id (*)(id, SEL))objc_msgSend)(spine, @selector(containedItems)) : nil;
-            CMTime playhead = SpliceKit_readEditTime(timeline, @selector(playheadTime));
-            if (!root || ![items isKindOfClass:[NSArray class]] || !CMTIME_IS_NUMERIC(playhead)) {
-                result = @{@"error": @"Cannot read primary storyline or playhead"};
-                return;
-            }
-
-            Class gapClass = objc_getClass("FFAnchoredGapGeneratorComponent");
-            Class transitionClass = objc_getClass("FFAnchoredTransition");
-            NSUInteger itemCount = items.count;
-            id itemAtPlayhead = nil;
-            NSUInteger first = 0;
-            for (; first < itemCount; first++) {
-                id item = items[first];
-                CMTimeRange range = SpliceKit_batchClipRange(item, root);
-                CMTime end = CMTimeRangeGetEnd(range);
-                if (!CMTIME_IS_NUMERIC(end)) {
-                    result = @{@"error": @"Cannot read primary-storyline item range"};
-                    return;
-                }
-                if (CMTimeCompare(playhead, end) >= 0) continue;
-
-                BOOL isGap = [item isKindOfClass:gapClass];
-                BOOL isTransition = [item isKindOfClass:transitionClass];
-                if (CMTimeRangeContainsTime(range, playhead) && (!itemAtPlayhead || isGap || isTransition)) {
-                    itemAtPlayhead = item;
-                }
-                if (isGap || isTransition) continue;
-
-                // A transition can overlap the outgoing clip's range.
-                if (first + 1 < itemCount && [items[first + 1] isKindOfClass:transitionClass] &&
-                    CMTimeRangeContainsTime(SpliceKit_batchClipRange(items[first + 1], root), playhead)) {
-                    continue;
-                }
-                break;
-            }
-            if (first == itemCount) {
-                result = @{@"error": @"No primary-storyline clip at or after the playhead"};
-                return;
-            }
-
-            NSMutableArray *targets = [NSMutableArray arrayWithCapacity:MIN(limit, itemCount - first)];
-            NSUInteger last = first;
-            for (NSUInteger i = first; i < itemCount && targets.count < limit; i++) {
-                id item = items[i];
-                if ([item isKindOfClass:gapClass] || [item isKindOfClass:transitionClass]) continue;
-                [targets addObject:item];
-                last = i;
-            }
-
-            id nextItem = last + 1 < itemCount ? items[last + 1] : nil;
-            CMTime nextTime = nextItem ? SpliceKit_batchClipRange(nextItem, root).start : kCMTimeInvalid;
-            if (nextItem && (!CMTIME_IS_NUMERIC(nextTime) || ![timeline respondsToSelector:@selector(setPlayheadTime:)])) {
-                result = @{@"error": @"Cannot move the playhead to the next storyline item"};
-                return;
-            }
-            SEL setSelection = NSSelectorFromString(@"setSelectedItems:");
-            if (![timeline respondsToSelector:setSelection]) setSelection = NSSelectorFromString(@"_setSelectedItems:");
-            if (![timeline respondsToSelector:setSelection]) {
-                result = @{@"error": @"Cannot set timeline selection"};
-                return;
-            }
-
-            NSDictionary *effect = nil;
-            if (!correctionSelector) {
-                effect = SpliceKit_resolveEffectDescriptor(effectID, name, SpliceKitEffectScopeClip);
-                if (effect[@"error"]) { result = effect; return; }
-                if ([effect[@"type"] isEqualToString:@"effect.video.transition"]) {
-                    result = @{@"error": @"A transition is not a clip effect"};
-                    return;
-                }
-            }
-            BOOL audio = [effect[@"type"] isEqualToString:@"effect.audio.effect"];
-            __attribute__((objc_precise_lifetime)) NSMutableData *beforeCounts =
-                [NSMutableData dataWithLength:targets.count * sizeof(NSUInteger)];
-            NSUInteger *before = beforeCounts.mutableBytes;
-            for (NSUInteger i = 0; i < targets.count; i++) {
-                before[i] = SpliceKit_batchClipEffectCount(targets[i], audio);
-            }
-
-            BOOL handled = NO;
-            NSString *applyError = nil;
-            if (correctionSelector) {
-                NSArray *previousSelection = SpliceKit_batchClipSelection(timeline);
-                @try {
-                    ((void (*)(id, SEL, id))objc_msgSend)(timeline, setSelection, targets);
-                    NSArray *selection = SpliceKit_batchClipSelection(timeline);
-                    if (selection.count != targets.count ||
-                        (![selection isEqualToArray:targets] &&
-                         ![[NSSet setWithArray:selection] isEqualToSet:[NSSet setWithArray:targets]])) {
-                        result = @{@"error": @"Could not select exactly the target clips"};
-                        return;
-                    }
-                    handled = [NSApp sendAction:correctionSelector to:timeline from:nil];
-                } @finally {
-                    if (!handled) {
-                        ((void (*)(id, SEL, id))objc_msgSend)(timeline, setSelection, previousSelection ?: @[]);
-                    }
-                }
-                if (!handled) { result = @{@"error": @"Color correction action was not handled"}; return; }
-            } else {
-                handled = SpliceKit_executeAddEffectCommand(effect[@"effectID"], targets, &applyError);
-            }
-
-            NSString *labelKey = action ? @"correction" : @"effect";
-            NSString *label = action ?: effect[@"name"];
-            NSMutableArray *results = [NSMutableArray arrayWithCapacity:targets.count];
-            NSUInteger applied = 0;
-            for (NSUInteger i = 0; i < targets.count; i++) {
-                BOOL success = SpliceKit_batchClipEffectCount(targets[i], audio) > before[i];
-                if (success) applied++;
-                [results addObject:@{@"clip": @(i), @"success": @(success), labelKey: label}];
-            }
-            if (!handled && applied == 0) {
-                result = @{@"error": applyError ?: [NSString stringWithFormat:@"Failed to apply effect '%@'", label]};
-                return;
-            }
-
-            if (nextItem) SpliceKit_setEditPlayhead(timeline, nextTime);
-            id finalSelection = nextItem ?: itemAtPlayhead;
-            ((void (*)(id, SEL, id))objc_msgSend)(timeline, setSelection, finalSelection ? @[finalSelection] : @[]);
-
-            NSMutableDictionary *summary = [@{
-                @"applied": @(applied), @"errors": @(targets.count - applied), @"total": @(targets.count),
-                @"results": results, labelKey: label,
-            } mutableCopy];
-            if (effect) summary[@"effectID"] = effect[@"effectID"];
-            result = summary;
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
-        }
-    });
-    return result ?: @{@"error": @"Failed to edit timeline clips"};
 }
