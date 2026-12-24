@@ -52,10 +52,28 @@ typedef NS_ENUM(NSInteger, SBDragMode) {
 @interface SpliceKitSectionsBarView () {
     // Backing storage of properties that the categories read directly.
     NSMutableArray<SpliceKitSection *> *_sections;
+    __weak NSView *_timelineView;
+    __weak NSClipView *_clipView;
+    double _dragAnchorOffset;
+    SpliceKitSection *_dragGhostSection;
+    CGFloat _dragGhostX;
+    NSUInteger _dragInsertIndex;
+    BOOL _isDragging;
+    CGFloat _lastClickX;
+    SpliceKitSection *_clickedSection;
 }
+- (void)startObserving;
+@end
+
+@interface SpliceKitSectionsBarView (Layout)
 - (void)rebuildLayers;
 - (void)closeGaps;
-- (void)startObserving;
+- (double)timePerPixelSeconds;
+- (CGFloat)xForTime:(double)seconds;
+- (double)timeForX:(CGFloat)x;
+- (NSPoint)localPointForEvent:(NSEvent *)event;
+- (NSRect)screenRectForView:(NSView *)view;
+- (void)spliceKit_drawSections;
 @end
 
 @interface SpliceKitSectionsBarView (Persistence)
@@ -63,6 +81,15 @@ typedef NS_ENUM(NSInteger, SBDragMode) {
 - (NSArray<NSDictionary *> *)sectionsAsArray;
 - (void)saveSections;
 - (void)loadSections;
+@end
+
+@interface SpliceKitSectionsBarView (Menu)
+- (SpliceKitSection *)sectionAtPoint:(NSPoint)point;
+- (void)changeColor:(NSMenuItem *)sender;
+- (void)renameSection:(NSMenuItem *)sender;
+- (void)removeSection:(NSMenuItem *)sender;
+- (void)addSectionAtClick:(NSMenuItem *)sender;
+- (void)removeAllSections:(NSMenuItem *)sender;
 @end
 
 #endif

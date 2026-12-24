@@ -4,13 +4,15 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PLAYHEAD_SOURCE = ROOT / "Sources" / "SpliceKitTimelinePlayheadOverlay.m"
+PLAYHEAD_SOURCES = [
+    ROOT / "Sources" / "PlayheadOverlay" / f"SpliceKitTimelinePlayheadOverlay{part}.m" for part in ("DisplayLink", "")
+]
 INTERACTION_SOURCE = ROOT / "Sources" / "SpliceKitTimelineInteractionSuspend.m"
 
 
 class SmoothScrollRegressionTests(unittest.TestCase):
     def test_animates_fcps_native_playhead_artwork(self):
-        source = PLAYHEAD_SOURCE.read_text(encoding="utf-8")
+        source = "\n".join(path.read_text(encoding="utf-8") for path in PLAYHEAD_SOURCES)
 
         self.assertIn("sNativePlayheadLayerWeak", source)
         self.assertIn("PO_setNativePlayheadX(marker, x);", source)
@@ -19,7 +21,7 @@ class SmoothScrollRegressionTests(unittest.TestCase):
         self.assertNotIn("sOverlayLayer", source)
 
     def test_disabling_during_playback_restores_native_scrolling(self):
-        source = PLAYHEAD_SOURCE.read_text(encoding="utf-8")
+        source = "\n".join(path.read_text(encoding="utf-8") for path in PLAYHEAD_SOURCES)
         remove = re.search(
             r"void SpliceKit_removeTimelinePlayheadOverlay\(void\) \{(?P<body>.*?)\n\}",
             source,
@@ -32,7 +34,7 @@ class SmoothScrollRegressionTests(unittest.TestCase):
         self.assertIn("activeSource != source", source)
 
     def test_display_link_is_reused_between_playback_sessions(self):
-        source = PLAYHEAD_SOURCE.read_text(encoding="utf-8")
+        source = "\n".join(path.read_text(encoding="utf-8") for path in PLAYHEAD_SOURCES)
 
         self.assertIn("PO_prepareDisplayLink", source)
         self.assertIn("PO_prepareDisplayLinkWhenTimelineReady(40)", source)
@@ -45,7 +47,7 @@ class SmoothScrollRegressionTests(unittest.TestCase):
         self.assertIn("First active display tick", source)
 
     def test_native_scroller_stays_live_until_first_smooth_frame(self):
-        source = PLAYHEAD_SOURCE.read_text(encoding="utf-8")
+        source = "\n".join(path.read_text(encoding="utf-8") for path in PLAYHEAD_SOURCES)
 
         self.assertIn("sPendingCenteredScrollTakeover", source)
         self.assertIn("PO_activateCenteredScrollTakeover(view);", source)

@@ -1,160 +1,52 @@
 //
 //  SpliceKitLiveCamPanelUI.m
-//  Builds the LiveCam window, preview, transport, and control groups.
+//  Builds the LiveCam window, preview, transport, and panel layout.
 //
 
 #import "SpliceKitLiveCamInternal.h"
 
+typedef struct {
+    NSView *background;
+    NSImageView *titleIconView;
+    NSStackView *titleCluster;
+    NSView *header;
+    NSView *previewContainer;
+    NSStackView *transportCluster;
+    NSView *transportRow;
+    SpliceKitLiveCamPanelCards cards;
+} SpliceKitLiveCamPanelLayout;
+
 @implementation SpliceKitLiveCamPanel (PanelUI)
-
-- (NSTextField *)sectionTitleWithText:(NSString *)text {
-    NSTextField *label = [NSTextField labelWithString:text ?: @""];
-    label.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
-    label.textColor = [NSColor secondaryLabelColor];
-    return label;
-}
-
-- (NSView *)labeledRowWithLabel:(NSString *)label control:(NSView *)control {
-    NSTextField *title = [NSTextField labelWithString:label ?: @""];
-    title.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
-    title.textColor = [NSColor colorWithWhite:0.88 alpha:0.95];
-    title.alignment = NSTextAlignmentCenter;
-    title.translatesAutoresizingMaskIntoConstraints = NO;
-
-    control.translatesAutoresizingMaskIntoConstraints = NO;
-
-    NSStackView *row = [NSStackView stackViewWithViews:@[title, control]];
-    row.translatesAutoresizingMaskIntoConstraints = NO;
-    row.orientation = NSUserInterfaceLayoutOrientationVertical;
-    row.spacing = 4.0;
-    row.alignment = NSLayoutAttributeCenterX;
-    row.distribution = NSStackViewDistributionGravityAreas;
-    row.detachesHiddenViews = YES;
-    return row;
-}
-
-- (NSView *)sliderRowWithLabel:(NSString *)label slider:(NSSlider *)slider {
-    slider.translatesAutoresizingMaskIntoConstraints = NO;
-    [slider.heightAnchor constraintEqualToConstant:20.0].active = YES;
-    return [self labeledRowWithLabel:label control:slider];
-}
-
-- (NSView *)centeredViewRow:(NSView *)view {
-    NSView *row = [[NSView alloc] initWithFrame:NSZeroRect];
-    row.translatesAutoresizingMaskIntoConstraints = NO;
-    view.translatesAutoresizingMaskIntoConstraints = NO;
-    [row addSubview:view];
-    [NSLayoutConstraint activateConstraints:@[
-        [view.centerXAnchor constraintEqualToAnchor:row.centerXAnchor],
-        [view.topAnchor constraintEqualToAnchor:row.topAnchor],
-        [view.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
-        [view.leadingAnchor constraintGreaterThanOrEqualToAnchor:row.leadingAnchor],
-        [view.trailingAnchor constraintLessThanOrEqualToAnchor:row.trailingAnchor],
-    ]];
-    return row;
-}
-
-- (NSView *)pairedCenteredRowsWithFirstLabel:(NSString *)firstLabel
-                                     firstControl:(NSView *)firstControl
-                                        secondLabel:(NSString *)secondLabel
-                                      secondControl:(NSView *)secondControl {
-    NSView *firstRow = [self labeledRowWithLabel:firstLabel control:firstControl];
-    NSView *secondRow = [self labeledRowWithLabel:secondLabel control:secondControl];
-    NSStackView *row = [NSStackView stackViewWithViews:@[firstRow, secondRow]];
-    row.translatesAutoresizingMaskIntoConstraints = NO;
-    row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    row.spacing = 12.0;
-    row.distribution = NSStackViewDistributionFillEqually;
-    row.alignment = NSLayoutAttributeCenterY;
-    row.detachesHiddenViews = YES;
-    return row;
-}
-
-- (NSSlider *)configuredSliderWithValue:(double)value
-                               minValue:(double)minValue
-                               maxValue:(double)maxValue {
-    NSSlider *slider = [[NSSlider alloc] initWithFrame:NSZeroRect];
-    slider.minValue = minValue;
-    slider.maxValue = maxValue;
-    slider.doubleValue = value;
-    slider.target = self;
-    slider.action = @selector(adjustmentSliderChanged:);
-    return slider;
-}
-
-- (NSView *)sectionCardWithTitle:(NSString *)title
-                            rows:(NSArray<NSView *> *)rows
-                       titleColor:(NSColor *)titleColor {
-    NSView *card = [[NSView alloc] initWithFrame:NSZeroRect];
-    card.translatesAutoresizingMaskIntoConstraints = NO;
-    card.wantsLayer = YES;
-    card.layer.cornerRadius = 10.0;
-    card.layer.borderWidth = 1.0;
-    card.layer.borderColor = [[NSColor colorWithWhite:1.0 alpha:0.08] CGColor];
-    card.layer.backgroundColor = [[NSColor colorWithCalibratedWhite:0.15 alpha:0.97] CGColor];
-
-    // Uppercase small-caps title, kerned, muted color. Matches the FCP
-    // Inspector / modern Apple pro-app style and drops the colored tints
-    // the old design used for each section.
-    NSTextField *titleLabel = [NSTextField labelWithString:@""];
-    titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    titleLabel.alignment = NSTextAlignmentCenter;
-    NSString *upper = [(title ?: @"") uppercaseString];
-    NSMutableParagraphStyle *paragraph = [[NSMutableParagraphStyle alloc] init];
-    paragraph.alignment = NSTextAlignmentCenter;
-    NSMutableAttributedString *attr = [[NSMutableAttributedString alloc] initWithString:upper];
-    [attr addAttributes:@{
-        NSFontAttributeName: [NSFont systemFontOfSize:10 weight:NSFontWeightSemibold],
-        NSForegroundColorAttributeName: [NSColor secondaryLabelColor],
-        NSKernAttributeName: @(1.2),
-        NSParagraphStyleAttributeName: paragraph,
-    } range:NSMakeRange(0, attr.length)];
-    titleLabel.attributedStringValue = attr;
-    (void)titleColor; // intentionally ignored — consistent uppercase label color
-
-    NSStackView *stack = [NSStackView stackViewWithViews:rows ?: @[]];
-    stack.translatesAutoresizingMaskIntoConstraints = NO;
-    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
-    stack.spacing = 5.0;
-    stack.alignment = NSLayoutAttributeCenterX;
-    stack.detachesHiddenViews = YES;
-
-    [card addSubview:titleLabel];
-    [card addSubview:stack];
-
-    // Stack's bottom uses `lessThanOrEqual` so when the card is forced to a
-    // height larger than its natural content (e.g. the parent NSStackView
-    // equalizes all 4 cards to the tallest one), the inner content stays
-    // packed at the top and the extra space sits at the bottom of the card.
-    // Without this, NSStackView's default gravity distribution spreads the
-    // rows apart to fill the card, which is what made Camera sit at the
-    // top and Resolution/Frame Rate/Quality drift to the bottom.
-    [NSLayoutConstraint activateConstraints:@[
-        [titleLabel.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:8.0],
-        [titleLabel.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-8.0],
-        [titleLabel.topAnchor constraintEqualToAnchor:card.topAnchor constant:8.0],
-
-        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:8.0],
-        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-8.0],
-        [stack.topAnchor constraintEqualToAnchor:titleLabel.bottomAnchor constant:8.0],
-        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:card.bottomAnchor constant:-8.0],
-    ]];
-
-    return card;
-}
-
-- (NSTextField *)wrappingInfoLabelWithText:(NSString *)text {
-    NSTextField *label = [NSTextField wrappingLabelWithString:text ?: @""];
-    label.font = [NSFont systemFontOfSize:12];
-    label.textColor = [NSColor colorWithWhite:0.77 alpha:0.95];
-    label.maximumNumberOfLines = 3;
-    label.translatesAutoresizingMaskIntoConstraints = NO;
-    return label;
-}
 
 - (void)setupPanelIfNeeded {
     if (self.panel) return;
 
+    SpliceKitLiveCamPanelLayout layout = {0};
+    layout.background = [self buildPanelWindow];
+    [self buildPanelHeader:&layout];
+    layout.previewContainer = [self buildPanelPreview];
+    [self configurePanelLookControls];
+    [self configurePanelBackgroundControls];
+    [self configurePanelCaptureControls];
+    [self configurePanelAdvancedOptionsControls];
+    [self configurePanelAudioMeterControls];
+    [self configurePanelDestinationControls];
+    [self configurePanelMetadataControls];
+    [self configurePanelImageAdjustmentsControls];
+    [self buildPanelTransport:&layout];
+    [self buildPanelCards:&layout.cards];
+    [self installPanelLayout:&layout];
+
+    [self buildPresetButtons];
+    [self restoreSavedControlSelections];
+    [self refreshDestinationUI];
+    [self refreshBackgroundUI];
+    [self refreshAdvancedUI];
+    [self refreshNameHint];
+    [self updateControlsForState];
+}
+
+- (NSView *)buildPanelWindow {
     NSRect screenFrame = [[NSScreen mainScreen] visibleFrame];
     NSRect frame = NSMakeRect(NSMidX(screenFrame) - 390.0,
                               NSMidY(screenFrame) - 410.0,
@@ -189,7 +81,10 @@
     background.wantsLayer = YES;
     background.layer.backgroundColor = [[NSColor colorWithCalibratedWhite:0.11 alpha:0.985] CGColor];
     [self.panel.contentView addSubview:background];
+    return background;
+}
 
+- (void)buildPanelHeader:(SpliceKitLiveCamPanelLayout *)layout {
     NSImageView *titleIconView = [[NSImageView alloc] initWithFrame:NSZeroRect];
     titleIconView.translatesAutoresizingMaskIntoConstraints = NO;
     titleIconView.imageScaling = NSImageScaleProportionallyDown;
@@ -234,7 +129,12 @@
     [header addSubview:titleCluster];
     [header addSubview:self.permissionButton];
     [header addSubview:self.sessionLabel];
+    layout->titleIconView = titleIconView;
+    layout->titleCluster = titleCluster;
+    layout->header = header;
+}
 
+- (NSView *)buildPanelPreview {
     NSView *previewContainer = [[NSView alloc] initWithFrame:NSZeroRect];
     previewContainer.translatesAutoresizingMaskIntoConstraints = NO;
     previewContainer.wantsLayer = YES;
@@ -262,154 +162,10 @@
 
     // contentHost was the old wrapper view; the scroll view now owns layout.
     // Declaration kept out of the tree below.
+    return previewContainer;
+}
 
-    self.lookCategoryPopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    self.lookCategoryPopup.target = self;
-    self.lookCategoryPopup.action = @selector(lookCategoryChanged:);
-
-    self.lookPresetPopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    self.lookPresetPopup.target = self;
-    self.lookPresetPopup.action = @selector(lookPresetChanged:);
-
-    self.lookDescriptionLabel = [self wrappingInfoLabelWithText:@"Natural camera image with no stylized treatment."];
-    self.lookDescriptionLabel.textColor = [NSColor secondaryLabelColor];
-    self.lookDescriptionLabel.alignment = NSTextAlignmentCenter;
-
-    self.timestampOverlayCheckbox = [NSButton checkboxWithTitle:@"Date/Time Stamp"
-                                                           target:self
-                                                           action:@selector(timestampOverlayChanged:)];
-    self.timestampOverlayCheckbox.controlSize = NSControlSizeSmall;
-
-    self.backgroundModePopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    [self.backgroundModePopup addItemWithTitle:@"None"];
-    self.backgroundModePopup.lastItem.representedObject = @"none";
-    [self.backgroundModePopup addItemWithTitle:@"Blur"];
-    self.backgroundModePopup.lastItem.representedObject = @"blur";
-    [self.backgroundModePopup addItemWithTitle:@"Green Screen"];
-    self.backgroundModePopup.lastItem.representedObject = @"greenScreen";
-    self.backgroundModePopup.target = self;
-    self.backgroundModePopup.action = @selector(backgroundModeChanged:);
-
-    self.backgroundColorPopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    [self.backgroundColorPopup addItemWithTitle:@"Green"];
-    self.backgroundColorPopup.lastItem.representedObject = @"green";
-    [self.backgroundColorPopup addItemWithTitle:@"Blue"];
-    self.backgroundColorPopup.lastItem.representedObject = @"blue";
-    [self.backgroundColorPopup addItemWithTitle:@"Transparent"];
-    self.backgroundColorPopup.lastItem.representedObject = @"transparent";
-    self.backgroundColorPopup.target = self;
-    self.backgroundColorPopup.action = @selector(configurationChanged:);
-
-    self.backgroundEdgeSlider = [self configuredSliderWithValue:0.25 minValue:0.0 maxValue:1.0];
-    // Defaults are tuned to clean up the typical Vision overcut without manual tweaking.
-    self.backgroundRefinementSlider = [self configuredSliderWithValue:0.0 minValue:-1.0 maxValue:1.0];
-    self.backgroundChokeSlider = [self configuredSliderWithValue:0.20 minValue:-1.0 maxValue:1.0];
-    self.backgroundSpillSlider = [self configuredSliderWithValue:0.55 minValue:0.0 maxValue:1.0];
-    self.backgroundWrapSlider = [self configuredSliderWithValue:0.0 minValue:0.0 maxValue:1.0];
-
-    self.backgroundQualityPopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    [self.backgroundQualityPopup addItemWithTitle:@"Fast"];
-    self.backgroundQualityPopup.lastItem.representedObject = @"fast";
-    [self.backgroundQualityPopup addItemWithTitle:@"Balanced"];
-    self.backgroundQualityPopup.lastItem.representedObject = @"balanced";
-    [self.backgroundQualityPopup addItemWithTitle:@"Accurate"];
-    self.backgroundQualityPopup.lastItem.representedObject = @"accurate";
-    self.backgroundQualityPopup.target = self;
-    self.backgroundQualityPopup.action = @selector(backgroundQualityChanged:);
-    self.backgroundInfoLabel = [self wrappingInfoLabelWithText:@"Choose a background treatment for the live camera feed."];
-    self.backgroundStatusLabel = [self wrappingInfoLabelWithText:@""];
-    self.backgroundStatusLabel.textColor = [NSColor tertiaryLabelColor];
-    self.backgroundStatusLabel.maximumNumberOfLines = 2;
-    self.backgroundStatusLabel.alignment = NSTextAlignmentCenter;
-    self.openVideoEffectsButton = [NSButton buttonWithTitle:@"Open Video Effects"
-                                                     target:self
-                                                     action:@selector(openVideoEffects:)];
-    self.openVideoEffectsButton.bezelStyle = NSBezelStyleRounded;
-    self.openVideoEffectsButton.toolTip = @"Opens the macOS Video Effects menu for Portrait blur, Center Stage, and Studio Light.";
-
-    self.cameraPopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    self.cameraPopup.target = self;
-    self.cameraPopup.action = @selector(deviceSelectionChanged:);
-
-    self.microphonePopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    self.microphonePopup.target = self;
-    self.microphonePopup.action = @selector(deviceSelectionChanged:);
-
-    self.resolutionPopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    [self.resolutionPopup addItemWithTitle:@"1280x720"];
-    self.resolutionPopup.lastItem.representedObject = @"1280x720";
-    [self.resolutionPopup addItemWithTitle:@"1920x1080"];
-    self.resolutionPopup.lastItem.representedObject = @"1920x1080";
-    [self.resolutionPopup addItemWithTitle:@"640x480"];
-    self.resolutionPopup.lastItem.representedObject = @"640x480";
-    self.resolutionPopup.target = self;
-    self.resolutionPopup.action = @selector(configurationChanged:);
-
-    self.frameRatePopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    for (NSNumber *fps in @[@24, @30, @60]) {
-        [self.frameRatePopup addItemWithTitle:[NSString stringWithFormat:@"%@ fps", fps]];
-        self.frameRatePopup.lastItem.representedObject = fps;
-    }
-    self.frameRatePopup.target = self;
-    self.frameRatePopup.action = @selector(configurationChanged:);
-
-    self.qualityPopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    [self.qualityPopup addItemWithTitle:@"Fast H.264"];
-    self.qualityPopup.lastItem.representedObject = @"fast";
-    [self.qualityPopup addItemWithTitle:@"Balanced H.264"];
-    self.qualityPopup.lastItem.representedObject = @"balanced";
-    [self.qualityPopup addItemWithTitle:@"High H.264"];
-    self.qualityPopup.lastItem.representedObject = @"high";
-    self.qualityPopup.target = self;
-    self.qualityPopup.action = @selector(configurationChanged:);
-
-    self.mirrorCheckbox = [NSButton checkboxWithTitle:@"Mirror preview"
-                                               target:self
-                                               action:@selector(configurationChanged:)];
-    self.muteCheckbox = [NSButton checkboxWithTitle:@"Mute audio"
-                                             target:self
-                                             action:@selector(configurationChanged:)];
-
-    self.audioMeter = [[SpliceKitLiveCamAudioMeterView alloc] initWithFrame:NSZeroRect];
-    [self.audioMeter.heightAnchor constraintEqualToConstant:46.0].active = YES;
-
-    self.destinationControl = [[NSSegmentedControl alloc] initWithFrame:NSZeroRect];
-    self.destinationControl.segmentCount = 2;
-    [self.destinationControl setLabel:@"Library" forSegment:0];
-    [self.destinationControl setLabel:@"Timeline" forSegment:1];
-    self.destinationControl.trackingMode = NSSegmentSwitchTrackingSelectOne;
-    self.destinationControl.target = self;
-    self.destinationControl.action = @selector(destinationChanged:);
-    self.destinationControl.selectedSegment = 0;
-
-    self.timelinePlacementPopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    [self.timelinePlacementPopup addItemWithTitle:@"Append"];
-    [self.timelinePlacementPopup addItemWithTitle:@"At Playhead"];
-    [self.timelinePlacementPopup addItemWithTitle:@"Connected Above"];
-    self.timelinePlacementPopup.target = self;
-    self.timelinePlacementPopup.action = @selector(configurationChanged:);
-    self.destinationHintLabel = [self wrappingInfoLabelWithText:@"Fallback: Library if placement fails."];
-    self.destinationHintLabel.textColor = [NSColor tertiaryLabelColor];
-    self.destinationHintLabel.alignment = NSTextAlignmentCenter;
-
-    self.clipNameField = [[NSTextField alloc] initWithFrame:NSZeroRect];
-    self.clipNameField.placeholderString = @"Optional clip name";
-    self.clipNameField.delegate = self;
-
-    self.eventNameField = [[NSTextField alloc] initWithFrame:NSZeroRect];
-    self.eventNameField.placeholderString = @"Current Event";
-    self.eventNameField.delegate = self;
-    self.nameHintLabel = [self wrappingInfoLabelWithText:@"Auto name: LiveCam_YYYYMMDD_HHMMSS"];
-    self.nameHintLabel.textColor = [NSColor tertiaryLabelColor];
-
-    self.intensitySlider = [self configuredSliderWithValue:self.adjustments.intensity minValue:0.0 maxValue:1.5];
-    self.exposureSlider = [self configuredSliderWithValue:self.adjustments.exposure minValue:-1.0 maxValue:1.0];
-    self.contrastSlider = [self configuredSliderWithValue:self.adjustments.contrast minValue:0.5 maxValue:1.8];
-    self.saturationSlider = [self configuredSliderWithValue:self.adjustments.saturation minValue:0.0 maxValue:2.0];
-    self.temperatureSlider = [self configuredSliderWithValue:self.adjustments.temperature minValue:-1.0 maxValue:1.0];
-    self.sharpnessSlider = [self configuredSliderWithValue:self.adjustments.sharpness minValue:0.0 maxValue:1.5];
-    self.glowSlider = [self configuredSliderWithValue:self.adjustments.glow minValue:0.0 maxValue:1.5];
-
+- (void)buildPanelTransport:(SpliceKitLiveCamPanelLayout *)layout {
     self.recordButton = [NSButton buttonWithTitle:@"Record"
                                            target:self
                                            action:@selector(recordClicked:)];
@@ -447,211 +203,22 @@
     NSView *transportRow = [[NSView alloc] initWithFrame:NSZeroRect];
     transportRow.translatesAutoresizingMaskIntoConstraints = NO;
     [transportRow addSubview:transportCluster];
+    layout->transportCluster = transportCluster;
+    layout->transportRow = transportRow;
+}
 
-    // Four-card layout matching the reference design:
-    //   Video | Audio | Look | Extras
-    // Each card sizes to its own content height (no more equal-height
-    // constraint), so sparse cards don't inherit the Extras card's green-
-    // screen slider stack.
-
-    NSArray<NSView *> *videoRows = @[
-        [self labeledRowWithLabel:@"Camera" control:self.cameraPopup],
-        [self labeledRowWithLabel:@"Resolution" control:self.resolutionPopup],
-        [self labeledRowWithLabel:@"Frame Rate" control:self.frameRatePopup],
-        [self labeledRowWithLabel:@"Quality" control:self.qualityPopup],
-    ];
-
-    NSArray<NSView *> *audioRows = @[
-        [self labeledRowWithLabel:@"Microphone" control:self.microphonePopup],
-        [self centeredViewRow:self.audioMeter],
-    ];
-
-    NSArray<NSView *> *lookRows = @[
-        [self labeledRowWithLabel:@"Category" control:self.lookCategoryPopup],
-        [self labeledRowWithLabel:@"Preset" control:self.lookPresetPopup],
-        [self centeredViewRow:self.lookDescriptionLabel],
-        [self centeredViewRow:self.timestampOverlayCheckbox],
-    ];
-
-    // Green-screen-specific keying rows. These used to live inside the Extras
-    // card, but that made Extras balloon to ~15 rows in green-screen mode
-    // while Video/Audio/Look had 2–4 rows each, breaking the 4-card row's
-    // uniform-grid look. Now they live at the bottom of the Advanced section
-    // and their visibility is toggled by refreshBackgroundUI.
-    self.backgroundColorRow = [self labeledRowWithLabel:@"Color" control:self.backgroundColorPopup];
-    self.backgroundEdgeRow = [self sliderRowWithLabel:@"Edge Softness" slider:self.backgroundEdgeSlider];
-    NSView *backgroundRefinementRow = [self sliderRowWithLabel:@"Refinement" slider:self.backgroundRefinementSlider];
-    NSView *backgroundChokeRow = [self sliderRowWithLabel:@"Choke" slider:self.backgroundChokeSlider];
-    NSView *backgroundSpillRow = [self sliderRowWithLabel:@"Spill" slider:self.backgroundSpillSlider];
-    NSView *backgroundWrapRow = [self sliderRowWithLabel:@"Light Wrap" slider:self.backgroundWrapSlider];
-    NSView *backgroundQualityRow = [self labeledRowWithLabel:@"Quality" control:self.backgroundQualityPopup];
-
-    self.timelinePlacementRow = [self labeledRowWithLabel:@"Placement" control:self.timelinePlacementPopup];
-
-    // Thin divider separating Background-group controls from Destination-
-    // group controls inside the Extras card.
-    NSBox *extrasDivider = [[NSBox alloc] initWithFrame:NSZeroRect];
-    extrasDivider.boxType = NSBoxCustom;
-    extrasDivider.borderWidth = 0;
-    extrasDivider.fillColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.08];
-    extrasDivider.translatesAutoresizingMaskIntoConstraints = NO;
-    [extrasDivider.heightAnchor constraintEqualToConstant:1.0].active = YES;
-
-    NSArray<NSView *> *extrasRows = @[
-        [self labeledRowWithLabel:@"Background" control:self.backgroundModePopup],
-        [self centeredViewRow:self.backgroundStatusLabel],
-        [self centeredViewRow:self.openVideoEffectsButton],
-        extrasDivider,
-        [self labeledRowWithLabel:@"Record To" control:self.destinationControl],
-        self.timelinePlacementRow,
-        [self centeredViewRow:self.destinationHintLabel],
-    ];
-
-    // --- Advanced section: sub-sections with uniform-width horizontal grids
-    //
-    // Instead of one tall vertical stack, Advanced is broken into logical
-    // sub-sections (Metadata, Options, Image Adjustments, Keying), and the
-    // sliders inside each sub-section are laid out in a 3-column horizontal
-    // row where every column gets the same width via distribution=FillEqually.
-    // That gives every slider the same on-screen width regardless of which
-    // row it lives in.
-
-    NSView *(^blankCell)(void) = ^NSView * {
-        NSView *v = [[NSView alloc] initWithFrame:NSZeroRect];
-        v.translatesAutoresizingMaskIntoConstraints = NO;
-        return v;
-    };
-
-    NSStackView *(^rowOf)(NSArray<NSView *> *) = ^NSStackView *(NSArray<NSView *> *views) {
-        NSStackView *row = [NSStackView stackViewWithViews:views];
-        row.translatesAutoresizingMaskIntoConstraints = NO;
-        row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-        row.alignment = NSLayoutAttributeTop;
-        row.spacing = 14.0;
-        row.distribution = NSStackViewDistributionFillEqually;
-        row.detachesHiddenViews = YES;
-        return row;
-    };
-
-    NSTextField *(^subsectionHeader)(NSString *) = ^NSTextField *(NSString *text) {
-        NSTextField *label = [NSTextField labelWithString:@""];
-        label.translatesAutoresizingMaskIntoConstraints = NO;
-        NSString *upper = [(text ?: @"") uppercaseString];
-        NSMutableAttributedString *attr = [[NSMutableAttributedString alloc] initWithString:upper];
-        [attr addAttributes:@{
-            NSFontAttributeName: [NSFont systemFontOfSize:10 weight:NSFontWeightSemibold],
-            NSForegroundColorAttributeName: [NSColor secondaryLabelColor],
-            NSKernAttributeName: @(1.2),
-        } range:NSMakeRange(0, attr.length)];
-        label.attributedStringValue = attr;
-        return label;
-    };
-
-    // Metadata: Clip Name | Event
-    NSStackView *metadataRow = rowOf(@[
-        [self labeledRowWithLabel:@"Clip Name" control:self.clipNameField],
-        [self labeledRowWithLabel:@"Event" control:self.eventNameField],
-    ]);
-
-    // Options: Mirror preview | Mute audio
-    NSStackView *optionsRow = rowOf(@[self.mirrorCheckbox, self.muteCheckbox]);
-
-    // Image Adjustments — 3 columns × 3 rows (7 sliders + 2 blank cells).
-    NSStackView *adjustRow1 = rowOf(@[
-        [self sliderRowWithLabel:@"Intensity" slider:self.intensitySlider],
-        [self sliderRowWithLabel:@"Exposure" slider:self.exposureSlider],
-        [self sliderRowWithLabel:@"Contrast" slider:self.contrastSlider],
-    ]);
-    NSStackView *adjustRow2 = rowOf(@[
-        [self sliderRowWithLabel:@"Saturation" slider:self.saturationSlider],
-        [self sliderRowWithLabel:@"Warmth" slider:self.temperatureSlider],
-        [self sliderRowWithLabel:@"Sharpness" slider:self.sharpnessSlider],
-    ]);
-    NSStackView *adjustRow3 = rowOf(@[
-        [self sliderRowWithLabel:@"Glow" slider:self.glowSlider],
-        blankCell(),
-        blankCell(),
-    ]);
-
-    // Green Screen Keying sub-section. Whole group toggled by refreshBackgroundUI
-    // via the enclosing NSStackView's hidden state.
-    NSStackView *keyingRow1 = rowOf(@[
-        self.backgroundColorRow,
-        backgroundQualityRow,
-        blankCell(),
-    ]);
-    NSStackView *keyingRow2 = rowOf(@[
-        self.backgroundEdgeRow,
-        backgroundRefinementRow,
-        backgroundChokeRow,
-    ]);
-    NSStackView *keyingRow3 = rowOf(@[
-        backgroundSpillRow,
-        backgroundWrapRow,
-        blankCell(),
-    ]);
-
-    NSStackView *keyingGroup = [NSStackView stackViewWithViews:@[
-        subsectionHeader(@"Green Screen Keying"),
-        keyingRow1, keyingRow2, keyingRow3,
-    ]];
-    keyingGroup.translatesAutoresizingMaskIntoConstraints = NO;
-    keyingGroup.orientation = NSUserInterfaceLayoutOrientationVertical;
-    keyingGroup.alignment = NSLayoutAttributeLeading;
-    keyingGroup.spacing = 8.0;
-    keyingGroup.detachesHiddenViews = YES;
-    self.advancedKeyingGroup = keyingGroup;
-
-    NSStackView *advancedLeftColumn = [NSStackView stackViewWithViews:@[
-        subsectionHeader(@"Clip"),
-        metadataRow,
-        optionsRow,
-        subsectionHeader(@"Image Adjustments"),
-        adjustRow1,
-        adjustRow2,
-        adjustRow3,
-    ]];
-    advancedLeftColumn.translatesAutoresizingMaskIntoConstraints = NO;
-    advancedLeftColumn.orientation = NSUserInterfaceLayoutOrientationVertical;
-    advancedLeftColumn.spacing = 8.0;
-    advancedLeftColumn.alignment = NSLayoutAttributeLeading;
-    advancedLeftColumn.detachesHiddenViews = YES;
-
-    NSStackView *advancedColumns = [NSStackView stackViewWithViews:@[
-        advancedLeftColumn,
-        keyingGroup,
-    ]];
-    advancedColumns.translatesAutoresizingMaskIntoConstraints = NO;
-    advancedColumns.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    advancedColumns.spacing = 20.0;
-    advancedColumns.alignment = NSLayoutAttributeTop;
-    advancedColumns.distribution = NSStackViewDistributionFillEqually;
-    advancedColumns.detachesHiddenViews = YES;
-    self.advancedContainer = advancedColumns;
-
-    self.advancedToggleButton = [NSButton buttonWithTitle:@"Show Advanced Controls"
-                                                   target:self
-                                                   action:@selector(toggleAdvancedControls:)];
-    self.advancedToggleButton.bezelStyle = NSBezelStyleRounded;
-    self.advancedToggleButton.controlSize = NSControlSizeSmall;
-
-    NSView *videoSection = [self sectionCardWithTitle:@"Video"
-                                                 rows:videoRows
-                                           titleColor:nil];
-    NSView *audioSection = [self sectionCardWithTitle:@"Audio"
-                                                 rows:audioRows
-                                           titleColor:nil];
-    NSView *lookSection = [self sectionCardWithTitle:@"Look"
-                                                rows:lookRows
-                                          titleColor:nil];
-    NSView *extrasSection = [self sectionCardWithTitle:@"Extras"
-                                                  rows:extrasRows
-                                            titleColor:nil];
-    self.advancedSectionCard = [self sectionCardWithTitle:@"Advanced"
-                                                     rows:@[self.advancedContainer]
-                                                titleColor:[NSColor secondaryLabelColor]];
-    self.advancedSectionCard.hidden = !self.advancedVisible;
-    [self.advancedContainer.widthAnchor constraintEqualToAnchor:self.advancedSectionCard.widthAnchor constant:-32.0].active = YES;
+- (void)installPanelLayout:(const SpliceKitLiveCamPanelLayout *)layout {
+    NSView *background = layout->background;
+    NSImageView *titleIconView = layout->titleIconView;
+    NSStackView *titleCluster = layout->titleCluster;
+    NSView *header = layout->header;
+    NSView *previewContainer = layout->previewContainer;
+    NSStackView *transportCluster = layout->transportCluster;
+    NSView *transportRow = layout->transportRow;
+    NSView *videoSection = layout->cards.videoSection;
+    NSView *audioSection = layout->cards.audioSection;
+    NSView *lookSection = layout->cards.lookSection;
+    NSView *extrasSection = layout->cards.extrasSection;
 
     NSView *advancedToggleRow = [[NSView alloc] initWithFrame:NSZeroRect];
     advancedToggleRow.translatesAutoresizingMaskIntoConstraints = NO;
@@ -796,14 +363,6 @@
         [lookSection.widthAnchor constraintGreaterThanOrEqualToConstant:150.0],
         [extrasSection.widthAnchor constraintGreaterThanOrEqualToConstant:150.0],
     ]];
-
-    [self buildPresetButtons];
-    [self restoreSavedControlSelections];
-    [self refreshDestinationUI];
-    [self refreshBackgroundUI];
-    [self refreshAdvancedUI];
-    [self refreshNameHint];
-    [self updateControlsForState];
 }
 
 @end

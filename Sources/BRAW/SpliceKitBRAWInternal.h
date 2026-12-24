@@ -156,4 +156,173 @@ BOOL SpliceKitBRAWProbeScaledDimsForPath(NSString *path,
 
 #pragma GCC visibility pop
 
+#if SPLICEKIT_HAS_BRAW_SDK
+#include <condition_variable>
+#include <mutex>
+
+#pragma GCC visibility push(hidden)
+
+struct SpliceKitBRAWHostDecodeContext {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool finished { false };
+    HRESULT readResult { E_FAIL };
+    HRESULT processResult { E_FAIL };
+    std::string error;
+    std::vector<uint8_t> bytes;
+    uint32_t width { 0 };
+    uint32_t height { 0 };
+    uint32_t resourceSizeBytes { 0 };
+    BlackmagicRawResolutionScale scale { blackmagicRawResolutionScaleHalf };
+    BlackmagicRawResourceFormat format { blackmagicRawResourceFormatRGBAU8 };
+    bool remapImmersiveFisheyeToEquirect { false };
+    double fisheyeHalfFovRadians { M_PI_2 };
+    double fisheyeLensRadiusScale { 1.0 };
+
+    // Zero-copy Metal target: if set, ProcessComplete blits the SDK's MTLBuffer
+    // directly into this CVPixelBuffer's IOSurface-backed MTLTexture instead of
+    // copying bytes through CPU memory.
+    CVPixelBufferRef destPixelBuffer { nullptr };
+    CFDictionaryRef rawSettings { nullptr };
+    IBlackmagicRawClipProcessingAttributes *clipProcessingAttributes { nullptr };
+};
+
+class SpliceKitBRAWHostDecodeCallback : public IBlackmagicRawCallback {
+public:
+    void Bind(SpliceKitBRAWHostDecodeContext *ctx) {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _context = ctx;
+    }
+    void Unbind() {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _context = nullptr;
+    }
+
+    void ReadComplete(IBlackmagicRawJob *job, HRESULT result, IBlackmagicRawFrame *frame) override;
+
+    void DecodeComplete(IBlackmagicRawJob *job, HRESULT) override {
+        if (job) job->Release();
+    }
+
+    void ProcessComplete(IBlackmagicRawJob *job, HRESULT result, IBlackmagicRawProcessedImage *processedImage) override;
+
+    static bool EncodeMetalBlit(id<MTLBuffer> srcBuffer,
+                                uint32_t w, uint32_t h,
+                                CVPixelBufferRef destPixelBuffer,
+                                std::string &errorOut);
+
+    static bool EncodeMetalFisheyeToEquirect(id<MTLBuffer> srcBuffer,
+                                             uint32_t sourceWidth,
+                                             uint32_t sourceHeight,
+                                             CVPixelBufferRef destPixelBuffer,
+                                             double halfFovRadians,
+                                             double lensRadiusScale,
+                                             std::string &errorOut);
+
+    void TrimProgress(IBlackmagicRawJob *, float) override {}
+    void TrimComplete(IBlackmagicRawJob *, HRESULT) override {}
+    void SidecarMetadataParseWarning(IBlackmagicRawClip *, CFStringRef, uint32_t, CFStringRef) override {}
+    void SidecarMetadataParseError(IBlackmagicRawClip *, CFStringRef, uint32_t, CFStringRef) override {}
+    void PreparePipelineComplete(void *, HRESULT) override {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, LPVOID *) override { return E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef(void) override { return 1; }
+    ULONG STDMETHODCALLTYPE Release(void) override { return 1; }
+
+private:
+    SpliceKitBRAWHostDecodeContext *Snapshot() {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _context;
+    }
+    void Fail(SpliceKitBRAWHostDecodeContext *ctx, const char *msg, HRESULT hr) {
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        ctx->error = msg;
+        ctx->processResult = hr;
+        ctx->finished = true;
+        ctx->cv.notify_all();
+    }
+
+    std::mutex _mutex;
+    SpliceKitBRAWHostDecodeContext *_context { nullptr };
+};
+
+struct SpliceKitBRAWHostClipEntry {
+    IBlackmagicRawFactory *factory { nullptr };
+    IBlackmagicRaw *codec { nullptr };
+    IBlackmagicRawConfiguration *config { nullptr };
+    IBlackmagicRawClip *clip { nullptr };
+    IBlackmagicRawClipAudio *audioClip { nullptr };
+    // Optional — populated via QueryInterface when the clip is a
+    // DJI/URSA Cine stereoscopic/immersive BRAW. Lets the per-eye decode
+    // path use CreateJobImmersiveReadFrame(trackLeft | trackRight, …).
+    IBlackmagicRawClipImmersiveVideo *immersiveClip { nullptr };
+    SpliceKitBRAWHostDecodeCallback *callback { nullptr };
+    NSString *path { nil };
+};
+
+// SpliceKitBRAWHostDecoderCallback.mm
+bool SpliceKitBRAWRunDecodeJob(SpliceKitBRAWHostClipEntry *entry,
+    SpliceKitBRAWHostDecodeContext &ctx,
+    uint32_t frameIndex,
+    int eyeIndex /* -1 = monoscopic */);
+
+// SpliceKitBRAWHostDecoderClipCache.mm
+SpliceKitBRAWHostClipEntry *SpliceKitBRAWHostAcquireEntry(NSString *path, std::string &error);
+dispatch_queue_t SpliceKitBRAWWorkQueue(void);
+BlackmagicRawResolutionScale SpliceKitBRAWScaleForHint(uint32_t scaleHint);
+
+// SpliceKitBRAWMetadataImmersive.mm
+void SpliceKitBRAWAddImmersiveInfo(IBlackmagicRawClip *clip,
+    NSMutableDictionary *result,
+    uint32_t width,
+    uint32_t height,
+    BOOL forceFallback);
+
+// SpliceKitBRAWFourCCShimAtoms.mm
+void SpliceKitBRAWFindAllVideoFourCCFileOffsets(NSString *path, std::vector<uint64_t> &outOffsets);
+uint64_t SpliceKitBRAWFindFileFourCCOffset(NSString *path, uint32_t *outFourCC);
+void SpliceKitBRAWFindMetaTrakFileOffsets(NSString *path, std::vector<uint64_t> &outOffsets);
+uint64_t SpliceKitBRAWFindFirstVideoTkhdDisplaySizeFileOffset(NSString *path);
+void SpliceKitBRAWFindExtraVideoTrakFileOffsets(NSString *path, std::vector<uint64_t> &outOffsets);
+void SpliceKitBRAWFindStereoAtomFileOffsets(NSString *path, std::vector<uint64_t> &outOffsets);
+
+// SpliceKitBRAWSettings.mm
+NSNumber *SpliceKitBRAWRAWNumberForKey(CFDictionaryRef settingsRef, NSString *key);
+BOOL SpliceKitBRAWSetVariantFromNumber(Variant *variant, NSNumber *number);
+void SpliceKitBRAWClampVariantToRange(Variant *value,
+    const Variant *minValue,
+    const Variant *maxValue);
+
+// SpliceKitBRAWSettingsClip.mm
+BOOL SpliceKitBRAWApplyClipSetting(IBlackmagicRawClipProcessingAttributes *attributes,
+    BlackmagicRawClipProcessingAttribute attribute,
+    NSNumber *number,
+    NSString *key,
+    NSString *path);
+BOOL SpliceKitBRAWSetClipStringAttribute(IBlackmagicRawClipProcessingAttributes *attributes,
+    BlackmagicRawClipProcessingAttribute attribute,
+    NSString *stringValue,
+    NSString *key,
+    NSString *path);
+
+// SpliceKitBRAWSettingsToneCurve.mm
+void SpliceKitBRAWEnsureToneCurveModeIfNeeded(IBlackmagicRaw *codec,
+    IBlackmagicRawClip *clip,
+    IBlackmagicRawClipProcessingAttributes *attributes,
+    NSNumber *saturation,
+    NSNumber *contrast,
+    NSNumber *highlights,
+    NSNumber *shadows,
+    NSString *path);
+
+#pragma GCC visibility pop
+#endif
+
+#pragma GCC visibility push(hidden)
+
+// SpliceKitBRAWWorkflowPlugins.mm
+NSString *SpliceKitBRAWBundlePath(NSString *subpath);
+
+#pragma GCC visibility pop
+
 #endif

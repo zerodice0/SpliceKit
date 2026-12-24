@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "Sources" / "LiveCam"
 PANEL_SOURCE = SOURCE_DIR / "SpliceKitLiveCam.m"
 RENDERER_SOURCE = SOURCE_DIR / "SpliceKitLiveCamRenderer.m"
+MASK_SOURCE = SOURCE_DIR / "SpliceKitLiveCamRendererMask.m"
 SEGMENTATION_SOURCE = SOURCE_DIR / "SpliceKitLiveCamSegmentation.m"
 CAPTURE_SOURCE = SOURCE_DIR / "SpliceKitLiveCamCapture.m"
 SOAK_SOURCE = ROOT / "tests" / "livecam_mask_history_soak.m"
@@ -17,7 +18,7 @@ SOAK_SOURCE = ROOT / "tests" / "livecam_mask_history_soak.m"
 class LiveCamMaskHistoryTests(unittest.TestCase):
     def test_production_history_is_materialized_and_bounded(self):
         source = "\n".join(
-            path.read_text(encoding="utf-8") for path in (RENDERER_SOURCE, PANEL_SOURCE)
+            path.read_text(encoding="utf-8") for path in (RENDERER_SOURCE, MASK_SOURCE, PANEL_SOURCE)
         )
 
         self.assertIn("materializedMaskForHistory", source)
@@ -30,7 +31,7 @@ class LiveCamMaskHistoryTests(unittest.TestCase):
 
     def test_reused_vision_mask_skips_duplicate_refinement(self):
         source = "\n".join(
-            path.read_text(encoding="utf-8") for path in (RENDERER_SOURCE, SEGMENTATION_SOURCE)
+            path.read_text(encoding="utf-8") for path in (RENDERER_SOURCE, MASK_SOURCE, SEGMENTATION_SOURCE)
         )
 
         self.assertIn("params.sourceGeneration == self.previousMaskSourceGeneration", source)

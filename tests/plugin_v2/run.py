@@ -75,6 +75,7 @@ def build(output, sources, extra, label, dependencies=()):
         "inputs": {str(p): digest(p) for p in inputs}, "outputSHA256": digest(output)}, indent=2) + "\n")
 
 build(lib, [plugin_v2 / "SpliceKitPluginV2.m", plugin_v2 / "SpliceKitPluginV2Transport.m",
+            plugin_v2 / "SpliceKitPluginV2TransportRequests.m",
             repo / "Sources/SpliceKitPluginRegistry.m",
             repo / "Sources/SpliceKitRuntime.m", repo / "Sources/SpliceKitPlugins.m", tests / "Support.m"],
       ["-dynamiclib", "-install_name", str(lib)], "compile-production-boundary")

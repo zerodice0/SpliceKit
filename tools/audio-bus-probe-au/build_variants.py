@@ -8,7 +8,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SOURCE_DIR = REPO_ROOT / "tools" / "audio-bus-probe-au"
-SOURCES = [SOURCE_DIR / "SpliceKitAudioBusProbe.c", SOURCE_DIR / "SpliceKitAudioBusProbeMetrics.c"]
+SOURCES = sorted(SOURCE_DIR.glob("*.c"))
 BUILD_ROOT = REPO_ROOT / "build" / "audio-bus-probe-variants"
 INSTALL_ROOT = Path.home() / "Library" / "Audio" / "Plug-Ins" / "Components"
 

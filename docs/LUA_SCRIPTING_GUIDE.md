@@ -1160,8 +1160,8 @@ implementations. Both follow this structure:
 | `auto_editor.lua` | 175 | Full pipeline | 6-step orchestration, wait_for polling, stats tracking |
 | `podcast_producer.lua` | 265 | Production chain | Speaker labeling, chapter generation, multi-format export |
 | `fx_designer.lua` | 300 | Parametric FX | Declarative looks, keyframe interpolation, Ken Burns |
-| `conform_tool.lua` | 315 | Data-driven | CSV parsing, timecode parsing, EDL execution, storyboard |
-| `timeline_arranger.lua` | 310 | Structural | Reverse/shuffle/extract, Fisher-Yates, pacing analysis |
+| `conform_tool.lua` | 438 | Data-driven | CSV parsing, timecode parsing, EDL execution, storyboard |
+| `timeline_arranger.lua` | 486 | Structural | Reverse/shuffle/extract, Fisher-Yates, pacing analysis |
 
 ### Reading Order for Learning
 

@@ -90,6 +90,16 @@ typedef struct {
     char latestPath[PATH_MAX];
 } SKBPState;
 
+typedef struct {
+    AudioComponentPlugInInterface interface;
+    SKBPState state;
+} SKBPPlugin;
+
+static inline SKBPState *SKBPStateFromSelf(void *self)
+{
+    return self ? &((SKBPPlugin *)self)->state : NULL;
+}
+
 #pragma GCC visibility push(hidden)
 
 // SpliceKitAudioBusProbeMetrics.c
@@ -102,6 +112,52 @@ void SKBPRecordRender(SKBPState *state, UInt32 inNumberFrames, uint64_t renderNa
 void SKBPWriteStatus(SKBPState *state);
 void *SKBPWriterMain(void *context);
 void SKBPCopyAudioBufferList(AudioBufferList *output, const AudioBufferList *input);
+
+#pragma GCC visibility pop
+
+#ifndef SKBP_AU_SUBTYPE
+#define SKBP_AU_SUBTYPE 'SkBP'
+#endif
+
+#ifndef SKBP_AU_MANUFACTURER
+#define SKBP_AU_MANUFACTURER 'SpKt'
+#endif
+
+#pragma GCC visibility push(hidden)
+
+// SpliceKitAudioBusProbe.c
+AudioComponentMethod SKBPLookup(SInt16 selector);
+
+// SpliceKitAudioBusProbeProperties.c
+bool SKBPFormatIsUsable(const AudioStreamBasicDescription *format);
+OSStatus SKBPGetPropertyInfo(void *self, AudioUnitPropertyID prop, AudioUnitScope scope,
+    AudioUnitElement elem, UInt32 *outDataSize, Boolean *outWritable);
+OSStatus SKBPGetProperty(void *self, AudioUnitPropertyID inID, AudioUnitScope inScope,
+    AudioUnitElement inElement, void *outData, UInt32 *ioDataSize);
+OSStatus SKBPSetProperty(void *self, AudioUnitPropertyID inID, AudioUnitScope inScope,
+    AudioUnitElement inElement, const void *inData, UInt32 inDataSize);
+OSStatus SKBPGetParameter(void *self, AudioUnitParameterID inID, AudioUnitScope inScope,
+    AudioUnitElement inElement, AudioUnitParameterValue *outValue);
+OSStatus SKBPSetParameter(void *self, AudioUnitParameterID inID, AudioUnitScope inScope,
+    AudioUnitElement inElement, AudioUnitParameterValue inValue,
+    UInt32 inBufferOffsetInFrames);
+
+// SpliceKitAudioBusProbeRender.c
+OSStatus SKBPReset(void *self, AudioUnitScope inScope, AudioUnitElement inElement);
+OSStatus SKBPAddRenderNotify(void *self, AURenderCallback proc, void *userData);
+OSStatus SKBPRemoveRenderNotify(void *self, AURenderCallback proc, void *userData);
+OSStatus SKBPRender(void *self, AudioUnitRenderActionFlags *ioActionFlags,
+    const AudioTimeStamp *inTimeStamp, UInt32 inOutputBusNumber,
+    UInt32 inNumberFrames, AudioBufferList *ioData);
+OSStatus SKBPProcess(void *self, AudioUnitRenderActionFlags *ioActionFlags,
+    const AudioTimeStamp *inTimeStamp, UInt32 inNumberFrames,
+    AudioBufferList *ioData);
+OSStatus SKBPProcessMultiple(void *self, AudioUnitRenderActionFlags *ioActionFlags,
+    const AudioTimeStamp *inTimeStamp, UInt32 inNumberFrames,
+    UInt32 inNumberInputBufferLists,
+    const AudioBufferList *const *inInputBufferLists,
+    UInt32 inNumberOutputBufferLists,
+    AudioBufferList *const *ioOutputBufferLists);
 
 #pragma GCC visibility pop
 

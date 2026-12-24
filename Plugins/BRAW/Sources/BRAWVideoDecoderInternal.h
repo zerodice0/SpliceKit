@@ -310,8 +310,29 @@ bool ScaleDimensions(BRAWVideoDecoder *decoder,
     uint32_t *outHeight);
 uint32_t ScaleHintForDecode(BRAWVideoDecoder *decoder, VTDecodeFrameFlags flags);
 
+template<typename T>
+static T *Storage(CMBaseObjectRef object)
+{
+    return static_cast<T *>(CMBaseObjectGetDerivedStorage(object));
+}
+
+static inline BRAWVideoDecoder *DecoderFromRef(VTVideoDecoderRef decoder)
+{
+    return Storage<BRAWVideoDecoder>(reinterpret_cast<CMBaseObjectRef>(decoder));
+}
+
 #pragma GCC visibility pop
 
 } // namespace SpliceKitBRAW
+
+#pragma GCC visibility push(hidden)
+
+// BRAWVideoDecoder.mm
+CFDictionaryRef CreatePixelBufferAttributes(CFAllocatorRef allocator, const SpliceKitBRAW::ClipInfo &info);
+
+// BRAWVideoDecoderFrames.mm
+OSStatus DecodeFrame(VTVideoDecoderRef decoderRef, VTVideoDecoderFrame frame, CMSampleBufferRef sampleBuffer, VTDecodeFrameFlags flags, VTDecodeInfoFlags *infoFlagsOut);
+
+#pragma GCC visibility pop
 
 #endif

@@ -58,16 +58,11 @@ static inline double SKIPSecondsFromCMTime(SKIP_CMTime time) {
 @property (nonatomic, readonly, copy) NSString *selectedPath;
 @property (nonatomic, readonly, strong) NSImage *lastRenderedImage;
 @property (nonatomic, readonly, strong) NSDictionary *lastRenderedSnapshot;
-- (void)setupPanelIfNeeded;
-- (void)setMessage:(NSString *)message;
-- (NSString *)currentEyeMode;
-- (NSString *)currentViewMode;
 - (NSDictionary *)metalRenderStateSnapshot;
 - (NSDictionary *)performanceSnapshot;
 - (void)logPerformanceIfNeeded;
 - (void)previewDraggedByDelta:(NSPoint)delta ended:(BOOL)ended;
 - (void)previewScrolledByDeltaY:(CGFloat)deltaY;
-- (void)updateTimelineSyncTimer;
 @end
 
 @interface SKIPImmersiveViewerOverlayHost : NSObject
@@ -173,18 +168,30 @@ static inline double SKIPSecondsFromCMTime(SKIP_CMTime time) {
 - (BOOL)applyLoadedClipSummary:(NSDictionary *)clipSummary
                        forPath:(NSString *)path
                          error:(NSError **)error;
+@end
+
+@interface SpliceKitImmersivePreviewPanel (ImmersivePreviewControls)
+- (void)setupPanelIfNeeded;
+- (void)refreshUIState;
+- (void)setMessage:(NSString *)message;
+@end
+
+@interface SpliceKitImmersivePreviewPanel (TimelineSync)
 - (NSDictionary *)timelineSyncSnapshot;
 - (BOOL)syncFrameIndexToTimelinePlayheadAndReturnChange:(BOOL *)outChanged error:(NSError **)error;
 - (void)timelineSyncTimerFired:(NSTimer *)timer;
-- (void)refreshUIState;
+- (void)updateTimelineSyncTimer;
 @end
 
 @interface SpliceKitImmersivePreviewPanel (RenderingPrivate)
-- (void)invalidateDecodeCache;
 - (void)noteCPURenderDurationMs:(double)renderMs requestLatencyMs:(double)requestLatencyMs;
 - (void)noteDecodeDurationMs:(double)decodeMs leftEyeMs:(double)leftEyeMs rightEyeMs:(double)rightEyeMs;
 - (void)noteDecodeCacheHit;
 - (void)notePreviewRequestInteractive:(BOOL)interactive;
+@end
+
+@interface SpliceKitImmersivePreviewPanel (RenderQueue)
+- (void)invalidateDecodeCache;
 - (void)scheduleSettledFullQualityRenderFromGeneration:(uint64_t)generation;
 - (void)drainScheduledPreviewRenders;
 - (void)scheduleAsyncPreviewRenderInteractive:(BOOL)interactive;
@@ -195,10 +202,13 @@ static inline double SKIPSecondsFromCMTime(SKIP_CMTime time) {
 #pragma GCC visibility push(hidden)
 
 // SpliceKitImmersivePreviewPanelMedia.mm
-id SKIPActiveEditorContainerForPreview(void);
-id SKIPActiveTimelineModuleForPreview(void);
 NSDictionary *SKIPDescribeImmersiveClipAtPath(NSString *path, NSError **error);
 NSURL *SKIPDirectMediaURLForClipObject(id clip);
+NSString *SKIPResolveFirstPathFromSelection(void);
+
+// SpliceKitImmersivePreviewPanelMediaTimeline.mm
+id SKIPActiveEditorContainerForPreview(void);
+id SKIPActiveTimelineModuleForPreview(void);
 BOOL SKIPCurrentTimelineTimeAndContext(SKIP_CMTime *outPlayhead, id *outContext, id *outSequence);
 BOOL SKIPClipSourceSecondsAtPlayhead(id item,
     id context,
@@ -209,7 +219,6 @@ BOOL SKIPClipSourceSecondsAtPlayhead(id item,
     double *outClipEndSeconds,
     double *outSourceSeconds);
 id SKIPTimelineClipNearPlayhead(void);
-NSString *SKIPResolveFirstPathFromSelection(void);
 
 // SpliceKitImmersivePreviewPanelFrames.mm
 NSError *SKIPImmersivePreviewError(NSInteger code, NSString *message);
@@ -238,19 +247,50 @@ NSImage *SKIPImageFromBGRAData(NSData *data, size_t width, size_t height);
 
 // SpliceKitImmersivePreviewPanelNativeViewer.mm
 BOOL SKIPNativeFCP360ViewerIsVisible(void);
+BOOL SKIPOpenNativeFCP360Viewer(BOOL forceRebuild, NSError **error);
+void SKIPCloseNativeFCP360Viewer(void);
+NSDictionary *SKIPNormalizeNativeFCP360PlayerModules(NSDictionary *clipSummary);
+
+// SpliceKitImmersivePreviewPanelNativeViewerProjection.mm
 BOOL SKIPNativeFCP360ProjectionPatchIsInstalled(void);
 void SKIPSetNativeFCP360ProjectionPatchEnabled(BOOL enabled);
 NSDictionary *SKIPNativeFCP360ProjectionPatchStats(void);
 void SKIPInstallNativeFCP360ProjectionPatch(void);
-BOOL SKIPOpenNativeFCP360Viewer(BOOL forceRebuild, NSError **error);
-void SKIPCloseNativeFCP360Viewer(void);
-NSDictionary *SKIPCaptureNativeFCP360RestoreState(NSString *resolvedPath, NSError **error);
-NSDictionary *SKIPRestoreNativeFCP360State(NSDictionary *state, NSString *reason);
-NSDictionary *SKIPNormalizeNativeFCP360PlayerModules(NSDictionary *clipSummary);
 NSDictionary *SKIPPrepareNativeFCP360ForImmersiveBRAW(NSString *resolvedPath,
     NSDictionary *clipSummary,
     NSError **error);
+BOOL SKIPBoolFromSelector(id target, SEL selector, BOOL fallback);
+
+// SpliceKitImmersivePreviewPanelNativeViewerConform.mm
+NSInteger SKIPCameraModeForVideoProps(id videoProps);
+NSDictionary *SKIPForceNativeFCP360FisheyeConformEffect(id target, NSInteger sphericalMode);
+NSInteger SKIPNativeFCP360SphericalModeForImmersiveBRAW(NSDictionary *clipSummary);
+NSInteger SKIPNativeFCP360HeroEyeForImmersiveBRAW(NSDictionary *clipSummary);
+void SKIPForceSequenceFormatRefresh(id sequence);
+BOOL SKIPApplySequenceCameraProjectionMode(id sequence,
+    NSInteger targetCameraMode,
+    BOOL *outChanged,
+    NSError **error);
+
+// SpliceKitImmersivePreviewPanelNativeViewerRestore.mm
+NSDictionary *SKIPCaptureNativeFCP360RestoreState(NSString *resolvedPath, NSError **error);
+NSDictionary *SKIPRestoreNativeFCP360State(NSDictionary *state, NSString *reason);
+id SKIPObjectIfSupported(id target, NSString *selectorName);
+NSNumber *SKIPIntegerIfSupported(id target, NSString *selectorName);
+BOOL SKIPSetIntegerIfSupported(id target, NSString *selectorName, NSInteger value);
+
+// SpliceKitImmersivePreviewPanelImageViewMetal.mm
+NSString *SKIPImmersivePreviewMetalPipelineError(void);
+id<MTLDevice> SKIPImmersivePreviewMetalDevice(void);
+id<MTLRenderPipelineState> SKIPImmersivePreviewPipelineState(id<MTLDevice> device);
+id<MTLSamplerState> SKIPImmersivePreviewSamplerState(id<MTLDevice> device);
 
 #pragma GCC visibility pop
+
+#if defined(__x86_64__)
+#define SKIP_STRET_MSG objc_msgSend_stret
+#else
+#define SKIP_STRET_MSG objc_msgSend
+#endif
 
 #endif

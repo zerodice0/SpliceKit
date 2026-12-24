@@ -6,13 +6,17 @@ from pathlib import Path
 SOURCES = Path(__file__).resolve().parents[1] / "Sources"
 SERVER = (
     "Server/SpliceKitMixerBusEffects.m",
+    "Server/SpliceKitMixerBusEffectsInstances.m",
+    "Server/SpliceKitMixerBusEffectsManaged.m",
     "Server/SpliceKitMixerRPC.m",
     "Server/SpliceKitMixerClips.m",
     "Server/SpliceKitMixerBusRPC.m",
+    "Server/SpliceKitMixerBusRPCMutation.m",
 )
 MIXER_PANEL = (
     "MixerPanel/SpliceKitMixerPanelInternal.h",
     "MixerPanel/SpliceKitMixerPanel.m",
+    "MixerPanel/SpliceKitMixerPanelState.m",
     "MixerPanel/SpliceKitMixerPanelFaders.m",
     "MixerPanel/SpliceKitMixerPanelEffects.m",
     "MixerPanel/SpliceKitMixerPanelVolume.m",

@@ -157,6 +157,9 @@ extern NSNotificationName const SpliceKitCaptionDidGenerateNotification;
 // State
 - (NSDictionary *)getState;
 - (void)restorePersistedStateForCurrentSequenceIfNeeded;
+@end
+
+@interface SpliceKitCaptionPanel (PersistenceTitleRepair)
 // Returns YES only when an automatic restore should be tried again.
 - (BOOL)repairPersistedCaptionsOnCurrentSequenceIfNeeded;
 @end
@@ -170,8 +173,10 @@ extern NSNotificationName const SpliceKitCaptionDidGenerateNotification;
 @interface SpliceKitCaptionPanel (Transcription)
 // Transcription (delegates to SpliceKitTranscriptPanel)
 - (void)transcribeTimeline;
-- (void)setWordsManually:(NSArray<NSDictionary *> *)wordDicts;
+@end
 
+@interface SpliceKitCaptionPanel (TranscriptionWords)
+- (void)setWordsManually:(NSArray<NSDictionary *> *)wordDicts;
 // Segmentation
 - (void)regroupSegments;
 @end

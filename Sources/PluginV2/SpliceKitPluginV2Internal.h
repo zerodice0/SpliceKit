@@ -97,4 +97,14 @@ SpliceKitEventEnqueueResultV2 EnqueueEvent(SpliceKitPluginOwnerV2 *, SpliceKitRe
 
 #pragma GCC visibility pop
 
+#pragma GCC visibility push(hidden)
+
+// SpliceKitPluginV2Transport.m
+BOOL ContextLive(SpliceKitPluginOwnerV2 *owner, SpliceKitRequestContextV2 *context, NSError **error);
+void WaitForQueue(SpliceKitConnectionV2 *c, BOOL empty);
+void SetAnswering(SpliceKitConnectionV2 *c, BOOL answering);
+BOOL ReplyWhenReady(SpliceKitConnectionV2 *c, NSDictionary *response);
+
+#pragma GCC visibility pop
+
 #endif

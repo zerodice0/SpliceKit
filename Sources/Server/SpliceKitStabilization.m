@@ -3,440 +3,18 @@
 //  Subject stabilization (lock-on).
 //
 
-#import "SpliceKitServerInternal.h"
+#import "SpliceKitStabilizationInternal.h"
 
-#pragma mark - Subject Stabilization (Lock-On)
-//
-// Uses Apple's Vision framework to track a person in a clip, then applies
-// inverse position/scale keyframes to keep the subject centered. Think of it
-// as a "lock-on" camera that stabilizes around the detected subject.
-//
-NSDictionary *SpliceKit_handleSubjectStabilize(NSDictionary *params) {
-    // Stabilize the selected clip around a tracked subject.
-    // The subject stays fixed on screen while the background moves.
-    //
-    // Flow:
-    // 1. Get selected clip and its media URL
-    // 2. Get playhead time as the reference frame (where subject is)
-    // 3. Use Vision framework to detect and track the subject
-    // 4. Compute inverse position deltas per frame
-    // 5. Apply position keyframes on the clip's FFHeXFormEffect
-
+static NSDictionary *SpliceKit_applyStabilizationKeyframes(const SpliceKitStabilizationClip *clip,
+                                                           const SpliceKitStabilizationTracking *tracking,
+                                                           NSUInteger *outKeyframesSet) {
     __block NSDictionary *result = nil;
-    __block id selectedClip = nil;
-    __block id timelineModule = nil;
-    __block double playheadTime = 0;
-    __block double clipStart = 0;
-    __block double clipDuration = 0;
-    __block double trimStart = 0;
-    __block NSURL *mediaURL = nil;
-    __block double frameRate = 24.0;
-    __block id hexFormEffect = nil;
-
-    // Step 1: Get selected clip info on main thread
-    SpliceKit_executeOnMainThread(^{
-        @try {
-            timelineModule = SpliceKit_getActiveTimelineModule();
-            if (!timelineModule) {
-                result = @{@"error": @"No active timeline"};
-                return;
-            }
-
-            // Get frame rate
-            if ([timelineModule respondsToSelector:@selector(sequenceFrameDuration)]) {
-                typedef struct { int64_t value; int32_t timescale; uint32_t flags; int64_t epoch; } CMTimeStruct;
-                CMTimeStruct fd;
-                NSMethodSignature *sig = [timelineModule methodSignatureForSelector:@selector(sequenceFrameDuration)];
-                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-                [inv setTarget:timelineModule];
-                [inv setSelector:@selector(sequenceFrameDuration)];
-                [inv invoke];
-                [inv getReturnValue:&fd];
-                if (fd.timescale > 0 && fd.value > 0) {
-                    frameRate = (double)fd.timescale / fd.value;
-                }
-            }
-
-            // Get playhead time
-            SEL currentTimeSel = NSSelectorFromString(@"currentSequenceTime");
-            if ([timelineModule respondsToSelector:currentTimeSel]) {
-                typedef struct { int64_t value; int32_t timescale; uint32_t flags; int64_t epoch; } CMTimeStruct;
-                CMTimeStruct t;
-                NSMethodSignature *sig = [timelineModule methodSignatureForSelector:currentTimeSel];
-                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-                [inv setTarget:timelineModule];
-                [inv setSelector:currentTimeSel];
-                [inv invoke];
-                [inv getReturnValue:&t];
-                if (t.timescale > 0) playheadTime = (double)t.value / t.timescale;
-            }
-
-            // Get selected items
-            SEL selSel = NSSelectorFromString(@"selectedItems");
-            NSArray *items = nil;
-            if ([timelineModule respondsToSelector:selSel]) {
-                items = ((id (*)(id, SEL))objc_msgSend)(timelineModule, selSel);
-            }
-            if (!items || items.count == 0) {
-                result = @{@"error": @"No clip selected. Select a clip first."};
-                return;
-            }
-            selectedClip = items[0];
-
-            // Get clip timeline start and duration
-            if ([selectedClip respondsToSelector:@selector(timelineStartTime)]) {
-                typedef struct { int64_t value; int32_t timescale; uint32_t flags; int64_t epoch; } CMTimeStruct;
-                CMTimeStruct t;
-                NSMethodSignature *sig = [selectedClip methodSignatureForSelector:@selector(timelineStartTime)];
-                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-                [inv setTarget:selectedClip];
-                [inv setSelector:@selector(timelineStartTime)];
-                [inv invoke];
-                [inv getReturnValue:&t];
-                if (t.timescale > 0) clipStart = (double)t.value / t.timescale;
-            }
-            if ([selectedClip respondsToSelector:@selector(duration)]) {
-                typedef struct { int64_t value; int32_t timescale; uint32_t flags; int64_t epoch; } CMTimeStruct;
-                CMTimeStruct t;
-                NSMethodSignature *sig = [selectedClip methodSignatureForSelector:@selector(duration)];
-                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-                [inv setTarget:selectedClip];
-                [inv setSelector:@selector(duration)];
-                [inv invoke];
-                [inv getReturnValue:&t];
-                if (t.timescale > 0) clipDuration = (double)t.value / t.timescale;
-            }
-
-            // Get trim offset
-            if ([selectedClip respondsToSelector:NSSelectorFromString(@"trimStartTime")]) {
-                typedef struct { int64_t value; int32_t timescale; uint32_t flags; int64_t epoch; } CMTimeStruct;
-                CMTimeStruct t;
-                SEL tsSel = NSSelectorFromString(@"trimStartTime");
-                NSMethodSignature *sig = [selectedClip methodSignatureForSelector:tsSel];
-                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-                [inv setTarget:selectedClip];
-                [inv setSelector:tsSel];
-                [inv invoke];
-                [inv getReturnValue:&t];
-                if (t.timescale > 0) trimStart = (double)t.value / t.timescale;
-            }
-
-            // Get media URL — try multiple chains
-            // The selected item may be a collection; dig into containedItems for the actual media component
-            id clipForMedia = selectedClip;
-            if ([selectedClip respondsToSelector:NSSelectorFromString(@"containedItems")]) {
-                NSArray *contained = ((id (*)(id, SEL))objc_msgSend)(selectedClip, NSSelectorFromString(@"containedItems"));
-                if ([contained isKindOfClass:[NSArray class]] && contained.count > 0) {
-                    for (id item in contained) {
-                        NSString *cn = NSStringFromClass([item class]);
-                        if ([cn containsString:@"MediaComponent"]) {
-                            clipForMedia = item;
-                            break;
-                        }
-                    }
-                }
-            }
-            // Chain 1: clip.media.originalMediaURL / originalMediaRep.fileURLs
-            @try {
-                id media = nil;
-                if ([clipForMedia respondsToSelector:NSSelectorFromString(@"media")]) {
-                    media = ((id (*)(id, SEL))objc_msgSend)(clipForMedia, NSSelectorFromString(@"media"));
-                }
-                if (media) {
-                    SEL omSel = NSSelectorFromString(@"originalMediaURL");
-                    if ([media respondsToSelector:omSel]) {
-                        id url = ((id (*)(id, SEL))objc_msgSend)(media, omSel);
-                        if ([url isKindOfClass:[NSURL class]]) mediaURL = url;
-                    }
-                    if (!mediaURL) {
-                        SEL omrSel = NSSelectorFromString(@"originalMediaRep");
-                        if ([media respondsToSelector:omrSel]) {
-                            id rep = ((id (*)(id, SEL))objc_msgSend)(media, omrSel);
-                            if (rep) {
-                                SEL fuSel = NSSelectorFromString(@"fileURLs");
-                                if ([rep respondsToSelector:fuSel]) {
-                                    NSArray *urls = ((id (*)(id, SEL))objc_msgSend)(rep, fuSel);
-                                    if ([urls isKindOfClass:[NSArray class]] && urls.count > 0) {
-                                        id url = urls.firstObject;
-                                        if ([url isKindOfClass:[NSURL class]]) mediaURL = url;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if (!mediaURL) {
-                        SEL crSel = NSSelectorFromString(@"currentRep");
-                        if ([media respondsToSelector:crSel]) {
-                            id rep = ((id (*)(id, SEL))objc_msgSend)(media, crSel);
-                            if (rep) {
-                                SEL fuSel = NSSelectorFromString(@"fileURLs");
-                                if ([rep respondsToSelector:fuSel]) {
-                                    NSArray *urls = ((id (*)(id, SEL))objc_msgSend)(rep, fuSel);
-                                    if ([urls isKindOfClass:[NSArray class]] && urls.count > 0) {
-                                        id url = urls.firstObject;
-                                        if ([url isKindOfClass:[NSURL class]]) mediaURL = url;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } @catch (NSException *e) {}
-            // Chain 2: assetMediaReference.resolvedURL
-            if (!mediaURL) {
-                @try {
-                    SEL amrSel = NSSelectorFromString(@"assetMediaReference");
-                    if ([clipForMedia respondsToSelector:amrSel]) {
-                        id ref = ((id (*)(id, SEL))objc_msgSend)(clipForMedia, amrSel);
-                        if (ref && [ref respondsToSelector:NSSelectorFromString(@"resolvedURL")]) {
-                            id url = ((id (*)(id, SEL))objc_msgSend)(ref, NSSelectorFromString(@"resolvedURL"));
-                            if ([url isKindOfClass:[NSURL class]]) mediaURL = url;
-                        }
-                    }
-                } @catch (NSException *e) {}
-            }
-            // Chain 3: KVC paths
-            if (!mediaURL) {
-                @try { id u = [clipForMedia valueForKeyPath:@"media.fileURL"]; if ([u isKindOfClass:[NSURL class]]) mediaURL = u; } @catch(NSException *e) {}
-            }
-            if (!mediaURL) {
-                @try { id u = [clipForMedia valueForKeyPath:@"clipInPlace.asset.originalMediaURL"]; if ([u isKindOfClass:[NSURL class]]) mediaURL = u; } @catch(NSException *e) {}
-            }
-            SpliceKit_log(@"[Stabilize] Selected clip class: %@, mediaURL: %@",
-                NSStringFromClass([selectedClip class]), mediaURL ? mediaURL.path : @"nil");
-
-            // Get FFHeXFormEffect via FFCutawayEffects.transformEffectForObject:createIfAbsent:
-            // This is FCP's own way to get/create the transform effect on any clip type.
-            @try {
-                Class cutawayEffects = objc_getClass("FFCutawayEffects");
-                if (cutawayEffects) {
-                    SEL tfSel = NSSelectorFromString(@"transformEffectForObject:createIfAbsent:");
-                    hexFormEffect = ((id (*)(Class, SEL, id, BOOL))objc_msgSend)(
-                        cutawayEffects, tfSel, selectedClip, YES);
-                }
-            } @catch (NSException *e) {}
-
-            // Fallback: try representedToolObject.videoEffects chain directly
-            if (!hexFormEffect) {
-                @try {
-                    id toolObj = selectedClip;
-                    if ([selectedClip respondsToSelector:NSSelectorFromString(@"representedToolObject")]) {
-                        toolObj = ((id (*)(id, SEL))objc_msgSend)(selectedClip, NSSelectorFromString(@"representedToolObject"));
-                    }
-                    if ([toolObj respondsToSelector:NSSelectorFromString(@"videoEffects")]) {
-                        id vidEffects = ((id (*)(id, SEL))objc_msgSend)(toolObj, NSSelectorFromString(@"videoEffects"));
-                        if (vidEffects) {
-                            // Try intrinsicEffectWithID:createIfAbsent: with known transform ID
-                            SEL ieSel = NSSelectorFromString(@"intrinsicEffectWithID:createIfAbsent:");
-                            if ([vidEffects respondsToSelector:ieSel]) {
-                                // The transform effect ID is "FFHeXFormEffect" or similar constant
-                                for (NSString *eid in @[@"FFHeXFormEffect", @"transform", @"Transform"]) {
-                                    hexFormEffect = ((id (*)(id, SEL, id, BOOL))objc_msgSend)(
-                                        vidEffects, ieSel, eid, YES);
-                                    if (hexFormEffect) break;
-                                }
-                            }
-                            // Also try heXFormEffect accessor
-                            if (!hexFormEffect && [vidEffects respondsToSelector:NSSelectorFromString(@"heXFormEffect")]) {
-                                hexFormEffect = ((id (*)(id, SEL))objc_msgSend)(vidEffects, NSSelectorFromString(@"heXFormEffect"));
-                            }
-                        }
-                    }
-                } @catch (NSException *e) {}
-            }
-            SpliceKit_log(@"[Stabilize] heXFormEffect: %@ (class: %@)",
-                hexFormEffect ? @"found" : @"nil",
-                hexFormEffect ? NSStringFromClass([hexFormEffect class]) : @"n/a");
-
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception getting clip info: %@", e.reason]};
-        }
-    });
-
-    if (result) return result;
-
-    if (!mediaURL) {
-        return @{@"error": @"Could not find media file for selected clip"};
-    }
-    if (!hexFormEffect) {
-        return @{@"error": [NSString stringWithFormat:
-            @"Could not find transform effect on clip (class: %@, media: %@)",
-            NSStringFromClass([selectedClip class]),
-            mediaURL ? mediaURL.lastPathComponent : @"nil"]};
-    }
-
-    SpliceKit_log(@"[Stabilize] Clip: %@ (start:%.2f dur:%.2f trim:%.2f playhead:%.2f fps:%.1f)",
-        mediaURL.lastPathComponent, clipStart, clipDuration, trimStart, playheadTime, frameRate);
-
-    // Step 2: Use Vision framework to track subject
-    // Load the video and get the reference frame
-    AVAsset *asset = [AVAsset assetWithURL:mediaURL];
-    if (!asset) {
-        return @{@"error": @"Could not load media asset"};
-    }
-
-    // The playhead time in source media coordinates
-    double sourceTime = trimStart + (playheadTime - clipStart);
-    CMTime refTime = CMTimeMakeWithSeconds(sourceTime, 600);
-
-    // Generate reference frame
-    AVAssetImageGenerator *gen = [[AVAssetImageGenerator alloc] initWithAsset:asset];
-    gen.appliesPreferredTrackTransform = YES;
-    gen.requestedTimeToleranceBefore = kCMTimeZero;
-    gen.requestedTimeToleranceAfter = kCMTimeZero;
-
-    NSError *imgErr = nil;
-    CGImageRef refImage = [gen copyCGImageAtTime:refTime actualTime:nil error:&imgErr];
-    if (!refImage) {
-        return @{@"error": [NSString stringWithFormat:@"Could not get reference frame: %@", imgErr.localizedDescription]};
-    }
-
-    size_t imgWidth = CGImageGetWidth(refImage);
-    size_t imgHeight = CGImageGetHeight(refImage);
-
-    // Use Vision to detect the subject at the reference frame
-    // Default: track center region (40% of frame) if no specific subject
-    CGRect initialBBox = CGRectMake(0.3, 0.3, 0.4, 0.4); // normalized, center region
-
-    // Try to detect a person/face first
-    Class vnDetectReq = NSClassFromString(@"VNDetectHumanRectanglesRequest");
-    if (vnDetectReq) {
-        id request = [[vnDetectReq alloc] init];
-        Class vnHandler = NSClassFromString(@"VNImageRequestHandler");
-        id handler = ((id (*)(id, SEL, CGImageRef, id))objc_msgSend)(
-            [vnHandler alloc], NSSelectorFromString(@"initWithCGImage:options:"), refImage, @{});
-        NSError *vnErr = nil;
-        ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(
-            handler, NSSelectorFromString(@"performRequests:error:"), @[request], &vnErr);
-        NSArray *results = ((id (*)(id, SEL))objc_msgSend)(request, @selector(results));
-        if (results.count > 0) {
-            id obs = results[0];
-            CGRect bbox = ((CGRect (*)(id, SEL))STRET_MSG)(obs, NSSelectorFromString(@"boundingBox"));
-            initialBBox = bbox;
-            SpliceKit_log(@"[Stabilize] Detected human at (%.2f, %.2f, %.2f, %.2f)",
-                bbox.origin.x, bbox.origin.y, bbox.size.width, bbox.size.height);
-        }
-    }
-
-    CGImageRelease(refImage);
-
-    // Step 3: Track the subject across all frames using VNTrackObjectRequest
-    SpliceKit_log(@"[Stabilize] Tracking subject across %.1fs of video...", clipDuration);
-
-    // Track center of initial bbox as reference point
-    double refCenterX = initialBBox.origin.x + initialBBox.size.width / 2.0;
-    double refCenterY = initialBBox.origin.y + initialBBox.size.height / 2.0;
-
-    // Read frames and track
-    AVAssetReader *reader = nil;
-    @try {
-        NSArray *videoTracks = [asset tracksWithMediaType:AVMediaTypeVideo];
-        if (videoTracks.count == 0) {
-            return @{@"error": @"No video track in media"};
-        }
-        AVAssetTrack *videoTrack = videoTracks[0];
-
-        CMTime startCM = CMTimeMakeWithSeconds(trimStart, 600);
-        CMTime durCM = CMTimeMakeWithSeconds(clipDuration, 600);
-        CMTimeRange range = CMTimeRangeMake(startCM, durCM);
-
-        reader = [AVAssetReader assetReaderWithAsset:asset error:nil];
-        reader.timeRange = range;
-
-        NSDictionary *outputSettings = @{
-            (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)
-        };
-        AVAssetReaderTrackOutput *output = [AVAssetReaderTrackOutput
-            assetReaderTrackOutputWithTrack:videoTrack outputSettings:outputSettings];
-        output.alwaysCopiesSampleData = NO;
-        [reader addOutput:output];
-        [reader startReading];
-
-    } @catch (NSException *e) {
-        return @{@"error": [NSString stringWithFormat:@"Failed to read video: %@", e.reason]};
-    }
-
-    // Collect position deltas per frame
-    NSMutableArray *frameDeltas = [NSMutableArray array]; // [{time, dx, dy}]
-    AVAssetReaderOutput *output = reader.outputs.firstObject;
-
-    Class vnTrackReqClass = NSClassFromString(@"VNTrackObjectRequest");
-    Class vnSeqHandler = NSClassFromString(@"VNSequenceRequestHandler");
-
-    if (!vnTrackReqClass || !vnSeqHandler) {
-        return @{@"error": @"Vision tracking not available"};
-    }
-
-    id observation = nil;
-    // Create initial observation from bbox
-    Class vnDetectedObj = NSClassFromString(@"VNDetectedObjectObservation");
-    observation = ((id (*)(Class, SEL, CGRect))objc_msgSend)(
-        vnDetectedObj, NSSelectorFromString(@"observationWithBoundingBox:"), initialBBox);
-
-    id sequenceHandler = [[vnSeqHandler alloc] init];
-    int frameCount = 0;
-    int totalFrames = (int)(clipDuration * frameRate);
-
-    CMSampleBufferRef sampleBuffer;
-    while ((sampleBuffer = [output copyNextSampleBuffer]) != NULL) {
-        @autoreleasepool {
-            CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
-            double frameTime = CMTimeGetSeconds(pts) - trimStart; // time within clip
-
-            CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
-            if (!pixelBuffer) {
-                CFRelease(sampleBuffer);
-                continue;
-            }
-
-            // Track the object in this frame
-            id trackRequest = ((id (*)(id, SEL, id))objc_msgSend)(
-                [vnTrackReqClass alloc],
-                NSSelectorFromString(@"initWithDetectedObjectObservation:"), observation);
-            ((void (*)(id, SEL, NSInteger))objc_msgSend)(
-                trackRequest, NSSelectorFromString(@"setTrackingLevel:"), 1); // Fast
-
-            NSError *trackErr = nil;
-            ((BOOL (*)(id, SEL, id, id, NSError **))objc_msgSend)(
-                sequenceHandler, NSSelectorFromString(@"performRequests:onCVPixelBuffer:error:"),
-                @[trackRequest], (__bridge id)pixelBuffer, &trackErr);
-
-            NSArray *trackResults = ((id (*)(id, SEL))objc_msgSend)(trackRequest, @selector(results));
-            if (trackResults.count > 0) {
-                observation = trackResults[0]; // Update observation for next frame
-                CGRect bbox = ((CGRect (*)(id, SEL))STRET_MSG)(
-                    observation, NSSelectorFromString(@"boundingBox"));
-                double cx = bbox.origin.x + bbox.size.width / 2.0;
-                double cy = bbox.origin.y + bbox.size.height / 2.0;
-
-                // Delta from reference position (in normalized coordinates)
-                double dx = cx - refCenterX;
-                double dy = cy - refCenterY;
-
-                [frameDeltas addObject:@{
-                    @"time": @(frameTime),
-                    @"dx": @(dx),    // normalized 0-1
-                    @"dy": @(dy),
-                }];
-            }
-
-            CFRelease(sampleBuffer);
-            frameCount++;
-
-            if (frameCount % 30 == 0) {
-                SpliceKit_log(@"[Stabilize] Tracked frame %d/%d", frameCount, totalFrames);
-            }
-        }
-    }
-
-    [reader cancelReading];
-
-    SpliceKit_log(@"[Stabilize] Tracked %d frames, got %lu position deltas",
-        frameCount, (unsigned long)frameDeltas.count);
-
-    if (frameDeltas.count == 0) {
-        return @{@"error": @"No tracking data obtained"};
-    }
+    __block id selectedClip = clip->selectedClip;
+    __block id hexFormEffect = clip->hexFormEffect;
+    double frameRate = clip->frameRate;
+    NSMutableArray *frameDeltas = tracking->frameDeltas;
+    size_t imgWidth = tracking->imgWidth;
+    size_t imgHeight = tracking->imgHeight;
 
     // Step 4: Apply inverse position keyframes
     __block NSUInteger keyframesSet = 0;
@@ -557,6 +135,47 @@ NSDictionary *SpliceKit_handleSubjectStabilize(NSDictionary *params) {
 
     SpliceKit_log(@"[Stabilize] Applied %lu position keyframes + 105%% scale",
         (unsigned long)keyframesSet);
+    *outKeyframesSet = keyframesSet;
+    return nil;
+}
+
+#pragma mark - Subject Stabilization (Lock-On)
+//
+// Uses Apple's Vision framework to track a person in a clip, then applies
+// inverse position/scale keyframes to keep the subject centered. Think of it
+// as a "lock-on" camera that stabilizes around the detected subject.
+//
+NSDictionary *SpliceKit_handleSubjectStabilize(NSDictionary *params) {
+    // Stabilize the selected clip around a tracked subject.
+    // The subject stays fixed on screen while the background moves.
+    //
+    // Flow:
+    // 1. Get selected clip and its media URL
+    // 2. Get playhead time as the reference frame (where subject is)
+    // 3. Use Vision framework to detect and track the subject
+    // 4. Compute inverse position deltas per frame
+    // 5. Apply position keyframes on the clip's FFHeXFormEffect
+
+    SpliceKitStabilizationClip clip = {0};
+    NSDictionary *result = SpliceKit_getStabilizationClip(&clip);
+    if (result) return result;
+
+    SpliceKitStabilizationTracking tracking = {0};
+    result = SpliceKit_trackStabilizationSubject(&clip, &tracking);
+    if (result) return result;
+
+    NSUInteger keyframesSet = 0;
+    result = SpliceKit_applyStabilizationKeyframes(&clip, &tracking, &keyframesSet);
+    if (result) return result;
+
+    __unsafe_unretained id hexFormEffect = clip.hexFormEffect;
+    __unsafe_unretained NSMutableArray *frameDeltas = tracking.frameDeltas;
+    double clipDuration = clip.clipDuration;
+    size_t imgWidth = tracking.imgWidth;
+    size_t imgHeight = tracking.imgHeight;
+    double refCenterX = tracking.refCenterX;
+    double refCenterY = tracking.refCenterY;
+    int frameCount = tracking.frameCount;
 
     // Collect some debug info about the deltas
     double maxDx = 0, maxDy = 0;

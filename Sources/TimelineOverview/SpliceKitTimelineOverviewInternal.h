@@ -49,11 +49,14 @@ static const CGFloat kOverviewBarHeight = 40.0;
 @property (nonatomic, assign) BOOL playing;
 
 + (instancetype)shared;
+- (void)startDisplayLink;
+- (void)stopDisplayLink;
+@end
+
+@interface SpliceKitTimelineOverviewView (Rendering)
 - (void)invalidateImageCache;
 - (void)scheduleInitialRerender;
 - (void)rerenderIfNeeded;
-- (void)startDisplayLink;
-- (void)stopDisplayLink;
 @end
 
 #pragma GCC visibility push(hidden)

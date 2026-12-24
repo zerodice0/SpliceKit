@@ -51,6 +51,15 @@ extern NSString * const SpliceKitVisionProStateDidChangeNotification;
 - (void)removeClientWithHostName:(NSString *)hostName;
 - (void)removeClientWithIpAddress:(NSString *)ipAddress;
 
+// Snapshot of state for RPC consumers.
+- (NSDictionary<NSString *, id> *)stateSnapshot;
+
+// Poll interval for the state-watchdog timer (seconds). Default: 0.5.
+@property (nonatomic) NSTimeInterval stateRefreshInterval;
+
+@end
+
+@interface SpliceKitVisionPro (Metadata)
 // IVTSession metadata context
 - (BOOL)loadAimeFileURL:(NSURL *)aimeURL error:(NSError **)error;
 - (BOOL)sendAimeFileURL:(NSURL *)aimeURL error:(NSError **)error;
@@ -69,7 +78,9 @@ extern NSString * const SpliceKitVisionProStateDidChangeNotification;
 // Current camera (matches one of the cameras defined in the IVTSession static metadata).
 - (NSString * _Nullable)currentCameraId;
 - (void)setCurrentCameraId:(NSString * _Nullable)cameraId;
+@end
 
+@interface SpliceKitVisionPro (Frames)
 // Push a stereoscopic frame (left/right eye CVPixelBuffer pair).
 // colorPrimaries / transferFunction / yCbCrMatrix are indices into IVT's public enums:
 //   colorPrimaries:    0=Rec709, 1=Rec2020, 2=P3D65
@@ -88,13 +99,6 @@ extern NSString * const SpliceKitVisionProStateDidChangeNotification;
                  frameIndex:(uint32_t)frameIndex
                   scaleHint:(uint32_t)scaleHint
                       error:(NSError **)error;
-
-// Snapshot of state for RPC consumers.
-- (NSDictionary<NSString *, id> *)stateSnapshot;
-
-// Poll interval for the state-watchdog timer (seconds). Default: 0.5.
-@property (nonatomic) NSTimeInterval stateRefreshInterval;
-
 @end
 
 // RPC dispatch entrypoint for SpliceKitServer.

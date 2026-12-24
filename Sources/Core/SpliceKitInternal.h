@@ -57,16 +57,31 @@ extern NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params);
 - (void)toggleLuaPanel:(id)sender;
 - (void)runLuaScript:(id)sender;
 - (void)openLuaScriptsFolder:(id)sender;
+- (void)toggleTimelinePerformanceMode:(id)sender;
+- (void)toggleMixerPanel:(id)sender;
+- (void)toggleMuteAudio:(id)sender;
+- (void)toggleLiveCamPanel:(id)sender;
+- (void)updateLiveCamToolbarButtonState:(BOOL)active;
+- (void)toggleVisionProPanel:(id)sender;
+@property (nonatomic, weak) NSButton *toolbarButton;
+@property (nonatomic, weak) NSButton *paletteToolbarButton;
+@property (nonatomic, weak) NSButton *liveCamToolbarButton;
+@property (nonatomic, strong) NSMenu *luaScriptsMenu;
+@end
+
+@interface SpliceKitMenuController (Options)
 - (void)toggleEffectDragAsAdjustmentClip:(id)sender;
 - (void)toggleViewerPinchZoom:(id)sender;
 - (void)toggleVideoOnlyKeepsAudioDisabled:(id)sender;
 - (void)toggleSuppressAutoImport:(id)sender;
-- (void)toggleTimelinePerformanceMode:(id)sender;
 - (void)editLLadder:(id)sender;
 - (void)editJLadder:(id)sender;
 - (void)setDefaultConformFit:(id)sender;
 - (void)setDefaultConformFill:(id)sender;
 - (void)setDefaultConformNone:(id)sender;
+@end
+
+@interface SpliceKitMenuController (SecondaryTimeline)
 - (void)openSecondaryTimeline:(id)sender;
 - (void)syncSecondaryTimelineRoot:(id)sender;
 - (void)openSelectedInSecondaryTimeline:(id)sender;
@@ -78,15 +93,6 @@ extern NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params);
 - (void)toggleSecondaryAudioMeters:(id)sender;
 - (void)toggleSecondaryEffectsBrowser:(id)sender;
 - (void)toggleSecondaryTransitionsBrowser:(id)sender;
-- (void)toggleMixerPanel:(id)sender;
-- (void)toggleMuteAudio:(id)sender;
-- (void)toggleLiveCamPanel:(id)sender;
-- (void)updateLiveCamToolbarButtonState:(BOOL)active;
-- (void)toggleVisionProPanel:(id)sender;
-@property (nonatomic, weak) NSButton *toolbarButton;
-@property (nonatomic, weak) NSButton *paletteToolbarButton;
-@property (nonatomic, weak) NSButton *liveCamToolbarButton;
-@property (nonatomic, strong) NSMenu *luaScriptsMenu;
 @end
 
 @interface SpliceKitMenuController (OTIO)
@@ -110,7 +116,7 @@ void SpliceKit_installCrashHandlers(void);
 void SpliceKit_logEntitlements(void);
 void SpliceKit_logLoadedFrameworks(void);
 
-// SpliceKitMenu.m
+// SpliceKitMenuInstall.m
 void SpliceKit_installMenu(void);
 
 // SpliceKitStartupFixes.m
@@ -121,6 +127,51 @@ void SpliceKit_disableCloudContent(void);
 
 // SpliceKitReceipt.m
 void SpliceKit_handleSubscriptionValidation(void);
+
+#pragma GCC visibility pop
+
+#pragma GCC visibility push(hidden)
+
+// SpliceKitOTIOConversion.m
+NSString *otio_esc(id value);
+NSString *otio_time(NSDictionary *rt);
+NSDictionary *otio_mediaRef(NSDictionary *clip);
+BOOL otio_isExternal(NSDictionary *ref);
+
+// SpliceKitOTIOConversionResources.m
+void otio_collectResources(NSArray *tracks, NSMutableDictionary *assets, NSMutableString *assetXml,
+    NSMutableDictionary *effectRefs, NSMutableString *effectXml);
+NSDictionary *otio_fcpxMeta(NSDictionary *obj);
+NSDictionary *otio_dict(id value);
+NSString *otio_fcpxEffectRef(NSDictionary *meta);
+NSString *otio_fcpxEffectName(NSDictionary *effect, NSDictionary *meta);
+NSString *otio_fcpxEffectElement(NSDictionary *meta);
+id otio_fcpxEffectParams(NSDictionary *meta);
+void otio_appendParams(NSMutableString *xml, id params, NSString *indent);
+
+// SpliceKitOTIOConversionTitles.m
+BOOL otio_isTitleGenerator(NSDictionary *ref);
+NSString *otio_buildTitleElement(NSDictionary *child, NSDictionary *ref,
+    NSString *offsetStr, NSString *durationStr,
+    int *tsCounter, NSString *titleEffectRef);
+
+// SpliceKitOTIOConversionSpine.m
+typedef struct {
+    NSString *crossDissolveEffectId;
+    NSString *audioCrossfadeEffectId;
+    NSString *basicTitleEffectId;
+} OTIOEffectIDs;
+
+double otio_buildPrimarySpine(NSDictionary *primaryTrack, NSMutableArray *spineItems,
+    double fps, NSDictionary *assets, NSDictionary *effectRefs, const OTIOEffectIDs *effects);
+void otio_attachConnectedClips(NSArray *videoTracks, NSArray *audioTracks, NSArray *spineItems,
+    double fps, NSDictionary *assets, NSString *basicTitleEffectId);
+
+// SpliceKitMenuOptions.m
+NSString *SpliceKit_ladderToString(NSArray<NSNumber *> *ladder);
+
+// SpliceKitLaunchSupport.m
+void SpliceKit_scheduleSoundIsolationUnhideAttempt(NSUInteger attempt);
 
 #pragma GCC visibility pop
 

@@ -50,8 +50,9 @@ elif [ -f "$REPO_DIR/build/insert_dylib" ]; then
     chmod +x "$APP_RESOURCES/tools/insert_dylib"
     echo "Bundled insert_dylib"
 fi
-if [ -f "$REPO_DIR/tools/silence-detector.swift" ]; then
-    cp "$REPO_DIR/tools/silence-detector.swift" "$APP_RESOURCES/tools/silence-detector.swift"
+if [ -d "$REPO_DIR/tools/silence-detector" ]; then
+    mkdir -p "$APP_RESOURCES/tool-sources"
+    rsync -a --delete "$REPO_DIR/tools/silence-detector/" "$APP_RESOURCES/tool-sources/silence-detector/"
 fi
 
 # Copy parakeet-transcriber: prefer pre-built binary, fall back to sources

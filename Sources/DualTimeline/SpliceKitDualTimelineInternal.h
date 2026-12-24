@@ -24,19 +24,41 @@ id SpliceKit_dualTimelineLookupInstalledContainer(NSString *identifier);
 void SpliceKit_dualTimelineSetFocusedContainer(id container, BOOL rebindEditorState);
 
 // SpliceKitDualTimelineWindow.m
+extern IMP sOriginalWindowModuleShouldSaveToLayout;
+extern IMP sOriginalLayoutManagerExistingModuleFromLayout;
+BOOL SpliceKit_dualTimelineSwizzledWindowModuleShouldSaveToLayout(id self, SEL _cmd);
+id SpliceKit_dualTimelineSwizzledExistingModuleFromLayoutDictionary(id self, SEL _cmd, id layoutDictionary);
+NSDictionary *SpliceKit_dualTimelineContainerInfo(id container, NSString *paneName);
+BOOL SpliceKit_dualTimelineWindowModuleIsSecondary(id windowModule);
+void SpliceKit_dualTimelineFocusWindowForContainer(id container);
+
+// SpliceKitDualTimelineWindowPanels.m
 extern IMP sOriginalEditorContainerViewDidLoad;
 extern IMP sOriginalMediaBrowserViewMinSize;
 extern IMP sOriginalContentBrowserConstrainWidth;
 extern IMP sOriginalContentBrowserViewDidLoad;
-extern IMP sOriginalWindowModuleShouldSaveToLayout;
-extern IMP sOriginalLayoutManagerExistingModuleFromLayout;
+extern __weak id sSecondaryContentBrowserModule;
+void SpliceKit_dualTimelineRelaxOuterBrowserWidthConstraintsForContainer(id container);
 void SpliceKit_dualTimelineRelaxBrowserWidthConstraintsForContainer(id container);
 double SpliceKit_dualTimelineSwizzledContentBrowserConstrainWidth(id self, SEL _cmd, double proposedWidth);
 void SpliceKit_dualTimelineSwizzledContentBrowserViewDidLoad(id self, SEL _cmd);
-BOOL SpliceKit_dualTimelineSwizzledWindowModuleShouldSaveToLayout(id self, SEL _cmd);
-id SpliceKit_dualTimelineSwizzledExistingModuleFromLayoutDictionary(id self, SEL _cmd, id layoutDictionary);
 void SpliceKit_dualTimelineSwizzledEditorContainerViewDidLoad(id self, SEL _cmd);
 CGSize SpliceKit_dualTimelineSwizzledMediaBrowserViewMinSize(id self, SEL _cmd);
+
+// SpliceKitDualTimelineWindowSequences.m
+id SpliceKit_dualTimelineSourceContainerForParams(NSDictionary *params);
+id SpliceKit_dualTimelineSequenceForEditor(id editorModule);
+void SpliceKit_dualTimelineLoadSequenceIntoContainer(id container, id sequence);
+
+// SpliceKitDualTimelineDragRouting.m
+id SpliceKit_dualTimelineDragTimelineModuleForContainer(id container);
+NSArray *SpliceKit_dualTimelineDragSelectedItemsForTimeline(id timelineModule);
+NSArray *SpliceKit_dualTimelineDragItemsForHandler(id handler);
+BOOL SpliceKit_dualTimelineShouldPromoteDrag(id handler,
+    id timelineView,
+    CGPoint currentPoint,
+    id *outSourceContainer,
+    id *outTargetContainer);
 
 #pragma GCC visibility pop
 

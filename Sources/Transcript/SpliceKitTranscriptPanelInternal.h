@@ -113,11 +113,14 @@ typedef struct { SpliceKitTranscript_CMTime start; SpliceKitTranscript_CMTime du
 @property (nonatomic) BOOL suppressPersistenceWrites;
 @property (nonatomic, copy) NSString *lastRestoredSequenceKey;
 
-- (id)currentSequence;
-- (void)persistTranscriptStateForCurrentSequence;
 - (void)updateStatusUI:(NSString *)message;
 - (void)openSpeechRecognitionSettings;
 - (void)setErrorState:(NSString *)error;
+@end
+
+@interface SpliceKitTranscriptPanel (StateInternal)
+- (id)currentSequence;
+- (void)persistTranscriptStateForCurrentSequence;
 @end
 
 @interface SpliceKitTranscriptPanel (SearchInternal)
@@ -137,6 +140,12 @@ typedef struct { SpliceKitTranscript_CMTime start; SpliceKitTranscript_CMTime du
 - (void)requestSpeechAuthorizationWithCompletion:(void(^)(BOOL authorized))completion;
 - (void)performFCPNativeTranscription;
 - (void)performAppleSpeechTranscription;
+- (void)transcribeAudioFile:(NSURL *)audioURL
+              timelineStart:(double)timelineStart
+                  trimStart:(double)trimStart
+               trimDuration:(double)trimDuration
+                 clipHandle:(NSString *)clipHandle
+                 completion:(void(^)(NSArray<SpliceKitTranscriptWord *> *, NSError *))completion;
 @end
 
 @interface SpliceKitTranscriptPanel (TimelineInternal)
@@ -182,6 +191,10 @@ SpliceKitTranscriptSilence *SpliceKitTranscript_silenceFromDictionary(NSDictiona
 
 // SpliceKitTranscriptPanelSpeechEngines.m
 BOOL SpliceKitTranscript_isSpeakerDiarizationAvailable(void);
+void SpliceKitTranscript_loadSpeechFramework(void);
+
+// SpliceKitTranscriptPanelEditingTimeline.m
+NSValue *SpliceKitTranscript_timeRange(double start, double end);
 
 // SpliceKitTranscriptPanelDisplay.m
 NSString *SpliceKitTranscript_timecodeFromSeconds(double seconds, double fps);
@@ -192,5 +205,18 @@ NSUInteger SpliceKitTranscript_lowerBoundChar(NSArray<SpliceKitTranscriptWord *>
 double CMTimeToSeconds(SpliceKitTranscript_CMTime t);
 
 #pragma GCC visibility pop
+
+@interface SpliceKitTranscriptPanel (TimelineEditsPrivate)
+- (NSString *)applyTimelineDeletion:(NSArray<NSValue *> *)ranges
+                     preserveSpeech:(BOOL)preserveSpeech
+                    deletedRequests:(NSMutableIndexSet *)deletedRequests
+                      appliedRanges:(NSMutableArray<NSValue *> *)appliedRanges
+                        timeRemoved:(CMTime *)timeRemoved;
+@end
+
+@interface SpliceKitTranscriptPanel (ParakeetBatch)
+- (BOOL)transcribeParakeetBatch:(SpliceKitTranscriptionBatch *)batch binaryPath:(NSString *)binaryPath
+                          model:(NSString *)model speakers:(BOOL)speakers hadCoreMLWarning:(BOOL *)hadCoreMLWarning;
+@end
 
 #endif

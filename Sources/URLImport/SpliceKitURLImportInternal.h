@@ -96,8 +96,11 @@ typedef void (^SpliceKitURLImportResolverCompletionBlock)(NSURL *downloadURL,
 @end
 
 @interface SpliceKitURLImportService (Normalization)
-- (NSDictionary *)inspectMediaAtPath:(NSString *)path;
 - (void)normalizeJob:(SpliceKitURLImportJob *)job;
+@end
+
+@interface SpliceKitURLImportService (NormalizationInspection)
+- (NSDictionary *)inspectMediaAtPath:(NSString *)path;
 @end
 
 @interface SpliceKitURLImportService (FinalCut)
@@ -124,10 +127,12 @@ NSString *SpliceKitURLImportSharedDownloadsDirectory(void);
 NSString *SpliceKitURLImportSharedNormalizedDirectory(void);
 BOOL SpliceKitURLImportPathIsWithinDirectory(NSString *path, NSString *directory);
 NSString *SpliceKitURLImportUniquePathForFilename(NSString *filename, NSString *directory);
+NSString *SpliceKitURLImportStringFromData(NSData *data);
+
+// SpliceKitURLImportTools.m
 NSString *SpliceKitURLImportYTDLPPath(void);
 NSString *SpliceKitURLImportFFmpegPath(void);
 NSString *SpliceKitURLImportFFprobePath(void);
-NSString *SpliceKitURLImportStringFromData(NSData *data);
 
 // SpliceKitURLImportNormalization.m
 BOOL SpliceKitURLImportNormalizationModeUsesStreamCopy(NSString *mode);
@@ -137,6 +142,9 @@ NSString *SpliceKitURLImportOutputExtensionForNormalizationMode(NSString *mode);
 // SpliceKitURLImportLocalMedia.m
 NSURL *SpliceKitURLImportMaybeRewriteLocalFileURL(NSURL *fileURL,
     NSString **outError);
+
+// SpliceKitURLImportHooksFileImporter.m
+void SpliceKitURLImport_installFileImporterHooks(void);
 
 #pragma GCC visibility pop
 

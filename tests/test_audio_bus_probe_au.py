@@ -8,7 +8,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PROBE_DIR = REPO_ROOT / "tools" / "audio-bus-probe-au"
-SOURCE = PROBE_DIR / "SpliceKitAudioBusProbe.c"
+SOURCES = [PROBE_DIR / f"SpliceKitAudioBusProbe{part}.c" for part in ("", "Properties", "Render")]
 METRICS_SOURCE = PROBE_DIR / "SpliceKitAudioBusProbeMetrics.c"
 INFO_PLIST = PROBE_DIR / "Info.plist"
 MAKEFILE = REPO_ROOT / "Makefile"
@@ -44,7 +44,7 @@ def function_body(text, name):
 class AudioBusProbeAUTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.source = source(SOURCE)
+        cls.source = "\n".join(map(source, SOURCES))
         cls.metrics_source = source(METRICS_SOURCE)
         cls.makefile = source(MAKEFILE)
         with INFO_PLIST.open("rb") as handle:

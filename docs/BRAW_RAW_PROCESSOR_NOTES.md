@@ -4,7 +4,7 @@ This is the current state of the MediaExtension-based BRAW RAW processor work.
 
 ## Current conclusions
 
-- The fake `FFVTRAWProcessorSession` approach was a dead end and has now been removed from `Sources/SpliceKitBRAWRAW.mm`.
+- The fake `FFVTRAWProcessorSession` approach was a dead end and has now been removed from `Sources/BRAW/SpliceKitBRAWRAW.mm`.
 - A real RAW processor extension is required to give FCP a stable VT RAW session and controller object graph.
 - A real RAW processor extension is not, by itself, enough to provide true BRAW-domain RAW controls with the current decoder path.
 - The public MediaExtension contract expects a decoder that can produce RAW output for an `MERAWProcessor`, typically through a custom pixel format shared by the decoder and processor.
@@ -118,7 +118,7 @@ The direct cause was:
 
 The current fix is narrower than the old global override:
 
-- `Sources/SpliceKitBRAWRAW.mm` now swizzles `FFSourceVideoFig.codecIsRawExtension`
+- `Sources/BRAW/SpliceKitBRAWRAW.mm` now swizzles `FFSourceVideoFig.codecIsRawExtension`
 - it only returns `YES` when:
   - the source is BRAW, and
   - `VTCopyRAWProcessorExtensionProperties(videoFormatDescription, ...)` succeeds for that format

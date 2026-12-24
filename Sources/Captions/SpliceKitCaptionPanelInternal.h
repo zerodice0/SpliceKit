@@ -98,8 +98,6 @@ typedef struct {
 }
 - (instancetype)init;
 - (void)setupPanelIfNeeded;
-- (void)syncUIFromStyle;
-- (NSString *)currentEngineID;
 - (NSArray<SpliceKitCaptionSegment *> *)segments;
 - (NSArray<SpliceKitTranscriptWord *> *)words;
 @end
@@ -115,13 +113,11 @@ typedef struct {
 @end
 
 @interface SpliceKitCaptionPanel (TimelinePrivate)
+- (NSArray<NSDictionary *> *)runtimeEntriesForStyle:(SpliceKitCaptionStyle *)style;
 - (CGFloat)yOffsetForStyle:(SpliceKitCaptionStyle *)style;
 @end
 
 @interface SpliceKitCaptionPanel (TranscriptionPrivate)
-- (double)captionFrameDurationSeconds;
-- (NSArray<SpliceKitTranscriptWord *> *)normalizedCaptionWordsFromWords:(NSArray<SpliceKitTranscriptWord *> *)words
-                                                                 context:(NSString *)context;
 - (void)performCaptionTranscription;
 @end
 
@@ -132,10 +128,13 @@ typedef struct {
 @end
 
 @interface SpliceKitCaptionPanel (WordProgress)
-- (NSString *)segmentTitleXMLForSegment:(SpliceKitCaptionSegment *)seg tsCounter:(int *)tsCounter indent:(NSString *)indent lane:(NSString *)lane;
 - (NSMutableString *)buildFCPXMLHeader:(NSString *)projectName totalDuration:(double)totalDuration titleCount:(int *)outTitleCount tsCounter:(int *)outTsCounter;
 - (void)appendFCPXMLFooter:(NSMutableString *)xml;
 - (NSString *)buildWordLevelFCPXML;
+@end
+
+@interface SpliceKitCaptionPanel (WordProgressBasicTitles)
+- (NSString *)segmentTitleXMLForSegment:(SpliceKitCaptionSegment *)seg tsCounter:(int *)tsCounter indent:(NSString *)indent lane:(NSString *)lane;
 @end
 
 extern NSNotificationName const SpliceKitCaptionDidGenerateNotification;
@@ -154,7 +153,7 @@ NSString *SpliceKitCaption_durRational(double seconds, int fdNum, int fdDen);
 NSString *SpliceKitCaption_frameRational(long long frames, int fdNum, int fdDen);
 long long SpliceKitCaption_frameCountForSeconds(double seconds, int fdNum, int fdDen, BOOL allowZero);
 
-// SpliceKitCaptionPanelTimeline.m
+// SpliceKitCaptionPanelTimelineRuntimeTitles.m
 extern NSString * const kSpliceKitCaptionStorylineName;
 NSString *SpliceKitLegacyCaptionStorylineName(void);
 BOOL SpliceKitCaption_usesWordHighlightRuntimeStyle(SpliceKitCaptionStyle *style);
@@ -169,6 +168,48 @@ id SpliceKitCaption_primaryObjectForSequence(id sequence);
 BOOL SpliceKitCaption_isGeneratorTitleObject(id obj);
 BOOL SpliceKitCaption_applyGeneratorPositionYOffset(id titleObject, CGFloat yOffset, BOOL saveToEffect);
 
+// SpliceKitCaptionPanelPersistence.m
+id SpliceKitCaption_currentSequence(void);
+
 #pragma GCC visibility pop
+
+@interface SpliceKitCaptionPanel (TranscriptionWordsPrivate)
+- (double)captionFrameDurationSeconds;
+- (NSArray<SpliceKitTranscriptWord *> *)normalizedCaptionWordsFromWords:(NSArray<SpliceKitTranscriptWord *> *)words
+                                                                 context:(NSString *)context;
+@end
+
+@interface SpliceKitCaptionPanel (TranscriptionMedia)
+- (NSArray *)collectClipInfosForSequence:(id)sequence primaryObject:(id)primaryObject errorMessage:(NSString **)errorMessageOut;
+@end
+
+@interface SpliceKitCaptionPanel (Layout)
+- (void)buildUI:(NSView *)content;
+@end
+
+@interface SpliceKitCaptionPanel (Controls)
+- (void)syncUIFromStyle;
+- (NSString *)currentEngineID;
+- (void)presetChanged:(id)sender;
+- (void)engineChanged:(id)sender;
+- (void)fontChanged:(id)sender;
+- (void)fontSizeChanged:(id)sender;
+- (void)colorChanged:(id)sender;
+- (void)outlineWidthChanged:(id)sender;
+- (void)shadowBlurChanged:(id)sender;
+- (void)positionChanged:(id)sender;
+- (void)animationChanged:(id)sender;
+- (void)capsToggled:(id)sender;
+- (void)highlightToggled:(id)sender;
+- (void)groupingChanged:(id)sender;
+- (void)transcribeClicked:(id)sender;
+- (void)generateClicked:(id)sender;
+- (void)exportSRTClicked:(id)sender;
+- (void)exportTXTClicked:(id)sender;
+@end
+
+@interface SpliceKitCaptionPanel (TimelineRuntimeTitles)
+- (NSDictionary *)addCaptionTitlesDirectlyToTimeline;
+@end
 
 #endif

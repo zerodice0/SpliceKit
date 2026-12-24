@@ -23,6 +23,8 @@
 		BB000000000000000000000C /* PatcherSentry.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000000D /* PatcherSentry.swift */; };
 		BB000000000000000000000D /* PatcherModelLifecycle.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000000E /* PatcherModelLifecycle.swift */; };
 		BB000000000000000000000E /* PatcherModelInstallation.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000000F /* PatcherModelInstallation.swift */; };
+		BB0000000000000000000011 /* PatcherModelUpdate.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000012 /* PatcherModelUpdate.swift */; };
+		BB0000000000000000000010 /* PatcherModelInstallationSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000011 /* PatcherModelInstallationSupport.swift */; };
 		BB000000000000000000000F /* PatcherModelDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000010 /* PatcherModelDiagnostics.swift */; };
 /* End PBXBuildFile section */
 
@@ -57,6 +59,8 @@
 		AA000000000000000000000D /* PatcherSentry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PatcherSentry.swift; sourceTree = "<group>"; };
 		AA000000000000000000000E /* PatcherModelLifecycle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PatcherModelLifecycle.swift; sourceTree = "<group>"; };
 		AA000000000000000000000F /* PatcherModelInstallation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PatcherModelInstallation.swift; sourceTree = "<group>"; };
+		AA0000000000000000000012 /* PatcherModelUpdate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PatcherModelUpdate.swift; sourceTree = "<group>"; };
+		AA0000000000000000000011 /* PatcherModelInstallationSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PatcherModelInstallationSupport.swift; sourceTree = "<group>"; };
 		AA0000000000000000000010 /* PatcherModelDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PatcherModelDiagnostics.swift; sourceTree = "<group>"; };
 		FF0000000000000000000001 /* SpliceKit.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SpliceKit.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -128,6 +132,8 @@
 				AA0000000000000000000002 /* PatcherModel.swift */,
 				AA000000000000000000000E /* PatcherModelLifecycle.swift */,
 				AA000000000000000000000F /* PatcherModelInstallation.swift */,
+				AA0000000000000000000012 /* PatcherModelUpdate.swift */,
+				AA0000000000000000000011 /* PatcherModelInstallationSupport.swift */,
 				AA0000000000000000000010 /* PatcherModelDiagnostics.swift */,
 				AA000000000000000000000D /* PatcherSentry.swift */,
 				AA000000000000000000000C /* ShellHelpers.swift */,
@@ -254,20 +260,27 @@
 				"$(PROJECT_DIR)/../mcp/splicekit_mcp/__init__.py",
 				"$(PROJECT_DIR)/../mcp/splicekit_mcp/application.py",
 				"$(PROJECT_DIR)/../mcp/splicekit_mcp/automation.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/automation_context.py",
 				"$(PROJECT_DIR)/../mcp/splicekit_mcp/captions.py",
 				"$(PROJECT_DIR)/../mcp/splicekit_mcp/core.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/diagnostic_probes.py",
 				"$(PROJECT_DIR)/../mcp/splicekit_mcp/diagnostics.py",
 				"$(PROJECT_DIR)/../mcp/splicekit_mcp/editor.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/editor_controls.py",
 				"$(PROJECT_DIR)/../mcp/splicekit_mcp/fcpxml.py",
 				"$(PROJECT_DIR)/../mcp/splicekit_mcp/finishing.py",
 				"$(PROJECT_DIR)/../mcp/splicekit_mcp/inspection_and_transcripts.py",
 				"$(PROJECT_DIR)/../mcp/splicekit_mcp/media_editing.py",
 				"$(PROJECT_DIR)/../mcp/splicekit_mcp/mixer.py",
 				"$(PROJECT_DIR)/../mcp/splicekit_mcp/music.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/music_timeline.py",
 				"$(PROJECT_DIR)/../mcp/splicekit_mcp/otio.py",
 				"$(PROJECT_DIR)/../mcp/splicekit_mcp/projects.py",
 				"$(PROJECT_DIR)/../mcp/splicekit_mcp/timeline.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/timeline_cuts.py",
 				"$(PROJECT_DIR)/../mcp/splicekit_mcp/timeline_edits.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/timeline_objects.py",
+				"$(PROJECT_DIR)/../mcp/splicekit_mcp/tool_annotations.py",
 			);
 			name = "Bundle SpliceKit Resources";
 			outputPaths = (
@@ -288,6 +301,8 @@
 				BB0000000000000000000002 /* PatcherModel.swift in Sources */,
 				BB000000000000000000000D /* PatcherModelLifecycle.swift in Sources */,
 				BB000000000000000000000E /* PatcherModelInstallation.swift in Sources */,
+				BB0000000000000000000011 /* PatcherModelUpdate.swift in Sources */,
+				BB0000000000000000000010 /* PatcherModelInstallationSupport.swift in Sources */,
 				BB000000000000000000000F /* PatcherModelDiagnostics.swift in Sources */,
 				BB0000000000000000000003 /* WizardView.swift in Sources */,
 				BB0000000000000000000004 /* WelcomePanel.swift in Sources */,

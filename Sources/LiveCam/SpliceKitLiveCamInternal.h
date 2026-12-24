@@ -115,6 +115,11 @@ typedef NS_ENUM(NSInteger, SpliceKitLiveCamSegmentationQuality) {
 @property (nonatomic, strong, readonly) CIContext *ciContext;
 @property (nonatomic, strong, readonly) id<MTLCommandQueue> commandQueue;
 @property (nonatomic, assign, readonly) CGColorSpaceRef colorSpace;
+- (CIImage *)imageByCompositingOverPreviewCheckerboard:(CIImage *)alphaImage;
+@property (nonatomic, strong, readonly) CIImage *previousMaskForBlend;
+@end
+
+@interface SpliceKitLiveCamRenderer (Looks)
 - (CIImage *)renderedImageFromImage:(CIImage *)image
                              preset:(SpliceKitLiveCamPreset *)preset
                                time:(NSTimeInterval)time
@@ -132,9 +137,15 @@ typedef NS_ENUM(NSInteger, SpliceKitLiveCamSegmentationQuality) {
                        canvasSize:(CGSize)canvasSize
                              fill:(BOOL)fill
                     preserveAlpha:(BOOL)preserveAlpha;
-- (CIImage *)imageByCompositingOverPreviewCheckerboard:(CIImage *)alphaImage;
+@end
+
+@interface SpliceKitLiveCamRenderer (Mask)
 - (void)resetMaskHistory;
-@property (nonatomic, strong, readonly) CIImage *previousMaskForBlend;
+- (CIImage *)refinedMaskFor:(CIImage *)rawMask
+                      guide:(CIImage *)guideImage
+                 background:(CIImage *)backgroundImage
+                     params:(SpliceKitLiveCamMaskParams *)params
+                     extent:(CGRect)extent;
 @end
 
 @interface SpliceKitLiveCamOverlayCacheEntry : NSObject
@@ -142,7 +153,9 @@ typedef NS_ENUM(NSInteger, SpliceKitLiveCamSegmentationQuality) {
 @property (nonatomic, strong) CIImage *image;
 @end
 
-@interface SpliceKitLiveCamRenderer ()
+@interface SpliceKitLiveCamRenderer () {
+    CVPixelBufferPoolRef _maskHistoryPool;
+}
 @property (nonatomic, strong) CIContext *ciContext;
 @property (nonatomic, strong) id<MTLDevice> metalDevice;
 @property (nonatomic, strong) id<MTLCommandQueue> commandQueue;
@@ -162,6 +175,12 @@ typedef NS_ENUM(NSInteger, SpliceKitLiveCamSegmentationQuality) {
 @property (nonatomic, assign) CGFloat previousMaskChoke;
 @property (nonatomic, assign) CGFloat previousMaskTemporalSmoothing;
 @property (nonatomic, assign) BOOL previousMaskConfigurationValid;
+- (CIImage *)applyWarpKernelNamed:(NSString *)name toImage:(CIImage *)image arguments:(NSArray<id> *)arguments;
+- (CIImage *)applyColorKernelNamed:(NSString *)name toImage:(CIImage *)image arguments:(NSArray<id> *)arguments;
+- (CIImage *)noiseImageForExtent:(CGRect)extent alpha:(CGFloat)alpha monochrome:(BOOL)monochrome;
+- (CIImage *)timestampOverlayForExtent:(CGRect)extent timestamp:(NSString *)timestamp tint:(NSColor *)tint prefix:(NSString *)prefix;
+- (CIImage *)recordingOverlayForExtent:(CGRect)extent timestamp:(NSString *)timestamp;
+- (CIImage *)applyColorKernelNamed:(NSString *)name toExtent:(CGRect)extent arguments:(NSArray<id> *)arguments;
 @end
 
 @interface SpliceKitLiveCamPanel () <AVCaptureVideoDataOutputSampleBufferDelegate,
@@ -311,6 +330,28 @@ typedef NS_ENUM(NSInteger, SpliceKitLiveCamSegmentationQuality) {
 - (void)setupPanelIfNeeded;
 @end
 
+@interface SpliceKitLiveCamPanel (PanelUIControls)
+- (void)configurePanelLookControls;
+- (void)configurePanelBackgroundControls;
+- (void)configurePanelCaptureControls;
+- (void)configurePanelAdvancedOptionsControls;
+- (void)configurePanelAudioMeterControls;
+- (void)configurePanelDestinationControls;
+- (void)configurePanelMetadataControls;
+- (void)configurePanelImageAdjustmentsControls;
+@end
+
+typedef struct {
+    NSView *videoSection;
+    NSView *audioSection;
+    NSView *lookSection;
+    NSView *extrasSection;
+} SpliceKitLiveCamPanelCards;
+
+@interface SpliceKitLiveCamPanel (PanelUICards)
+- (void)buildPanelCards:(SpliceKitLiveCamPanelCards *)cards;
+@end
+
 @interface SpliceKitLiveCamPanel (Controls)
 - (void)buildPresetButtons;
 - (void)refreshPresetButtons;
@@ -334,13 +375,21 @@ typedef NS_ENUM(NSInteger, SpliceKitLiveCamSegmentationQuality) {
 
 @interface SpliceKitLiveCamPanel (Capture)
 - (void)refreshBackgroundEffectState;
+- (void)stopPreviewSession;
+- (void)deviceSelectionChanged:(id)sender;
+- (void)configurationChanged:(id)sender;
+- (void)reconfigurePreviewSession;
+@end
+
+@interface SpliceKitLiveCamPanel (CaptureDevices)
 - (void)reloadDevices;
 - (void)deviceAvailabilityChanged:(NSNotification *)note;
 - (void)requestPermissionsAndStartPreviewIfPossible;
 - (void)permissionButtonClicked:(id)sender;
-- (void)stopPreviewSession;
-- (void)deviceSelectionChanged:(id)sender;
-- (void)configurationChanged:(id)sender;
+- (AVCaptureDevice *)selectedVideoDevice;
+- (AVCaptureDevice *)selectedAudioDevice;
+- (void)refreshFrameRateOptionsPreservingSelection:(NSNumber *)preferredFPS;
+- (void)refreshResolutionOptionsPreservingSelection:(NSString *)preferredResolution frameRate:(NSNumber *)preferredFPS;
 @end
 
 @interface SpliceKitLiveCamPanel (Audio)
@@ -387,5 +436,23 @@ NSString *SpliceKitLiveCamSanitizeFilename(NSString *input);
 NSDictionary *SpliceKitLiveCamCurrentTimelineIdentity(void);
 
 #pragma GCC visibility pop
+
+#pragma GCC visibility push(hidden)
+
+// SpliceKitLiveCamRendererLooks.m
+CIImage *SpliceKitLiveCamApplyFilter(CIImage *image,
+    NSString *filterName,
+    NSDictionary<NSString *, id> *parameters);
+
+#pragma GCC visibility pop
+
+@interface SpliceKitLiveCamPanel (PanelUIWidgets)
+- (NSView *)labeledRowWithLabel:(NSString *)label control:(NSView *)control;
+- (NSView *)sliderRowWithLabel:(NSString *)label slider:(NSSlider *)slider;
+- (NSView *)centeredViewRow:(NSView *)view;
+- (NSSlider *)configuredSliderWithValue:(double)value minValue:(double)minValue maxValue:(double)maxValue;
+- (NSView *)sectionCardWithTitle:(NSString *)title rows:(NSArray<NSView *> *)rows titleColor:(NSColor *)titleColor;
+- (NSTextField *)wrappingInfoLabelWithText:(NSString *)text;
+@end
 
 #endif

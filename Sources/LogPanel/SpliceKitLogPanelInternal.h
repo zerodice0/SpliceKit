@@ -110,9 +110,12 @@ typedef NS_ENUM(NSInteger, SKLogLineKind) {
 
 #pragma GCC visibility push(hidden)
 
-// SpliceKitLogPanelDisplay.m
+// SpliceKitLogPanelDisplayFormatting.m
 NSDictionary<NSAttributedStringKey, id> *SpliceKitLogPanel_textAttributes(void);
 SKLogLineKind SpliceKitLogPanel_lineKind(NSString *line);
+NSUInteger SpliceKitLogPanel_skipSpaces(NSString *text, NSUInteger index);
+NSUInteger SpliceKitLogPanel_unifiedTimestampLength(NSString *line);
+NSMutableAttributedString *SpliceKitLogPanel_attributedStringForLine(NSString *line);
 
 // SpliceKitLogPanelSources.m
 NSString *SpliceKitLogPanel_logPath(void);

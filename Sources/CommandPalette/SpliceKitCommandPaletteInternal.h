@@ -219,9 +219,12 @@ typedef NS_ENUM(NSInteger, SpliceKitPalettePresentationState) {
 @end
 
 @interface SpliceKitCommandPalette (Options)
-- (void)showSilenceOptionsPanel;
 - (void)showSceneDetectionOptionsPanel;
 - (void)showBridgeOptionsPanel;
+@end
+
+@interface SpliceKitCommandPalette (SilenceOptions)
+- (void)showSilenceOptionsPanel;
 @end
 
 @interface SpliceKitCommandPalette (Browse)
@@ -260,6 +263,11 @@ typedef NS_ENUM(NSInteger, SpliceKitPalettePresentationState) {
 - (void)updateGemmaStatus:(NSString *)status;
 @end
 
+@interface SpliceKitCommandPalette (GemmaTools)
+- (NSArray *)buildGemmaToolSchema;
+- (NSDictionary *)gemmaExecuteTool:(NSString *)toolName arguments:(NSDictionary *)args;
+@end
+
 @interface SpliceKitCommandPalette (AppleAgenticInternal)
 - (BOOL)handleRepeatPatternIfNeeded:(NSString *)query completion:(void(^)(NSString *summary, NSString *error))completion;
 @end
@@ -270,7 +278,12 @@ typedef NS_ENUM(NSInteger, SpliceKitPalettePresentationState) {
 NSColor *FCPPaletteColor(CGFloat r, CGFloat g, CGFloat b, CGFloat a);
 NSString *FCPCommandSymbolName(SpliceKitCommand *cmd);
 NSColor *FCPCommandAccentColor(SpliceKitCommand *cmd);
+
+// SpliceKitCommandPaletteViewsRows.m
 void FCPSelectSingleTableRow(NSTableView *tableView, NSInteger row);
+
+// SpliceKitCommandPaletteKeywordFallbackAdvancedActions.m
+void SpliceKitKeywordFallbackAppendAdvancedActions(NSString *q, NSMutableArray *actions);
 
 // SpliceKitCommandPaletteExecution.m
 NSString *FCPPaletteEffectName(NSString *name);

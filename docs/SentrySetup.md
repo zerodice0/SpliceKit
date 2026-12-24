@@ -18,7 +18,7 @@ https://56fa8ecde3c66d354606805ac2064c54@o4511243520966656.ingest.us.sentry.io/4
 There is no build-time or runtime DSN override path anymore. If you ever want to point SpliceKit at a different Sentry project, change the constant in:
 
 - `patcher/SpliceKit/Models/PatcherSentry.swift`
-- `Sources/SpliceKitSentry.m`
+- `Sources/Sentry/SpliceKitSentry.m`
 
 ## Build-Time Environment Variables
 
@@ -193,7 +193,7 @@ For crash verification, do not attach Xcode or LLDB. Sentry's Apple crash handli
 
 Key files:
 
-- `Sources/SpliceKitSentry.m`
+- `Sources/Sentry/SpliceKitSentry.m`
   Runtime Sentry bootstrap, scrubber, breadcrumbs, crash follow-up event
 - `Sources/Core/SpliceKit.m`
   Early runtime init, launch-phase tagging, legacy crash-handler fallback

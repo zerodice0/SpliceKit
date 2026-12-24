@@ -80,10 +80,6 @@ typedef NS_ENUM(NSInteger, SpliceKitTranscriptEngine) {
 - (BOOL)isVisible;
 
 // State
-- (NSDictionary *)getState;
-- (void)restorePersistedStateForCurrentSequenceIfNeeded;
-- (void)ensurePersistedStateLoaded;  // restore if needed, handles project switches
-- (void)clearTranscript;  // clear all words/silences from memory and disk cache
 @property (nonatomic, readonly) SpliceKitTranscriptStatus status;
 @property (nonatomic, readonly) NSArray<SpliceKitTranscriptWord *> *words;
 @property (nonatomic, readonly) NSArray<SpliceKitTranscriptSilence *> *silences;
@@ -97,6 +93,13 @@ typedef NS_ENUM(NSInteger, SpliceKitTranscriptEngine) {
 // Silence operations
 @property (nonatomic) double silenceThreshold;  // seconds, default 0.3
 
+@end
+
+@interface SpliceKitTranscriptPanel (State)
+- (NSDictionary *)getState;
+- (void)restorePersistedStateForCurrentSequenceIfNeeded;
+- (void)ensurePersistedStateLoaded;  // restore if needed, handles project switches
+- (void)clearTranscript;  // clear all words/silences from memory and disk cache
 @end
 
 // Transcription
@@ -123,10 +126,13 @@ typedef NS_ENUM(NSInteger, SpliceKitTranscriptEngine) {
 @interface SpliceKitTranscriptPanel (Editing)
 // Editing operations - return result dictionaries
 - (NSDictionary *)deleteWordsFromIndex:(NSUInteger)startIndex count:(NSUInteger)count;
-- (NSDictionary *)moveWordsFromIndex:(NSUInteger)startIndex count:(NSUInteger)count toIndex:(NSUInteger)destIndex;
 
 - (NSDictionary *)deleteAllSilences;
 - (NSDictionary *)deleteSilencesLongerThan:(double)minDuration;
+@end
+
+@interface SpliceKitTranscriptPanel (TimelineEdits)
+- (NSDictionary *)moveWordsFromIndex:(NSUInteger)startIndex count:(NSUInteger)count toIndex:(NSUInteger)destIndex;
 @end
 
 @interface SpliceKitTranscriptPanel (Search)

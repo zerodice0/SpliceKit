@@ -98,7 +98,7 @@ caption system doesn't support.
 | `Sources/Captions/` | Full implementation |
 | `Sources/SpliceKitTranscriptPanel.h` | Transcript word model, engine enum |
 | `Sources/Transcript/` | Transcription engine, word extraction |
-| `Sources/Server/SpliceKitCaptionRPC.m` | RPC handlers (dispatched in `SpliceKitServer.m`) |
+| `Sources/Server/SpliceKitCaptionRPC.m` | RPC handlers (dispatched in `SpliceKitServerDispatchEditing.m`) |
 | `mcp/splicekit_mcp/captions.py` | MCP tool definitions |
 
 ---
@@ -374,7 +374,7 @@ This is accessible via the MCP `set_caption_words()` tool and the JSON-RPC
 
 ## 5. Word Segmentation Algorithm
 
-Defined in `SpliceKitCaptionPanelTranscription.m`. Segmentation groups words into
+Defined in `SpliceKitCaptionPanelTranscriptionWords.m`. Segmentation groups words into
 display chunks — each segment becomes one "line" of captions on screen.
 
 ### Grouping Modes
@@ -1101,7 +1101,7 @@ updates the style model and refreshes the preview:
 
 ## 11. RPC Server Integration
 
-The `captions.*` namespace is dispatched in `SpliceKitServer.m`:
+The `captions.*` namespace is dispatched in `SpliceKitServerDispatchEditing.m`:
 
 ```objc
 else if ([method isEqualToString:@"captions.open"])
@@ -1585,8 +1585,8 @@ static NSString *SpliceKitCaption_escapeXML(NSString *str) {
 | `Sources/Captions/` | ~4400 | Full implementation: UI, style presets, segmentation, FCPXML generation, import, export |
 | `Sources/SpliceKitTranscriptPanel.h` | 102 | SpliceKitTranscriptWord model, engine enum, panel interface |
 | `Sources/Transcript/` | ~5700 | Transcription engines, word extraction, silence detection |
-| `Sources/Server/SpliceKitCaptionRPC.m` | ~690 | RPC handlers for `captions.*` namespace |
-| `Sources/Server/SpliceKitServer.m` | ~1000 | RPC dispatch table for `captions.*` |
+| `Sources/Server/SpliceKitCaptionRPC*.m` | ~700 | RPC handlers for `captions.*`, `nativeCaptions.*` and `transcript.*` |
+| `Sources/Server/SpliceKitServerDispatchEditing.m` | ~300 | RPC dispatch table for `captions.*` |
 | `mcp/splicekit_mcp/captions.py` | ~330 | MCP tool definitions for external API |
 
 ### Key functions in Sources/Captions

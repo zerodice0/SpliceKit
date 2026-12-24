@@ -119,7 +119,11 @@ static const NSInteger kSpliceKitMixerMaxFaders = 12;
 @property (nonatomic, copy) void (^onToggleMute)(void);
 @property (nonatomic, copy) void (^onShowEffects)(void);
 - (instancetype)initWithFrame:(NSRect)frame index:(NSInteger)idx;
+@end
+
+@interface SpliceKitFaderView (Appearance)
 - (void)updateFromState;
+- (void)updateDBLabel;
 @end
 
 @interface SpliceKitMouseOnlyButton : NSButton
@@ -144,7 +148,9 @@ static const NSInteger kSpliceKitMixerMaxFaders = 12;
 - (BOOL)isVisible;
 @end
 
-@interface SpliceKitMixerPanel ()
+@interface SpliceKitMixerPanel (State)
+- (void)startPolling;
+- (void)stopPolling;
 - (void)updateMixerState;
 @end
 
@@ -178,9 +184,46 @@ static const NSInteger kSpliceKitMixerMaxFaders = 12;
 - (NSArray<NSDictionary *> *)availableAudioEffects;
 @end
 
+@interface SpliceKitFaderView () {
+    BOOL _tracking;
+
+    NSAppearance *_renderedAppearance;
+    NSString *_renderedRole;
+    NSString *_renderedRoleColor;
+    NSString *_renderedClipName;
+    NSArray<NSString *> *_renderedEffectNames;
+    NSInteger _renderedEffectCount;
+    NSUInteger _renderedStyleFlags;
+    NSColor *_renderedAccent;
+    double _renderedVolumeDB;
+    double _renderedMinDB;
+    double _renderedMaxDB;
+    BOOL _renderedDragging;
+    BOOL _renderedClipping;
+    BOOL _renderedSignal;
+    NSUInteger _renderedLitSegments;
+    // Backing storage of properties that the categories read directly.
+    NSSlider *_slider;
+    SpliceKitFaderState *_state;
+    NSMutableArray<NSTextField *> *_statusBadgeLabels;
+    NSMutableArray<NSView *> *_statusBadges;
+    NSView *_clipTagView;
+    NSImageView *_iconView;
+    NSTextField *_nameLabel;
+    NSTextField *_roleLabel;
+    NSView *_knobView;
+    NSView *_meterContainer;
+    NSMutableArray<NSView *> *_meterSegments;
+    NSTextField *_dbLabel;
+}
+@end
+
 #pragma GCC visibility push(hidden)
 
 // SpliceKitMixerPanelFaders.m
+double dbToSliderPos(double db, double minDB, double maxDB);
+
+// SpliceKitMixerPanelFadersAppearance.m
 NSColor *SKMixerColor(CGFloat r, CGFloat g, CGFloat b);
 
 #pragma GCC visibility pop
