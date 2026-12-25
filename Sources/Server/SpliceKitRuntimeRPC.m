@@ -13,16 +13,8 @@
 // reverse-engineering FCP's private APIs without a debugger attached.
 //
 NSDictionary *SpliceKit_handleSystemGetClasses(NSDictionary *params) {
-    NSString *filter = params[@"filter"];
-    NSArray *allClasses = SpliceKit_allLoadedClasses();
-
-    if (filter && filter.length > 0) {
-        NSPredicate *predicate = [NSPredicate predicateWithFormat:
-                                  @"SELF CONTAINS[cd] %@", filter];
-        allClasses = [allClasses filteredArrayUsingPredicate:predicate];
-    }
-
-    return @{@"classes": allClasses, @"count": @(allClasses.count)};
+    NSArray *classes = SpliceKit_loadedClassesMatching(params[@"filter"]);
+    return @{@"classes": classes, @"count": @(classes.count)};
 }
 
 NSDictionary *SpliceKit_handleSystemGetMethods(NSDictionary *params) {

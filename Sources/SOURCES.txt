@@ -16,6 +16,9 @@ Core/SpliceKitOTIOConversionTitles.m
 Core/SpliceKitOTIOMenu.m
 Core/SpliceKitReceipt.m
 Core/SpliceKitStartupFixes.m
+Core/SpliceKitTemplateCache.m
+Core/SpliceKitTemplateIndex.m
+Core/SpliceKitTemplateScan.m
 Core/SpliceKitToolbar.m
 DualTimeline/SpliceKitDualTimeline.m
 DualTimeline/SpliceKitDualTimelineWindow.m
@@ -24,6 +27,7 @@ DualTimeline/SpliceKitDualTimelineWindowSequences.m
 DualTimeline/SpliceKitDualTimelineDrag.m
 DualTimeline/SpliceKitDualTimelineDragRouting.m
 SpliceKitRuntime.m
+SpliceKitClassIndex.m
 SpliceKitSwizzle.m
 AudioBusDiagnostics/SpliceKitAudioBusDiagnostics.m
 SpliceKitBRAWToolboxCheck.m

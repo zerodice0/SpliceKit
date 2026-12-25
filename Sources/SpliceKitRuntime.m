@@ -361,33 +361,6 @@ NSDictionary *SpliceKit_methodsForClass(Class cls) {
     return methods;
 }
 
-// Grab every class in the process, sorted alphabetically.
-// Some classes are flaky (Swift generics, partially-loaded bundles) so we
-// wrap the name lookup in a try-catch to avoid crashing on garbage metadata.
-NSArray *SpliceKit_allLoadedClasses(void) {
-    NSMutableArray *result = [NSMutableArray array];
-    unsigned int count = 0;
-    Class *classes = objc_copyClassList(&count);
-    if (classes) {
-        for (unsigned int i = 0; i < count; i++) {
-            @try {
-                const char *name = class_getName(classes[i]);
-                if (name && name[0] != '\0') {
-                    NSString *nameStr = @(name);
-                    if (nameStr) {
-                        [result addObject:nameStr];
-                    }
-                }
-            } @catch (NSException *e) {
-                // Some classes blow up when you touch them — just skip 'em
-            }
-        }
-        free(classes);
-    }
-    [result sortUsingSelector:@selector(compare:)];
-    return result;
-}
-
 NSArray *SpliceKit_activeLibraries(void) {
     Class cls = objc_getClass("FFLibraryDocument");
     SEL selector = @selector(copyActiveLibraries);

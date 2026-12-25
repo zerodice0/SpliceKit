@@ -72,6 +72,7 @@ NSDictionary *SpliceKit_handleMixerGetState(NSDictionary *params) {
             id skimmedItem = nil;
             NSString *skimmedRole = nil;
             NSString *skimmedName = nil;
+            NSMutableDictionary<NSString *, id> *roleNamesByUID = [NSMutableDictionary dictionary];
             double activeTimeSec = playheadSec;
             if (!transportPlaying) {
                 CFTimeInterval now = CFAbsoluteTimeGetCurrent();
@@ -100,7 +101,7 @@ NSDictionary *SpliceKit_handleMixerGetState(NSDictionary *params) {
                         }
                     }
                     if (skimmedItem) {
-                        skimmedRole = SpliceKit_readClipRole(skimmedItem);
+                        skimmedRole = SpliceKit_readClipRole(skimmedItem, roleNamesByUID);
                         if ([skimmedItem respondsToSelector:@selector(displayName)]) {
                             id skimNameObj = ((id (*)(id, SEL))objc_msgSend)(skimmedItem, @selector(displayName));
                             if ([skimNameObj isKindOfClass:[NSString class]]) {
@@ -139,7 +140,7 @@ NSDictionary *SpliceKit_handleMixerGetState(NSDictionary *params) {
 
             for (id item in (NSArray *)spineItems) {
                 SpliceKit_mixerCollectClipEntries(item, primaryObj, erSel, canGetRange,
-                                                  0, 0.0, 0.0, allClips, visited);
+                                                  0, 0.0, 0.0, allClips, visited, roleNamesByUID);
             }
 
             // Step 2: Collect unique roles (ordered: Dialogue first, then Music, Effects, others)
@@ -154,7 +155,6 @@ NSDictionary *SpliceKit_handleMixerGetState(NSDictionary *params) {
             if (maxFaders > 64) maxFaders = 64;
 
             // Step 3: For each role, find the clip at the playhead and build fader data
-            NSMutableArray *faders = [NSMutableArray array];
             NSMutableArray *indexed = [NSMutableArray array];
             NSInteger faderIdx = 0;
             NSString *scopeKey = SpliceKit_mixerManagedBusScopeKey(sequence, primaryObj);

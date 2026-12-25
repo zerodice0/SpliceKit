@@ -111,7 +111,7 @@ BOOL SpliceKit_mixerBuildRoleSnapshot(id timeline,
     NSMutableSet<NSString *> *visited = [NSMutableSet set];
     for (id item in (NSArray *)spineItems) {
         SpliceKit_mixerCollectClipEntries(item, primaryObj, erSel, canGetRange,
-                                          0, 0.0, 0.0, allClips, visited);
+                                          0, 0.0, 0.0, allClips, visited, nil);
     }
 
     if (outSequence) *outSequence = sequence;

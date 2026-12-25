@@ -395,6 +395,7 @@ static void SpliceKit_init(void) {
 
     sConstructorStart = CFAbsoluteTimeGetCurrent();
 
+    SpliceKit_guardInstall("TemplateScan", ^{ SpliceKit_installTemplateScanHooks(); });
     SpliceKit_guardInstall("Sentry", ^{ SpliceKit_sentryStartRuntime(); });
     if (SpliceKit_sentryRuntimeEnabled()) {
         SpliceKit_log(@"Sentry runtime crash handling enabled");

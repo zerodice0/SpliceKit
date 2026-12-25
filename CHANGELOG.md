@@ -26,6 +26,13 @@ same page or via `appcast.xml`.
   fresh/existing-pair bootstrap contract and no fallback installation.
 
 ### Changed
+- **Final Cut Pro starts faster with large Motion template libraries.** Template
+  folders are read in parallel, and the list is reused on the next launch when
+  nothing in the folder has changed. Templates added or removed while Final Cut Pro
+  was closed are still found. This applies to Final Cut Pro 13.0.1.
+- **Undoing Blade at Times is faster**, and so are removing, inserting, and
+  reordering storyline items, exporting FCPXML, and searching loaded classes.
+  `fcpxml.export` no longer shows a progress sheet for `.fcpxml` files.
 - **Editing large timelines is faster.** After an edit, only the clips it changed
   are redrawn instead of every clip in the project. This applies to edits made in
   Final Cut Pro as well as through SpliceKit. To restore the previous refresh, set

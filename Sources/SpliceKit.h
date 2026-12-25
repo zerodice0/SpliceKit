@@ -57,6 +57,7 @@ NSArray *SpliceKit_activeLibraries(void);
 NSArray *SpliceKit_classesInImage(const char *imageName);
 NSDictionary *SpliceKit_methodsForClass(Class cls);
 NSArray *SpliceKit_allLoadedClasses(void);
+NSArray *SpliceKit_loadedClassesMatching(NSString *filter);
 
 // Run a block on the main thread and wait for it to finish.
 // Uses CFRunLoopPerformBlock so it works even during modal dialogs

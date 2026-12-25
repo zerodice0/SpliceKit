@@ -5,11 +5,79 @@
 
 #import "SpliceKitServerInternal.h"
 #import "SpliceKitBatchExportInternal.h"
+#include <string.h>
 
 #pragma mark - Export FCPXML Programmatically
 @protocol SpliceKit_XMLDefaultsOptions
 - (instancetype)initWithUserDefaults;
 @end
+
+static void SpliceKit_skipXMLExportSheet(__unused id self, __unused SEL cmd) {}
+
+// Progress callbacks can load the window even when showProgressWindow is skipped.
+static id SpliceKit_noXMLExportProgressController(__unused id self, __unused SEL cmd) {
+    return nil;
+}
+
+static Method SpliceKit_XMLExportMethod(Class cls, SEL selector, char result, const char *args) {
+    Method method = cls ? class_getInstanceMethod(cls, selector) : NULL;
+    if (!method || method_getNumberOfArguments(method) != strlen(args) + 2) return NULL;
+
+    char type[8];
+    method_getReturnType(method, type, sizeof(type));
+    if (type[0] != result && !(result == 'B' && type[0] == 'c')) return NULL;
+    for (unsigned int i = 0; args[i]; i++) {
+        method_getArgumentType(method, i + 2, type, sizeof(type));
+        if (type[0] != args[i]) return NULL;
+    }
+    return method;
+}
+
+static Class SpliceKit_XMLExportDelegateClass(void) {
+    static Class quietClass;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class base = objc_getClass("FFXMLTranslationTaskDelegate");
+        SEL show = @selector(showProgressWindow);
+        SEL hide = @selector(hideProgressWindow);
+        SEL controller = @selector(progressController);
+        Method showMethod = SpliceKit_XMLExportMethod(base, show, 'v', "");
+        Method hideMethod = SpliceKit_XMLExportMethod(base, hide, 'v', "");
+        Method controllerMethod = SpliceKit_XMLExportMethod(base, controller, '@', "");
+        if (!showMethod || !hideMethod || !controllerMethod ||
+            !SpliceKit_XMLExportMethod(base, @selector(initWithTask:), '@', "i")) return;
+
+        Class cls = objc_allocateClassPair(base, "SpliceKitXMLExportDelegate", 0);
+        if (!cls) return;
+        if (!class_addMethod(cls, show, (IMP)SpliceKit_skipXMLExportSheet, method_getTypeEncoding(showMethod)) ||
+            !class_addMethod(cls, hide, (IMP)SpliceKit_skipXMLExportSheet, method_getTypeEncoding(hideMethod)) ||
+            !class_addMethod(cls, controller, (IMP)SpliceKit_noXMLExportProgressController,
+                             method_getTypeEncoding(controllerMethod))) {
+            objc_disposeClassPair(cls);
+            return;
+        }
+        objc_registerClassPair(cls);
+        quietClass = cls;
+    });
+    return quietClass;
+}
+
+static BOOL SpliceKit_XMLExportToFile(id task, SEL exportSel, NSURL *url, id options) {
+    SEL quietExport = @selector(exportToFile:withOptions:taskDelegate:);
+    if ([url.pathExtension.lowercaseString isEqualToString:@"fcpxml"] &&
+        [task respondsToSelector:quietExport] &&
+        SpliceKit_XMLExportMethod(object_getClass(task), quietExport, 'B', "@@@") &&
+        SpliceKit_XMLExportMethod(object_getClass(task), @selector(newXMLDataWithOptions:taskDelegate:), '@', "@@")) {
+        Class cls = SpliceKit_XMLExportDelegateClass();
+        // Flexo uses task kind 1 for export. Leave serialization and safe-save to Flexo.
+        typedef id (*Init)(id NS_RELEASES_ARGUMENT, SEL, int) NS_RETURNS_RETAINED;
+        id delegate = cls ? ((Init)objc_msgSend)([cls alloc], @selector(initWithTask:), 1) : nil;
+        if (delegate) {
+            return ((BOOL (*)(id, SEL, id, id, id))objc_msgSend)(task, quietExport, url, options, delegate);
+        }
+    }
+    return ((BOOL (*)(id, SEL, id, id))objc_msgSend)(task, exportSel, url, options);
+}
 
 NSDictionary *SpliceKit_handleFCPXMLExport(NSDictionary *params) {
     NSString *outputPath = SpliceKit_jsonString(params[@"path"] ?: @"/tmp/splicekit_export.fcpxml");
@@ -105,8 +173,7 @@ NSDictionary *SpliceKit_handleFCPXMLExport(NSDictionary *params) {
                 return;
             }
 
-            BOOL success = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(
-                task, exportSel, outURL, options);
+            BOOL success = SpliceKit_XMLExportToFile(task, exportSel, outURL, options);
 
             // Check for error on the task
             NSError *taskError = nil;

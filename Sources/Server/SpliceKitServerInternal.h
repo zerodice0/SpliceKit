@@ -305,7 +305,7 @@ extern CFAbsoluteTime sMixerLastSkimUpdateTime;
 void SpliceKit_readVolume(id clip, id effectStack, NSMutableDictionary *out);
 NSNumber *SpliceKit_mixerJSONDBNumberFromLinear(double linear, double floorDB);
 NSArray<NSDictionary *> *SpliceKit_mixerRecordDebugState(NSDictionary *state);
-NSString *SpliceKit_readClipRole(id clip);
+NSString *SpliceKit_readClipRole(id clip, NSMutableDictionary<NSString *, id> *roleNamesByUID);
 NSString *SpliceKit_rawClipRoleUID(id clip);
 NSArray *SpliceKit_mixerArrayFromContainer(id value);
 BOOL SpliceKit_mixerIsCollectionLike(id item);
@@ -318,7 +318,8 @@ void SpliceKit_mixerCollectClipEntries(id item,
     double inheritedStartSec,
     double inheritedEndSec,
     NSMutableArray *out,
-    NSMutableSet<NSString *> *visited);
+    NSMutableSet<NSString *> *visited,
+    NSMutableDictionary<NSString *, id> *roleNamesByUID);
 NSMutableOrderedSet *SpliceKit_mixerRoleOrderFromClips(NSArray<NSDictionary *> *allClips);
 NSArray *SpliceKit_mixerObjectsForRole(NSArray<NSDictionary *> *allClips, NSString *role);
 id SpliceKit_mixerBusEffectStackForObject(id object);

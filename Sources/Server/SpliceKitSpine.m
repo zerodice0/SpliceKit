@@ -132,7 +132,7 @@ id SpliceKit_getUndoManager(void) {
     return ((id (*)(id, SEL))objc_msgSend)(doc, @selector(undoManager));
 }
 
-// Runs `edit` on the primary storyline as one undo step, then redraws the timeline.
+// Runs `edit` as one undo step. The native sequence notification updates the timeline.
 // `edit` returns nil to commit; an error rolls everything back. Returns the error response, or nil.
 static NSDictionary *SpliceKit_editSpine(NSString *name, NSString *(^edit)(id spine, NSArray *items)) {
     NSString *error = SpliceKit_performTimelineEdit(name, ^NSString *(__unused id timeline, id sequence, __unused id root) {
@@ -144,14 +144,7 @@ static NSDictionary *SpliceKit_editSpine(NSString *name, NSString *(^edit)(id sp
         }
         return edit(spine, [((id (*)(id, SEL))objc_msgSend)(spine, @selector(containedItems)) copy]);
     });
-    if (error) return @{@"error": error};
-    SpliceKit_executeOnMainThread(^{
-        id timeline = SpliceKit_getActiveTimelineModule();
-        if ([timeline respondsToSelector:@selector(reloadTimelineView:)]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(timeline, @selector(reloadTimelineView:), nil);
-        }
-    });
-    return nil;
+    return error ? @{@"error": error} : nil;
 }
 
 static BOOL SpliceKit_removeSpineItem(id spine, id item) {

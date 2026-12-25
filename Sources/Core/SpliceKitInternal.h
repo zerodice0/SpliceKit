@@ -174,6 +174,8 @@ NSString *SpliceKit_ladderToString(NSArray<NSNumber *> *ladder);
 void SpliceKit_guardInstall(const char *featureName, dispatch_block_t block);
 void SpliceKit_scheduleSoundIsolationUnhideAttempt(NSUInteger attempt);
 
+void SpliceKit_installTemplateScanHooks(void);
+
 #pragma GCC visibility pop
 
 #endif

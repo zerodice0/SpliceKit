@@ -39,10 +39,8 @@ id SpliceKit_getClipEffectStack(id clip) {
     return nil;
 }
 
-// Helper: read audio role info from a clip — returns name and color.
-// Uses audioRoleIdentifier → library lookup → displayName, and
-// FFColorForRole colorSchemeForRolesOfObject: → baseColor for the actual FCP role color.
-NSString *SpliceKit_readClipRole(id clip) {
+// Resolve a role name through the active libraries before trying the clip's fallback.
+NSString *SpliceKit_readClipRole(id clip, NSMutableDictionary<NSString *, id> *roleNamesByUID) {
     if (!clip) return nil;
 
     @try {
@@ -52,25 +50,31 @@ NSString *SpliceKit_readClipRole(id clip) {
         id roleUID = ((id (*)(id, SEL))objc_msgSend)(clip, ariSel);
         if (!roleUID || ![roleUID isKindOfClass:[NSString class]]) return nil;
 
-        id libs = SpliceKit_activeLibraries();
-        if (!libs || ![libs isKindOfClass:[NSArray class]] || [(NSArray *)libs count] == 0) return nil;
+        id cached = roleNamesByUID[roleUID];
+        if (!cached) {
+            NSArray *libs = SpliceKit_activeLibraries();
+            if (libs.count == 0) return nil;
 
-        for (id library in (NSArray *)libs) {
             SEL findSel = NSSelectorFromString(@"findRoleWithUID:");
-            if (![library respondsToSelector:findSel]) continue;
+            for (id library in libs) {
+                if (![library respondsToSelector:findSel]) continue;
 
-            id role = ((id (*)(id, SEL, id))objc_msgSend)(library, findSel, roleUID);
-            if (!role) continue;
+                id role = ((id (*)(id, SEL, id))objc_msgSend)(library, findSel, roleUID);
+                if (![role respondsToSelector:@selector(displayName)]) continue;
 
-            if ([role respondsToSelector:@selector(displayName)]) {
                 id name = ((id (*)(id, SEL))objc_msgSend)(role, @selector(displayName));
-                if ([name isKindOfClass:[NSString class]] && [(NSString *)name length] > 0)
-                    return (NSString *)name;
+                if ([name isKindOfClass:[NSString class]] && [(NSString *)name length] > 0) {
+                    roleNamesByUID[roleUID] = name;
+                    return name;
+                }
             }
+            roleNamesByUID[roleUID] = [NSNull null];
+        } else if (cached != [NSNull null]) {
+            return cached;
         }
     } @catch (NSException *e) {}
 
-    // Fallback: known built-in UUIDs
+    // The built-in guess depends on the clip, not the unresolved UID.
     @try {
         SEL guessSel = NSSelectorFromString(@"guessAudioBuiltInMainRoleUID");
         if ([clip respondsToSelector:guessSel]) {
@@ -227,7 +231,8 @@ void SpliceKit_mixerCollectClipEntries(id item,
                                               double inheritedStartSec,
                                               double inheritedEndSec,
                                               NSMutableArray *out,
-                                              NSMutableSet<NSString *> *visited) {
+                                              NSMutableSet<NSString *> *visited,
+                                              NSMutableDictionary<NSString *, id> *roleNamesByUID) {
     if (!item || !out || !visited) return;
 
     NSString *visitKey = SpliceKit_handlePointerKey(item);
@@ -270,7 +275,7 @@ void SpliceKit_mixerCollectClipEntries(id item,
                                  SpliceKit_mixerHasAudio(item);
     if ((collectionRoleCarrier || SpliceKit_mixerIsAudioCarrier(item)) &&
         endSec > startSec + 0.0001) {
-        NSString *role = SpliceKit_readClipRole(item) ?: @"Dialogue";
+        NSString *role = SpliceKit_readClipRole(item, roleNamesByUID) ?: @"Dialogue";
         NSString *roleUID = SpliceKit_rawClipRoleUID(item) ?: @"";
         NSString *roleColor = SpliceKit_readClipRoleColor(item) ?: @"";
         [out addObject:@{
@@ -287,12 +292,12 @@ void SpliceKit_mixerCollectClipEntries(id item,
     if (!collectionRoleCarrier) {
         for (id child in contained) {
             SpliceKit_mixerCollectClipEntries(child, primaryObj, erSel, canGetRange,
-                                              lane, startSec, endSec, out, visited);
+                                              lane, startSec, endSec, out, visited, roleNamesByUID);
         }
     }
     for (id child in anchored) {
         SpliceKit_mixerCollectClipEntries(child, primaryObj, erSel, canGetRange,
-                                          lane, startSec, endSec, out, visited);
+                                          lane, startSec, endSec, out, visited, roleNamesByUID);
     }
 }
 
