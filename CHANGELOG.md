@@ -9,6 +9,13 @@ same page or via `appcast.xml`.
 ## [Unreleased]
 
 ### Added
+- **Control all of Final Cut Pro from the command line with `Scripts/splicekit`.** It
+  runs any of the 576 commands in the Command Editor and reads or changes the
+  parameters of installed effects, audio effects, transitions, titles, and
+  generators: numbers, menus, colors, text, fonts, drop zones, and keyframes. It also
+  adds masks, applies Audio Unit presets, and uses the controls in open windows. The
+  same functions are available as MCP tools. See
+  [the command-line guide](docs/CLI_GUIDE.md).
 - **`rpc.batch` and the `bridge_batch` MCP tool run up to 1,000 bridge calls in
   one request.** Later calls can use earlier results through `$name.field`
   references, and a batch can stop at the first error.

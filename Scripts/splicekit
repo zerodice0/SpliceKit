@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""Command-line access to Final Cut Pro through SpliceKit."""
+
+import argparse
+from collections import Counter
+import json
+import math
+import os
+from pathlib import Path
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from splicekit_client import SPLICEKIT_PORT, SpliceKit
+
+
+PLUGIN_TYPES = ("filter", "transition", "generator", "title", "audio")
+KEYFRAME_ACTIONS = ("list", "add", "remove", "move", "clear", "interpolate")
+
+
+class RpcError(Exception):
+    pass
+
+
+class TransportError(Exception):
+    pass
+
+
+def rpc(client, method, /, **params):
+    try:
+        result = client.call(method, **params)
+    except OSError as exc:
+        raise TransportError(str(exc)) from exc
+    except RuntimeError as exc:
+        raise RpcError(str(exc)) from exc
+    if isinstance(result, dict) and "error" in result:
+        raise RpcError(result["error"])
+    return result
+
+
+def finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise argparse.ArgumentTypeError("expected a finite number")
+    return number
+
+
+def positive_seconds(value):
+    number = finite_float(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("expected a positive number of seconds")
+    return number
+
+
+def port_number(value):
+    port = int(value)
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("expected a TCP port from 1 to 65535")
+    return port
+
+
+def invalid_constant(value):
+    raise ValueError(f"{value} is not valid JSON")
+
+
+def decode(text):
+    return json.loads(text, parse_constant=invalid_constant)
+
+
+def value_or_text(text):
+    try:
+        return decode(text)
+    except ValueError:
+        return text
+
+
+def json_object(text):
+    try:
+        params = decode(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid JSON: {exc}") from exc
+    if not isinstance(params, dict):
+        raise argparse.ArgumentTypeError("RPC parameters must be a JSON object")
+    return params
+
+
+def plugin_types(text):
+    types = tuple(dict.fromkeys(part.strip() for part in text.split(",")))
+    if any(kind not in PLUGIN_TYPES for kind in types):
+        raise argparse.ArgumentTypeError(f"choose from {', '.join(PLUGIN_TYPES)}")
+    return types
+
+
+def make_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--timeout", type=positive_seconds, default=120, metavar="SECONDS",
+                        help="socket read timeout (default: 120 seconds)")
+    parser.add_argument("--port", type=port_number, default=SPLICEKIT_PORT, help=argparse.SUPPRESS)
+    subs = parser.add_subparsers(dest="verb", required=True)
+
+    def sub(verb, help_text, *positionals):
+        p = subs.add_parser(verb, help=help_text, description=help_text)
+        p.add_argument("--json", action="store_true", help="print the raw JSON result")
+        p.add_argument("--timeout", type=positive_seconds, default=argparse.SUPPRESS,
+                       metavar="SECONDS", help="socket read timeout in seconds")
+        p.add_argument("--port", type=port_number, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+        for name in positionals:
+            p.add_argument(name)
+        return p
+
+    p = sub("commands", "List Final Cut Pro commands.")
+    p.add_argument("query", nargs="?")
+    p.add_argument("--group")
+    p.add_argument("--available", action="store_true", help="show only enabled commands")
+    sub("run", "Run a command by ID or name.", "command").add_argument("--repeat", type=int)
+    p = sub("menu", "List menu items and shortcuts.")
+    p.add_argument("menu", nargs="?")
+    p.add_argument("--depth", type=int)
+    sub("menu-run", "Run a menu item by its path.").add_argument("menuPath", nargs="+", metavar="ITEM")
+    p = sub("plugins", "List installed plugins, including transitions.")
+    p.add_argument("query", nargs="?")
+    p.add_argument("--type", choices=PLUGIN_TYPES)
+    sub("schema", "Read an installed plugin schema by ID or name.", "plugin").add_argument(
+        "--hidden", action="store_true", default=None)
+    sub("items", "List all timeline items, including connected clips.")
+    sub("select", "Select timeline items by handle.").add_argument("items", nargs="*", metavar="HANDLE")
+    sub("effects", "Inspect effects and settings on a clip.").add_argument("--item", metavar="HANDLE")
+    sub("apply", "Apply a plugin by ID or name: effects to the selection, transitions to the nearest "
+        "edit, titles and generators at the playhead.", "plugin")
+    p = sub("get", "Read parameters from an effect handle or name.", "effect")
+    p.add_argument("parameter", nargs="?")
+    p.add_argument("--time", type=finite_float)
+    p.add_argument("--hidden", action="store_true", default=None)
+    p = sub("set", "Set parameters in one undo step.", "effect")
+    p.add_argument("assignments", nargs="*", metavar="PARAMETER=VALUE")
+    p.add_argument("--time", type=finite_float, help="write keyframes at this timeline time in seconds")
+    p.add_argument("--values", metavar="FILE|-", help="JSON array of entries; '-' reads standard input")
+    p = sub("keyframes", "List or edit keyframes.", "effect", "parameter")
+    p.add_argument("action", nargs="?", default="list", choices=KEYFRAME_ACTIONS)
+    p.add_argument("--time", type=finite_float)
+    p.add_argument("--to", type=finite_float)
+    p.add_argument("--interpolation", type=value_or_text, metavar="constant|linear|smooth|NUMBER")
+    sub("reset", "Reset effect parameters to their defaults.", "effect").add_argument("parameter", nargs="?")
+    sub("press", "Press a button parameter.", "effect", "parameter")
+    p = sub("effect-change", "Change an applied effect.", "effect")
+    p.add_argument("action", choices=("enable", "disable", "remove", "move", "add-mask", "remove-mask",
+                                      "add-built-in"))
+    p.add_argument("--index", type=int, help="new position for move, or the mask for remove-mask")
+    p.add_argument("--id", dest="effectID", help="for add-built-in: an ID or name listed under 'available' in effects --json")
+    p.add_argument("--mask", choices=("shape", "color", "magnetic"))
+    sub("presets", "List or apply Audio Unit presets.", "effect").add_argument("preset", nargs="?")
+    p = sub("ui", "List interface controls.")
+    p.add_argument("query", nargs="?")
+    p.add_argument("--window")
+    p.add_argument("--limit", type=int)
+    sub("ui-act", "Press a control or set its value.", "control").add_argument("value", nargs="?")
+    sub("call", "Call any RPC method.", "method").add_argument(
+        "params", nargs="?", type=json_object, metavar="JSON")
+    p = sub("audit", "Write a full command and installed plugin audit as JSON Lines.")
+    p.add_argument("--output", type=Path, required=True, metavar="FILE")
+    p.add_argument("--types", type=plugin_types, metavar="TYPE,TYPE")
+    p.add_argument("--resume", action="store_true", help="skip entries already recorded in the output file")
+    return parser
+
+
+def set_values(args):
+    values = []
+    if args.values is not None:
+        text = sys.stdin.read() if args.values == "-" else Path(args.values).read_text(encoding="utf-8")
+        values = decode(text)
+        if not isinstance(values, list) or any(
+            not isinstance(entry, dict) or not isinstance(entry.get("parameter"), str)
+            or not entry["parameter"] or "value" not in entry for entry in values
+        ):
+            raise ValueError("--values must contain a JSON array of entries with parameter and value")
+    for assignment in args.assignments:
+        parameter, sep, value = assignment.partition("=")
+        if not sep or not parameter:
+            raise ValueError(f"expected PARAMETER=VALUE, got {assignment!r}")
+        values.append({"parameter": parameter, "value": value_or_text(value)})
+    if not values:
+        raise ValueError("provide PARAMETER=VALUE assignments or a nonempty --values array")
+    if args.time is not None:
+        for entry in values:
+            entry.setdefault("time", args.time)
+    return values
+
+
+def options(args, fields):
+    return {key: getattr(args, key) for key in fields.split() if getattr(args, key) is not None}
+
+
+def list_plugins(client, query=None, plugin_type=None):
+    params = {} if query is None else {"filter": query}
+    if plugin_type is not None:
+        return rpc(client, "effects.listAvailable", type=plugin_type, **params)
+    result = rpc(client, "effects.listAvailable", **params)
+    transitions = rpc(client, "effects.listAvailable", type="transition", **params)
+    effects = result["effects"] + transitions["effects"]
+    return {**result, "effects": effects, "count": len(effects)}
+
+
+def resolve_name(rows, name, key, kind):
+    query = name.casefold()
+    matches = {row[key]: None for row in rows if row["name"].casefold() == query}
+    if len(matches) > 1:
+        raise RpcError(f"Ambiguous {kind} {name!r}; use one of: {', '.join(matches)}")
+    return next(iter(matches), None)
+
+
+def plugin_id(rows, plugin):
+    if any(row["effectID"] == plugin for row in rows):
+        return plugin
+    # Some IDs are usable without being exposed in the installed plugin browser.
+    return resolve_name(rows, plugin, "effectID", "plugin") or plugin
+
+
+def effect_handle(client, effect):
+    if effect.startswith("obj_"):
+        return effect
+    rows = rpc(client, "effects.inspect")["effects"]
+    # A mask can share its name with the effect it holds. The effect has the parameters.
+    rows = [row for row, after in zip(rows, rows[1:] + [{}])
+            if not (after.get("role") == "masked" and after["name"] == row["name"])]
+    handle = resolve_name(rows, effect, "handle", "effect")
+    if handle is None:
+        raise RpcError(f"No effect named {effect!r} on the selected clip")
+    return handle
+
+
+SIMPLE = {
+    "run": ("commands.run", "command repeat"),
+    "menu": ("menu.list", "menu depth"),
+    "menu-run": ("menu.execute", "menuPath"),
+    "items": ("timeline.listItems", ""),
+    "select": ("timeline.selectItems", "items"),
+    "effects": ("effects.inspect", "item"),
+    "ui": ("ui.list", "query window limit"),
+}
+APPLY_METHODS = {"transition": "transitions.apply", "title": "titles.insert", "generator": "titles.insert"}
+EFFECT_METHODS = {
+    "get": ("params.get", "parameter time hidden"),
+    "set": ("params.set", "values"),
+    "keyframes": ("params.keyframes", "parameter action time to interpolation"),
+    "reset": ("params.reset", "parameter"),
+    "press": ("params.press", "parameter"),
+    "effect-change": ("effects.change", "action index mask effectID"),
+    "presets": ("effects.presets", "preset"),
+}
+
+
+def dispatch(client, args):
+    verb = args.verb
+    if verb in SIMPLE:
+        method, fields = SIMPLE[verb]
+        return rpc(client, method, **options(args, fields))
+    if verb in EFFECT_METHODS:
+        method, fields = EFFECT_METHODS[verb]
+        effect = effect_handle(client, args.effect)
+        return rpc(client, method, effect=effect, **options(args, fields))
+    if verb == "commands":
+        result = rpc(client, "commands.list", **options(args, "query group"))
+        if args.available:
+            commands = [row for row in result["commands"] if row["enabled"]]
+            return {**result, "commands": commands, "count": len(commands)}
+        return result
+    if verb == "plugins":
+        return list_plugins(client, args.query, args.type)
+    if verb in ("schema", "apply"):
+        rows = list_plugins(client)["effects"]
+        effect_id = plugin_id(rows, args.plugin)
+        if verb == "schema":
+            return rpc(client, "effects.schema", effectID=effect_id, **options(args, "hidden"))
+        kind = next((row["type"] for row in rows if row["effectID"] == effect_id), None)
+        return rpc(client, APPLY_METHODS.get(kind, "effects.apply"), effectID=effect_id)
+    if verb == "ui-act":
+        params = {} if args.value is None else {"value": value_or_text(args.value)}
+        return rpc(client, "ui.act", control=args.control, **params)
+    if verb == "call":
+        return rpc(client, args.method, **(args.params or {}))
+    return audit(client, args)
+
+
+def plugin_audit_row(client, effect):
+    row = {"kind": "plugin", **{key: effect[key] for key in ("effectID", "type", "name")}}
+    try:
+        parameters = rpc(client, "effects.schema", effectID=effect["effectID"])["parameters"]
+    except RpcError as exc:
+        return {**row, "parameters": 0, "kinds": {}, "error": str(exc)}
+    errors = [{"path": p.get("path"), "error": p["error"]} for p in parameters if "error" in p]
+    kinds = Counter(p["kind"] for p in parameters if "kind" in p)
+    return {**row, "parameters": len(parameters), "kinds": kinds, "errors": errors}
+
+
+def audit_summary(rows):
+    commands = {"total": 0, "withTarget": 0}
+    plugins = {kind: {"total": 0, "read": 0, "failed": 0} for kind in PLUGIN_TYPES}
+    kinds = Counter()
+    for row in rows:
+        if row["kind"] == "command":
+            commands["total"] += 1
+            commands["withTarget"] += bool(row.get("target"))
+        elif row["kind"] == "plugin":
+            counts = plugins[row["type"]]
+            counts["total"] += 1
+            counts["failed" if "error" in row else "read"] += 1
+            kinds.update(row["kinds"])
+    return {"commands": commands, "plugins": plugins, "parameters": dict(sorted(kinds.items()))}
+
+
+def audit(client, args):
+    seen = {"command": set(), "plugin": set()}
+    id_keys = {"command": "id", "plugin": "effectID"}
+    with args.output.open("a+" if args.resume else "w+", encoding="utf-8") as output:
+        output.seek(0)
+        for line in output:
+            row = decode(line)
+            kind = row["kind"]
+            seen[kind].add(row[id_keys[kind]])
+        output.seek(0, os.SEEK_END)
+
+        def record(row):
+            kind = row["kind"]
+            output.write(encode(row) + "\n")
+            output.flush()
+            seen[kind].add(row[id_keys[kind]])
+
+        commands = rpc(client, "commands.list")["commands"]
+        for command in commands:
+            if command["id"] not in seen["command"]:
+                record({"kind": "command", **{key: command.get(key) for key in
+                      ("id", "name", "selector", "enabled", "target")}})
+        types = args.types or (None,)
+        for kind in types:
+            for effect in list_plugins(client, plugin_type=kind)["effects"]:
+                if effect["effectID"] not in seen["plugin"]:
+                    record(plugin_audit_row(client, effect))
+        output.seek(0)
+        return audit_summary(decode(line) for line in output)
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def cell(value):
+    if isinstance(value, str):
+        return value.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    return encode(value)
+
+
+def table(headers, rows):
+    values = [headers, *rows]
+    widths = [max(len(row[i]) for row in values) for i in range(len(headers) - 1)]
+    for row in values:
+        fields = [text.ljust(width) for text, width in zip(row, widths)]
+        fields.append(row[-1])
+        print("  ".join(fields).rstrip())
+
+
+def menu_rows(items, indent=""):
+    for item in items:
+        suffix = " …" if item.get("hasSubmenu") else ""
+        yield (indent + cell(item["title"]) + suffix, item.get("shortcut", ""),
+               "yes" if item.get("enabled") else "no", "yes" if item.get("checked") else "")
+        yield from menu_rows(item.get("submenu", ()), indent + "  ")
+
+
+TABLES = {
+    "items": "name class lane start duration selected storyline handle",
+    "commands": "name id enabled selector target",
+    "effects": "name type role enabled category handle effectID",
+    "parameters": "path label kind value error",
+    "keyframes": "time channel value interpolation",
+    "presets": "label selected",
+    "controls": "label kind value enabled window handle",
+}
+
+
+def show(result, verb):
+    if verb == "audit":
+        commands = result["commands"]
+        print(f"Commands: {commands['total']} total, {commands['withTarget']} with target")
+        table(("Plugin type", "Total", "Read", "Failed"),
+              ((kind, *(str(counts[key]) for key in ("total", "read", "failed")))
+               for kind, counts in result["plugins"].items()))
+        print("Parameters: " + (", ".join(f"{kind}: {count}" for kind, count in result["parameters"].items())
+                                or "none"))
+    elif verb == "menu":
+        table(("Menu item", "Shortcut", "Enabled", "Checked"),
+              menu_rows(result.get("items", result.get("menus", []))))
+    elif isinstance(result, dict):
+        if not result:
+            print("{}")
+        width = max(map(len, result), default=0) + 1
+        for key, value in result.items():
+            if key in TABLES and isinstance(value, list) and all(isinstance(row, dict) for row in value):
+                columns = [column for column in TABLES[key].split() if any(column in row for row in value)]
+                if columns:
+                    table(tuple(columns), (tuple(cell(row.get(col, "")) for col in columns) for row in value))
+                    continue
+            print(f"{key + ':':<{width}} {cell(value)}")
+    else:
+        print(cell(result))
+
+
+def main():
+    parser = make_parser()
+    args = parser.parse_args()
+    if args.verb == "set":
+        try:
+            args.values = set_values(args)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+    if args.verb == "effect-change":
+        args.action = {"add-mask": "addMask", "remove-mask": "removeMask",
+                       "add-built-in": "addBuiltIn"}.get(args.action, args.action)
+
+    def connection_failed(message):
+        print(message, file=sys.stderr)
+        if args.verb == "audit":
+            print("Restart Final Cut Pro with SpliceKit and rerun the audit with --resume.", file=sys.stderr)
+        return 3
+
+    try:
+        client = SpliceKit(port=args.port)
+    except ConnectionRefusedError:
+        return connection_failed("Final Cut Pro with SpliceKit is not running.")
+    except OSError as exc:
+        return connection_failed(f"Could not connect to SpliceKit: {exc}")
+    try:
+        client.sock.settimeout(args.timeout)
+        result = dispatch(client, args)
+        if args.json:
+            print(encode(result))
+        else:
+            show(result, args.verb)
+        sys.stdout.flush()
+    except TransportError as exc:
+        return connection_failed(f"Lost connection to SpliceKit: {exc}")
+    except BrokenPipeError:
+        with open(os.devnull, "w") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
+    except (RpcError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        client.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

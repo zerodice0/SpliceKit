@@ -913,7 +913,26 @@ highlight color, others get the base text color.
 and point size from the selected Motion title's CHChannelText channel. `verify_captions()`
 walks connected titles on the timeline and checks text/fontSize against the expected style.
 
+## Commands, Plugin Parameters, and Interface Controls
+These reach what the specific tools above do not. `Scripts/splicekit` offers the same from a shell;
+see `docs/CLI_GUIDE.md`.
+```
+list_commands("blade")                               # every Command Editor command
+run_command("Blade")
+list_timeline_items()                                # includes connected and covered clips
+select_timeline_items(["obj_12"])
+get_plugin_schema("HEFlowTransition")                # parameters of any installed plugin
+inspect_effects()                                    # effects on the selected clip, with handles
+get_parameters("obj_20")
+set_parameters("obj_20", [{"parameter": "Size", "value": 0.4}])   # one undo step
+parameter_keyframes("obj_20", "Size", "add", time=5.5)
+change_effect("obj_20", "addMask", mask="shape")
+effect_presets("obj_21")                             # Audio Units
+list_interface_controls("Export"); use_interface_control("obj_40")
+```
+
 ## Additional Documentation
+- `docs/CLI_GUIDE.md` — Command line: commands, plugin parameters, keyframes, masks, interface controls
 - `docs/TRANSCRIPT_EDITING_GUIDE.md` — Transcript-based editing (engines, silence removal, speakers)
 - `docs/COMMAND_PALETTE_GUIDE.md` — Command palette & Apple Intelligence
 - `docs/RUNTIME_INTROSPECTION_GUIDE.md` — ObjC runtime exploration & reverse engineering

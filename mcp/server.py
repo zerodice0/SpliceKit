@@ -27,6 +27,7 @@ try:
         inspection_and_transcripts,
         editor,
         editor_controls,
+        parameters,
         mixer,
         projects,
         otio,

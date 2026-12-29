@@ -60,6 +60,8 @@ static void SpliceKit_initBuiltinMetadata(void) {
             @"timeline.directAction": meta(@"state_dependent", @"Call action* selector directly on timeline module."),
             @"timeline.getState": meta(@"safe", @"Read basic timeline state (name, duration)."),
             @"timeline.getDetailedState": meta(@"safe", @"Snapshot clips, handles, selection."),
+            @"timeline.listItems": meta(@"safe", @"List every timeline item, including connected clips and storylines."),
+            @"timeline.selectItems": meta(@"state_dependent", @"Select timeline items by handle."),
             @"timeline.setRange": meta(@"state_dependent", @"Set in/out range selection."),
             @"timeline.addMarkers": meta(@"destructive", @"Batch-add markers at times."),
             @"timeline.batchClipEdit": meta(@"destructive", @"Apply one effect or color correction to consecutive primary-storyline clips in one edit."),
@@ -98,6 +100,24 @@ static void SpliceKit_initBuiltinMetadata(void) {
             @"effects.getClipEffects": meta(@"safe", @"Effects on selected clip with handles."),
             @"effects.listAvailable": meta(@"safe", @"Browse library of installed effects."),
             @"effects.apply": meta(@"destructive", @"Apply an effect to the selected clip."),
+
+            @"effects.inspect": meta(@"safe", @"List the effects, settings, and masks of a clip with handles."),
+            @"effects.schema": meta(@"safe", @"Read the parameters of any installed plugin."),
+            @"effects.change": meta(@"destructive", @"Enable, disable, remove, move, or mask an effect."),
+            @"effects.presets": meta(@"destructive", @"List Audio Unit presets, or apply one."),
+
+            // params.*
+            @"params.get": meta(@"safe", @"Read any parameter of an effect."),
+            @"params.set": meta(@"destructive", @"Set parameters in one undo step."),
+            @"params.keyframes": meta(@"destructive", @"List or edit the keyframes of a parameter."),
+            @"params.reset": meta(@"destructive", @"Reset parameters to their defaults."),
+            @"params.press": meta(@"modal", @"Press a plugin's button. May open its window."),
+
+            // commands.* / ui.*
+            @"commands.list": meta(@"safe", @"List every Final Cut Pro command."),
+            @"commands.run": meta(@"modal", @"Run a Final Cut Pro command. May open dialogs."),
+            @"ui.list": meta(@"safe", @"List the controls in open windows."),
+            @"ui.act": meta(@"modal", @"Press a control or set its value."),
 
             // inspector.*
             @"inspector.get": meta(@"safe", @"Read inspector properties of selected clip."),

@@ -285,6 +285,44 @@ static BOOL SpliceKit_dispatchCommand(NSString *method, NSDictionary *params, NS
     return YES;
 }
 
+static BOOL SpliceKit_dispatchParameters(NSString *method, NSDictionary *params, NSDictionary *__strong *result) {
+    // every command, plugin parameter, and interface control
+    if ([method isEqualToString:@"timeline.listItems"]) {
+        *result = SpliceKit_handleTimelineListItems(params);
+    } else if ([method isEqualToString:@"timeline.selectItems"]) {
+        *result = SpliceKit_handleTimelineSelectItems(params);
+    } else if ([method isEqualToString:@"commands.list"]) {
+        *result = SpliceKit_handleCommandsList(params);
+    } else if ([method isEqualToString:@"commands.run"]) {
+        *result = SpliceKit_handleCommandsRun(params);
+    } else if ([method isEqualToString:@"effects.inspect"]) {
+        *result = SpliceKit_handleEffectsInspect(params);
+    } else if ([method isEqualToString:@"effects.schema"]) {
+        *result = SpliceKit_handleEffectsSchema(params);
+    } else if ([method isEqualToString:@"effects.change"]) {
+        *result = SpliceKit_handleEffectsChange(params);
+    } else if ([method isEqualToString:@"effects.presets"]) {
+        *result = SpliceKit_handleEffectsPresets(params);
+    } else if ([method isEqualToString:@"params.get"]) {
+        *result = SpliceKit_handleParamsGet(params);
+    } else if ([method isEqualToString:@"params.set"]) {
+        *result = SpliceKit_handleParamsSet(params);
+    } else if ([method isEqualToString:@"params.keyframes"]) {
+        *result = SpliceKit_handleParamsKeyframes(params);
+    } else if ([method isEqualToString:@"params.reset"]) {
+        *result = SpliceKit_handleParamsReset(params);
+    } else if ([method isEqualToString:@"params.press"]) {
+        *result = SpliceKit_handleParamsPress(params);
+    } else if ([method isEqualToString:@"ui.list"]) {
+        *result = SpliceKit_handleUIList(params);
+    } else if ([method isEqualToString:@"ui.act"]) {
+        *result = SpliceKit_handleUIAct(params);
+    } else {
+        return NO;
+    }
+    return YES;
+}
+
 BOOL SpliceKit_dispatchEditingMethods(NSString *method, NSDictionary *params, NSDictionary *__strong *result) {
     return SpliceKit_dispatchSystem(method, params, result) ||
            SpliceKit_dispatchObject(method, params, result) ||
@@ -299,5 +337,6 @@ BOOL SpliceKit_dispatchEditingMethods(NSString *method, NSDictionary *params, NS
            SpliceKit_dispatchScene(method, params, result) ||
            SpliceKit_dispatchEffectEdits(method, params, result) ||
            SpliceKit_dispatchTransitions(method, params, result) ||
+           SpliceKit_dispatchParameters(method, params, result) ||
            SpliceKit_dispatchCommand(method, params, result);
 }

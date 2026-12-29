@@ -61,6 +61,29 @@ NSDictionary *SpliceKit_handleObjectList(NSDictionary *params);
 NSDictionary *SpliceKit_handleGetProperty(NSDictionary *params);
 NSDictionary *SpliceKit_handleSetProperty(NSDictionary *params);
 
+// SpliceKitAppCommands.m
+NSDictionary *SpliceKit_handleCommandsList(NSDictionary *params);
+NSDictionary *SpliceKit_handleCommandsRun(NSDictionary *params);
+
+// SpliceKitParameters.m
+NSDictionary *SpliceKit_handleTimelineListItems(NSDictionary *params);
+NSDictionary *SpliceKit_handleTimelineSelectItems(NSDictionary *params);
+NSDictionary *SpliceKit_handleParamsGet(NSDictionary *params);
+NSDictionary *SpliceKit_handleParamsSet(NSDictionary *params);
+NSDictionary *SpliceKit_handleParamsKeyframes(NSDictionary *params);
+NSDictionary *SpliceKit_handleParamsReset(NSDictionary *params);
+NSDictionary *SpliceKit_handleParamsPress(NSDictionary *params);
+
+// SpliceKitEffectControls.m
+NSDictionary *SpliceKit_handleEffectsInspect(NSDictionary *params);
+NSDictionary *SpliceKit_handleEffectsSchema(NSDictionary *params);
+NSDictionary *SpliceKit_handleEffectsChange(NSDictionary *params);
+NSDictionary *SpliceKit_handleEffectsPresets(NSDictionary *params);
+
+// SpliceKitInterfaceControls.m
+NSDictionary *SpliceKit_handleUIList(NSDictionary *params);
+NSDictionary *SpliceKit_handleUIAct(NSDictionary *params);
+
 // SpliceKitRuntimeExport.m
 NSDictionary *SpliceKit_handleDumpRuntimeMetadata(NSDictionary *params);
 NSDictionary *SpliceKit_handleListLoadedImages(NSDictionary *params);

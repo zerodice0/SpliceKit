@@ -71,6 +71,7 @@ Server/SpliceKitServerDispatchAutomation.m
 Server/SpliceKitServerDispatchEditing.m
 Server/SpliceKitServerDispatchPanels.m
 Server/SpliceKitServerTransport.m
+Server/SpliceKitAppCommands.m
 Server/SpliceKitAppUI.m
 Server/SpliceKitAppUICommands.m
 Server/SpliceKitAssembly.m
@@ -90,6 +91,11 @@ Server/SpliceKitBreakpoints.m
 Server/SpliceKitCaptionRPC.m
 Server/SpliceKitCaptionRPCNative.m
 Server/SpliceKitCaptionRPCTranscript.m
+Server/SpliceKitChannelData.m
+Server/SpliceKitChannelFont.m
+Server/SpliceKitChannelMedia.m
+Server/SpliceKitChannels.m
+Server/SpliceKitChannelsWrite.m
 Server/SpliceKitDebugRPC.m
 Server/SpliceKitDebugRPCEval.m
 Server/SpliceKitDebugRPCObservation.m
@@ -102,6 +108,7 @@ Server/SpliceKitDirectActionsMetadata.m
 Server/SpliceKitEffectBrowserUI.m
 Server/SpliceKitEffectBrowserUIAdjustmentClip.m
 Server/SpliceKitEffectBrowserUIFavorites.m
+Server/SpliceKitEffectControls.m
 Server/SpliceKitEffects.m
 Server/SpliceKitEffectsDiscovery.m
 Server/SpliceKitFCPXML.m
@@ -117,6 +124,7 @@ Server/SpliceKitInspector.m
 Server/SpliceKitInspectorChannels.m
 Server/SpliceKitInspectorKeyframes.m
 Server/SpliceKitInspectorTitle.m
+Server/SpliceKitInterfaceControls.m
 Server/SpliceKitMachOExport.m
 Server/SpliceKitMachOExportDebugConfig.m
 Server/SpliceKitMediaBrowser.m
@@ -137,6 +145,7 @@ Server/SpliceKitMixerRPCVolume.m
 Server/SpliceKitMontage.m
 Server/SpliceKitMontageAssemble.m
 Server/SpliceKitMontageAuto.m
+Server/SpliceKitParameters.m
 Server/SpliceKitPlaybackRPC.m
 Server/SpliceKitPlaybackRPCFrameStep.m
 Server/SpliceKitPlaybackRPCSpeed.m
@@ -157,6 +166,7 @@ Server/SpliceKitTimelineEdits.m
 Server/SpliceKitTimelineEditsBatch.m
 Server/SpliceKitTimelineEditsBatchClips.m
 Server/SpliceKitTimelineEditsBlade.m
+Server/SpliceKitTimelineItems.m
 Server/SpliceKitTimelineQuery.m
 Server/SpliceKitTransitions.m
 Server/SpliceKitTransitionsTimeline.m

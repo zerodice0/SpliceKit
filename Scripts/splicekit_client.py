@@ -49,7 +49,7 @@ class SpliceKit:
                 sock.close()
                 raise
             self.sock = sock
-            print(f"Connected to SpliceKit at {self.host}:{self.port}")
+            print(f"Connected to SpliceKit at {self.host}:{self.port}", file=sys.stderr)
 
     def connect(self):
         """Connect to the SpliceKit TCP server."""
@@ -69,7 +69,7 @@ class SpliceKit:
         with self._lock:
             self._close()
 
-    def call(self, method, **params):
+    def call(self, method, /, **params):
         """Send a JSON-RPC request and return the result.
 
         Reconnects on the next call after an I/O failure, without replaying requests.
@@ -98,7 +98,8 @@ class SpliceKit:
                         continue
                     response_id = response.get("id")
                     if "error" in response and (response_id is None or response_id == self._id_counter):
-                        raise RuntimeError(f"RPC Error: {response['error']}")
+                        error = response["error"]
+                        raise RuntimeError(error.get("message", error) if isinstance(error, dict) else error)
                     if response_id == self._id_counter:
                         return response.get("result")
             except OSError:
